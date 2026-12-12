@@ -74,6 +74,7 @@ from .cve import cve_applicability_tool
 from .file_download.case import TraversalCase
 from .file_download.coverage import VerifiedDownloadSurfaces
 from .file_download.discovery import file_download_discover_urls_tool
+from .file_download.flow import file_download_verify_flow_tool
 from .file_download.observed import TraversalProfile
 from .file_download.plan import DownloadPlans, file_download_plan_tool
 from .file_download.surface import file_download_find_candidates_tool
@@ -155,6 +156,7 @@ __all__ = [
     "e2e_encrypt_login_password_tool",
     "file_download_plan_tool",
     "file_download_verify_tool",
+    "file_download_verify_flow_tool",
     "file_download_find_candidates_tool",
     "file_download_discover_urls_tool",
     "http_tools",
@@ -492,6 +494,16 @@ def default_tools(
             file_download_case, download_plans, store, file_download_profile, download_coverage
         ),
         file_download_verify_tool(store, file_download_case, download_plans, download_coverage),
+        # ENH-05 one-call facade of plan + planned GETs + verify for an observed download. Only
+        # with the host GET binding (its GETs are the worker's own http_request GETs) and no
+        # operator-controlled case (whose plan needs operator headers a host GET cannot add).
+        *(
+            [file_download_verify_flow_tool(
+                store, host_get, plans=download_plans, profile=file_download_profile,
+                coverage=download_coverage,
+            )]
+            if host_get is not None and file_download_case is None else []
+        ),
         api_inventory_tool(store),
         run_api_inventory_tool(store),
         api_verify_public_access_tool(store),

@@ -98,10 +98,14 @@ def _profile_description(profile: TraversalProfile) -> str:
 
 
 class DownloadPlans:
-    """Keep an immutable download case for each run."""
+    """Keep an immutable download case and at most one recorded finding for each run.
+
+    Shared by file_download_plan, file_download_verify and file_download_verify_flow of one
+    registry, so the one-plan and one-finding rules hold whichever of them a worker uses."""
 
     def __init__(self):
         self._cases: dict[str, DownloadCase] = {}
+        self._recorded: set[str] = set()
         self._lock = Lock()
 
     def put(self, run_id: str, case: DownloadCase) -> bool:
@@ -112,6 +116,146 @@ class DownloadPlans:
     def get(self, run_id: str) -> DownloadCase | None:
         with self._lock:
             return self._cases.get(run_id)
+
+    def recorded(self, run_id: str) -> bool:
+        """Whether a download finding was already recorded for this run."""
+        with self._lock:
+            return run_id in self._recorded
+
+    def record(self, run_id: str) -> bool:
+        """Claim the run's one finding; False when one was already recorded."""
+        with self._lock:
+            if run_id in self._recorded:
+                return False
+            self._recorded.add(run_id)
+            return True
+
+
+def select_observed_case(
+    arguments: dict[str, Any],
+    context: ToolContext,
+    store: TransactionStore | None,
+    profile: TraversalProfile | None,
+    coverage: VerifiedDownloadSurfaces | None,
+) -> ObservedDownloadCase | ToolOutput:
+    """Validate an observed-download selector exactly as file_download_plan does.
+
+    Returns the case, or the error output (nothing is planned or sent). The baseline must be
+    a successful GET download this worker recorded and may cite; selector and probe errors
+    show only the allow-listed constant messages and the valid selectors of that baseline."""
+    location = arguments.get("mutation_location")
+    expected = (
+        {"baseline_transaction_id", "mutation_location", "parameter"}
+        if location == "query"
+        else {
+            "baseline_transaction_id",
+            "mutation_location",
+            "path_segment_index",
+        }
+    )
+    if profile is None:
+        expected.add("probe_values")
+    if store is None or set(arguments) != expected:
+        return ToolOutput("Invalid observed download plan", is_error=True)
+    cid = arguments["baseline_transaction_id"]
+    if not isinstance(cid, str) or cid not in context.evidence_ids:
+        return ToolOutput("Use an observed HTTP download from this run", is_error=True)
+    record = store.get(context.run_id, cid)
+    if record is None or record.get("run_id") != context.run_id:
+        return ToolOutput("Use an observed HTTP download from this run", is_error=True)
+    try:
+        parameter = arguments.get("parameter")
+        if location == "path_segment":
+            # Eligibility first: selector hints are only for a real GET download.
+            if not _eligible_download(record):
+                raise ValueError("A successful observed GET download is required")
+            segments = urlsplit(record["request"]["url"]).path.split("/")
+            index = arguments["path_segment_index"]
+            if type(index) is not int or not 0 <= index < len(segments):
+                raise ValueError("Invalid path segment index")
+            parameter = segments[index]
+        selected = ObservedDownloadCase.from_record(
+            record,
+            location=location,
+            parameter=parameter,
+            # A profile generates its own bounded values (single or coupled).
+            probe_values=None if profile else arguments["probe_values"],
+            profile=profile,
+        )
+    except ValueError as exc:
+        detail = str(exc).strip()
+        if detail in _SELECTOR_MISMATCH_ERRORS and _eligible_download(record):
+            msg = _selector_error(detail, record["request"]["url"], arguments.get("parameter"))
+        elif detail in _PUBLIC_SELECTOR_ERRORS:
+            msg = f"{_INVALID_SELECTOR}: {detail}"
+        else:
+            msg = _INVALID_SELECTOR
+        return ToolOutput(msg, is_error=True)
+    except (AttributeError, KeyError, TypeError, StopIteration):
+        return ToolOutput(_INVALID_SELECTOR, is_error=True)
+    if coverage is not None and coverage.covered(
+        store,
+        context.run_id,
+        *surface_keys(record, selected.mutation_location, selected.parameter),
+    ):
+        return ToolOutput(
+            "An equivalent download surface was already verified in this run",
+            is_error=True,
+        )
+    return selected
+
+
+def observed_selector_schema(profile: TraversalProfile | None) -> dict[str, Any]:
+    """The argument schema of an observed-download selector (file_download_plan without an
+    operator case, and file_download_verify_flow)."""
+    probe_values = (
+        {}
+        if profile
+        else {
+            "probe_values": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {"type": "string"},
+            }
+        }
+    )
+    required_probe = [] if profile else ["probe_values"]
+    return {
+        "type": "object",
+        "oneOf": [
+            {
+                "properties": {
+                    "baseline_transaction_id": {"type": "string"},
+                    "mutation_location": {"const": "query"},
+                    "parameter": {"type": "string"},
+                    **probe_values,
+                },
+                "required": [
+                    "baseline_transaction_id",
+                    "mutation_location",
+                    "parameter",
+                    *required_probe,
+                ],
+                "additionalProperties": False,
+            },
+            {
+                "properties": {
+                    "baseline_transaction_id": {"type": "string"},
+                    "mutation_location": {"const": "path_segment"},
+                    "path_segment_index": {"type": "integer", "minimum": 0},
+                    **probe_values,
+                },
+                "required": [
+                    "baseline_transaction_id",
+                    "mutation_location",
+                    "path_segment_index",
+                    *required_probe,
+                ],
+                "additionalProperties": False,
+            },
+        ],
+    }
 
 
 def file_download_plan_tool(
@@ -133,67 +277,10 @@ def file_download_plan_tool(
                 return ToolOutput("This operator plan takes no arguments", is_error=True)
             selected = case
         else:
-            location = arguments.get("mutation_location")
-            expected = (
-                {"baseline_transaction_id", "mutation_location", "parameter"}
-                if location == "query"
-                else {
-                    "baseline_transaction_id",
-                    "mutation_location",
-                    "path_segment_index",
-                }
-            )
-            if profile is None:
-                expected.add("probe_values")
-            if store is None or set(arguments) != expected:
-                return ToolOutput("Invalid observed download plan", is_error=True)
-            cid = arguments["baseline_transaction_id"]
-            if not isinstance(cid, str) or cid not in context.evidence_ids:
-                return ToolOutput("Use an observed HTTP download from this run", is_error=True)
-            record = store.get(context.run_id, cid)
-            if record is None or record.get("run_id") != context.run_id:
-                return ToolOutput("Use an observed HTTP download from this run", is_error=True)
-            try:
-                parameter = arguments.get("parameter")
-                if location == "path_segment":
-                    # Eligibility first: selector hints are only for a real GET download.
-                    if not _eligible_download(record):
-                        raise ValueError("A successful observed GET download is required")
-                    segments = urlsplit(record["request"]["url"]).path.split("/")
-                    index = arguments["path_segment_index"]
-                    if type(index) is not int or not 0 <= index < len(segments):
-                        raise ValueError("Invalid path segment index")
-                    parameter = segments[index]
-                selected = ObservedDownloadCase.from_record(
-                    record,
-                    location=location,
-                    parameter=parameter,
-                    # A profile generates its own bounded values (single or coupled).
-                    probe_values=None if profile else arguments["probe_values"],
-                    profile=profile,
-                )
-            except ValueError as exc:
-                detail = str(exc).strip()
-                if detail in _SELECTOR_MISMATCH_ERRORS and _eligible_download(record):
-                    msg = _selector_error(
-                        detail, record["request"]["url"], arguments.get("parameter")
-                    )
-                elif detail in _PUBLIC_SELECTOR_ERRORS:
-                    msg = f"{_INVALID_SELECTOR}: {detail}"
-                else:
-                    msg = _INVALID_SELECTOR
-                return ToolOutput(msg, is_error=True)
-            except (AttributeError, KeyError, TypeError, StopIteration):
-                return ToolOutput(_INVALID_SELECTOR, is_error=True)
-            if coverage is not None and coverage.covered(
-                store,
-                context.run_id,
-                *surface_keys(record, selected.mutation_location, selected.parameter),
-            ):
-                return ToolOutput(
-                    "An equivalent download surface was already verified in this run",
-                    is_error=True,
-                )
+            chosen = select_observed_case(arguments, context, store, profile, coverage)
+            if isinstance(chosen, ToolOutput):
+                return chosen
+            selected = chosen
         if not plans.put(context.run_id, selected):
             return ToolOutput("This run already has a different download plan", is_error=True)
         requests = selected.plan()
@@ -245,63 +332,7 @@ def file_download_plan_tool(
         parameters=(
             {"type": "object", "properties": {}, "additionalProperties": False}
             if case is not None
-            else {
-                "type": "object",
-                "oneOf": [
-                    {
-                        "properties": {
-                            "baseline_transaction_id": {"type": "string"},
-                            "mutation_location": {"const": "query"},
-                            "parameter": {"type": "string"},
-                            **(
-                                {}
-                                if profile
-                                else {
-                                    "probe_values": {
-                                        "type": "array",
-                                        "minItems": 1,
-                                        "maxItems": 8,
-                                        "items": {"type": "string"},
-                                    }
-                                }
-                            ),
-                        },
-                        "required": [
-                            "baseline_transaction_id",
-                            "mutation_location",
-                            "parameter",
-                            *([] if profile else ["probe_values"]),
-                        ],
-                        "additionalProperties": False,
-                    },
-                    {
-                        "properties": {
-                            "baseline_transaction_id": {"type": "string"},
-                            "mutation_location": {"const": "path_segment"},
-                            "path_segment_index": {"type": "integer", "minimum": 0},
-                            **(
-                                {}
-                                if profile
-                                else {
-                                    "probe_values": {
-                                        "type": "array",
-                                        "minItems": 1,
-                                        "maxItems": 8,
-                                        "items": {"type": "string"},
-                                    }
-                                }
-                            ),
-                        },
-                        "required": [
-                            "baseline_transaction_id",
-                            "mutation_location",
-                            "path_segment_index",
-                            *([] if profile else ["probe_values"]),
-                        ],
-                        "additionalProperties": False,
-                    },
-                ],
-            }
+            else observed_selector_schema(profile)
         ),
         handler=handler,
         compaction=CompactionPolicy(

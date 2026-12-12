@@ -42,6 +42,7 @@ _XSS_API_SPA_ROLES = (
 # it as a host verifier (HostVerifierAttestation), not as a VerifiedXssExecution: its evidence
 # is the captures that call produced itself, never earlier evidence IDs.
 _XSS_STORED_FLOW_NAME = "xss_verify_stored_flow"
+_FILE_DOWNLOAD_FLOW_NAME = "file_download_verify_flow"
 _XSS_BROWSER_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic",
     "xss_browser_observe_admin_stored",
@@ -1431,23 +1432,33 @@ def _file_download_proofs(run, workers, snapshots):
             index = proof.finding_index
             ids = proof.evidence_call_ids
             verifier = by_id.get(proof.verifier_call_id)
+            # ENH-05: a flow call is its own plan; only its first capture (the observed GET)
+            # is a worker call, every later one is a GET that very call sent.
+            flow = verifier is not None and verifier.tool_name == _FILE_DOWNLOAD_FLOW_NAME
             if (
                 type(index) is not int
                 or not 0 <= index < len(result.findings)
                 or verifier is None
-                or verifier.tool_name != "file_download_verify"
+                or verifier.tool_name not in {"file_download_verify", _FILE_DOWNLOAD_FLOW_NAME}
                 or len(ids) < 3
                 or len(set(ids)) != len(ids)
-                or not set(ids).issubset(evidence_ids)
+                or not set(ids[:1] if flow else ids).issubset(evidence_ids)
             ):
                 continue
             verifier_position = positions[proof.verifier_call_id]
-            if not any(
-                finder < plan < verifier_position
-                and positions.get(ids[0], verifier_position) < finder
-                and all(positions.get(call_id, -1) > plan for call_id in ids[1:])
-                for finder in finder_positions for plan in plan_positions
-            ):
+            if flow:
+                ordered = any(
+                    positions.get(ids[0], verifier_position) < finder < verifier_position
+                    for finder in finder_positions
+                )
+            else:
+                ordered = any(
+                    finder < plan < verifier_position
+                    and positions.get(ids[0], verifier_position) < finder
+                    and all(positions.get(call_id, -1) > plan for call_id in ids[1:])
+                    for finder in finder_positions for plan in plan_positions
+                )
+            if not ordered:
                 continue
             finding = result.findings[index]
             if (
@@ -1459,9 +1470,13 @@ def _file_download_proofs(run, workers, snapshots):
                 continue
             records = [artifact.masked_transactions.get(call_id) for call_id in ids]
             if any(
-                (activity := by_id.get(call_id)) is None
-                or activity.tool_name not in {"http_request", "http_send"}
-                or positions[call_id] >= verifier_position
+                (
+                    _flow_capture_mismatch(call_id, record, by_id, proof.verifier_call_id)
+                    if flow and position > 0
+                    else (activity := by_id.get(call_id)) is None
+                    or activity.tool_name not in {"http_request", "http_send"}
+                    or positions[call_id] >= verifier_position
+                )
                 or record is None
                 or record.get("run_id") != artifact.worker_run_id
                 or record.get("transaction_id") != call_id
@@ -1470,7 +1485,7 @@ def _file_download_proofs(run, workers, snapshots):
                 or record.get("response") is None
                 or (record.get("execution") or {}).get("error")
                 or (record.get("execution") or {}).get("timeout")
-                for call_id, record in zip(ids, records, strict=True)
+                for position, (call_id, record) in enumerate(zip(ids, records, strict=True))
             ):
                 continue
             urls = [record["request"]["url"] for record in records]
@@ -1491,6 +1506,19 @@ def _file_download_proofs(run, workers, snapshots):
                 continue
             rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
     return rows
+
+
+def _flow_capture_mismatch(call_id, record, by_id, verifier_call_id):
+    """Whether a later capture of a file_download_verify_flow chain is not a GET that flow call
+    sent: it must be no tool call of its own and its stored record must name that call as its
+    producer (the run, transaction and response checks follow in the caller)."""
+    return (
+        call_id in by_id
+        or not isinstance(record, dict)
+        or record.get("producer_call_id") != verifier_call_id
+        or not isinstance(record.get("request"), dict)
+        or record["request"].get("method") != "GET"
+    )
 
 
 def _sqli_proofs(run, workers, snapshots):

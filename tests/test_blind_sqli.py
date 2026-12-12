@@ -479,3 +479,184 @@ def test_verifier_schema_states_the_twelve_sample_order():
     text = verify.parameters["properties"]["transaction_ids"]["description"]
     assert "exactly 12" in text and "restoration x3 (10-12)" in text
     assert "exactly 12" in verify.description
+
+
+# --- ENH-05 argument ergonomics. Contract owner: blind_sqli_tools.verify. The verifier still
+# grades exactly every HTTP attempt of the run in collection order; omitting transaction_ids
+# only lets the host name that set. Observable failure otherwise: a worker that cannot list
+# the IDs exactly (Qwen 3/3) never reaches a verdict, or an error leaks a value it was given.
+
+
+def _planned_store(rows: list[dict], case: dict | None = None):
+    store = TransactionStore()
+    for row in rows:
+        store.add("run", copy.deepcopy(row))
+    plan, verify = (tool.handler for tool in blind_sqli_tools(store))
+    assert not plan(case or case_for(), ToolContext("run", "plan")).is_error
+    return store, verify
+
+
+def test_omitted_transaction_ids_verify_every_attempt_like_the_explicit_list():
+    case = case_for()
+    rows = records_for(case)
+    ids = [row["transaction_id"] for row in rows]
+    _store, implicit = _planned_store(rows)
+    _store, explicit = _planned_store(rows)
+    context = ToolContext("run", "verify", frozenset(ids))
+
+    by_host = implicit({}, context)
+    by_model = explicit({"transaction_ids": ids}, context)
+    assert not by_host.is_error and by_host.content == by_model.content
+    assert by_host.findings == by_model.findings
+    assert by_host.findings[0].verdict == Verdict.FAIL
+    assert [ref.call_id for ref in by_host.findings[0].evidence] == ids
+    # Still one finding per run.
+    assert implicit({}, context).is_error
+
+
+def test_omitted_ids_cannot_bypass_evidence_or_attempt_count_rules():
+    case = case_for()
+    rows = records_for(case)
+    ids = [row["transaction_id"] for row in rows]
+    _store, verify = _planned_store(rows)
+    output = verify({}, ToolContext("run", "verify", frozenset(ids[1:])))
+    assert output.is_error and not output.findings
+    document = json.loads(output.content)
+    assert document["error"] == "evidence_unavailable"
+    assert document["unavailable_transaction_ids"] == ["tx-0"]
+    # Thirteen attempts (an extra normal capture) are graded as a whole: REVIEW, never FAIL.
+    extra = copy.deepcopy(rows[0])
+    extra["transaction_id"] = "normal-capture"
+    _store, verify = _planned_store([extra, *rows])
+    all_ids = ["normal-capture", *ids]
+    (finding,) = verify({}, ToolContext("run", "verify", frozenset(all_ids))).findings
+    assert finding.verdict == Verdict.REVIEW and "received 13." in finding.rationale
+
+
+def test_omitted_ids_before_the_plan_is_sent_name_the_pending_samples_and_record_nothing():
+    case = case_for()
+    rows = records_for(case)
+    store, verify = _planned_store(rows[:7])
+    context = ToolContext("run", "verify", frozenset(row["transaction_id"] for row in rows))
+    output = verify({}, context)
+    assert output.is_error and not output.findings
+    document = json.loads(output.content)
+    assert document["error"] == "plan_incomplete"
+    assert document["attempted_transaction_ids"] == [f"tx-{i}" for i in range(7)]
+    assert document["pending_samples"][0] == "Sample 8 (predicate-false 2/3)"
+    assert len(document["pending_samples"]) == 5
+    assert "requests[7] onward" in document["next_action"]
+    # Nothing was recorded: completing the plan then verifying succeeds.
+    for row in rows[7:]:
+        store.add("run", copy.deepcopy(row))
+    (finding,) = verify({}, context).findings
+    assert finding.verdict == Verdict.FAIL
+
+
+def test_plan_incomplete_names_an_off_plan_attempt():
+    case = case_for()
+    rows = records_for(case)
+    stray = copy.deepcopy(rows[0])
+    stray["transaction_id"] = "stray"
+    stray["request"]["url"] = "https://example.test/search?tenant=blue&account=other"
+    _store, verify = _planned_store([rows[0], stray, rows[1]])
+    document = json.loads(verify({}, ToolContext("run", "verify", frozenset())).content)
+    assert document["error"] == "plan_incomplete"
+    assert "Sample 2 (baseline 2/3) is not the planned request" in document["next_action"]
+    assert "requests[" not in document["next_action"]
+
+
+def test_mismatched_ids_list_this_runs_attempts_without_echoing_supplied_values():
+    case = case_for()
+    rows = records_for(case)
+    ids = [row["transaction_id"] for row in rows]
+    _store, verify = _planned_store(rows)
+    context = ToolContext("run", "verify", frozenset(ids))
+
+    secret = "private-session-7a91"
+    output = verify({"transaction_ids": [secret, *ids[1:]]}, context)
+    assert output.is_error and not output.findings
+    assert secret not in output.content
+    document = json.loads(output.content)
+    assert document["error"] == "transaction_ids_mismatch"
+    assert "Supplied 12 ID(s); this run has 12 HTTP attempt(s)" in document["message"]
+    assert document["unknown_id_positions"] == [1]
+    assert document["omitted_transaction_ids"] == ["tx-0"]
+    assert document["attempted_transaction_ids"] == ids
+    assert document["reordered"] is False
+
+    reordered = json.loads(verify({"transaction_ids": ids[::-1]}, context).content)
+    assert reordered["reordered"] is True and reordered["unknown_id_positions"] == []
+
+    short = json.loads(verify({"transaction_ids": ids[:5]}, context).content)
+    assert short["omitted_transaction_ids"] == ids[5:]
+    # Paired: the suggested call is accepted.
+    assert verify({"transaction_ids": document["attempted_transaction_ids"]}, context).findings
+
+
+def test_undeclared_arguments_are_counted_not_echoed():
+    _store, verify = _planned_store(records_for(case_for()))
+    output = verify({"verdict": "PASS", "private-key": "x"}, ToolContext("run", "verify"))
+    assert output.is_error and not output.findings
+    assert "2 other argument(s)" in output.content
+    assert "private-key" not in output.content and "verdict" not in output.content
+
+
+def test_verify_before_plan_and_invalid_plan_state_the_expected_schema():
+    plan, verify = (tool.handler for tool in blind_sqli_tools(TransactionStore()))
+    before = verify({}, ToolContext("run", "verify"))
+    assert before.is_error and "Call blind_sqli_plan" in before.content
+    assert "parameter_kind (string or number)" in before.content
+    invalid = case_for()
+    del invalid["oracle"]
+    rejected = plan(invalid, ToolContext("run", "plan"))
+    assert rejected.is_error and "missing case field(s): oracle" in rejected.content
+    assert "oracle (content or status_redirect)" in rejected.content
+
+
+def test_a_changed_plan_names_the_changed_arguments_only():
+    plan = blind_sqli_tools(TransactionStore())[0].handler
+    assert not plan(case_for(), ToolContext("run", "plan")).is_error
+    changed = case_for()
+    changed["fields"]["account"] = "private-baseline-value"
+    output = plan(changed, ToolContext("run", "plan-again"))
+    assert output.is_error and "Differs in: fields." in output.content
+    assert "private-baseline-value" not in output.content
+    assert not plan(case_for(), ToolContext("run", "plan-same")).is_error
+
+
+def test_verify_schema_makes_transaction_ids_optional_and_plan_says_so():
+    plan, verify = blind_sqli_tools(TransactionStore())
+    assert "required" not in verify.parameters
+    assert "Optional" in verify.parameters["properties"]["transaction_ids"]["description"]
+    assert "no arguments" in verify.description
+    output = json.loads(plan.handler(case_for(), ToolContext("run", "plan")).content)
+    assert output["required_http_attempt_count"] == 12
+    assert "blind_sqli_verify with no arguments" in output["instructions"]
+
+
+def test_executor_accepts_the_no_argument_verify_call():
+    from base_harness.config import PolicyConfig, ToolLimits
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import DefaultToolExecutor, ToolRegistry
+    from base_harness.types import ToolCall, ToolStatus
+
+    case = case_for()
+    rows = records_for(case)
+    store = TransactionStore()
+    for row in rows:
+        store.add("run", copy.deepcopy(row))
+    registry = ToolRegistry()
+    registry.register_all(blind_sqli_tools(store))
+    executor = DefaultToolExecutor(registry, DefaultPolicyGuard(PolicyConfig()), ToolLimits())
+    assert not registry.get("blind_sqli_plan").handler(case, ToolContext("run", "plan")).is_error
+    ids = frozenset(row["transaction_id"] for row in rows)
+    rejected = executor.execute(
+        ToolCall("v0", "blind_sqli_verify", {"transaction_ids": "tx-0,tx-1"}),
+        ToolContext("run", "v0", ids),
+    )
+    assert rejected.status is ToolStatus.INVALID_ARGS
+    result = executor.execute(
+        ToolCall("v1", "blind_sqli_verify", {}), ToolContext("run", "v1", ids)
+    )
+    assert result.status is ToolStatus.OK and result.findings[0].verdict == Verdict.FAIL

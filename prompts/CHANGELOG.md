@@ -1,11 +1,21 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-12 13:32 KST (UTC+09:00)
+수정 일시: 2026-12-12 18:48 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-12 (ENH-05) 파일 다운로드 한 번 호출 검증기와 `blind_sqli_verify` 인자 생략
+
+근거: [알려진 이슈](../docs/engineering/known-issues.md)의 ENH-05(Qwen `blind_sqli_verify` 3/3 실패, 파일 다운로드 4단계 직렬 체인)와 Orca 작업 `task_4020aeb2a017`. 스크립트 시험(`tests/test_file_download_verify_flow.py`, `tests/test_blind_sqli.py`)으로만 확인했고, 실제 제공자 모델이 새 문장을 읽고 한 번 호출 경로나 인자 생략 형식을 고르는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `tools/file_download_verify_flow/description.md`(새 파일) | 관찰 다운로드 선택자 인자만 받아 호스트가 계획한 GET을 이 워커의 `http_request` 범위·승인으로 직접 보내고 같은 검증기로 판정을 기록한다는 설명, 기존 체인과 섞지 말 것, 거부·`incomplete_download_plan`의 뜻 | 계획→요청 N회→검증 체인이 소모하는 턴을 한 호출로 줄인다 |
+| `worker/layers/file_download.md`, `skills/file-download-prove/SKILL.md` | 도구 목록에 `file_download_verify_flow`가 있으면 한 번 호출 경로를 권하고 두 경로를 섞지 말라는 문장 | 도구가 등록된 실행에서만 의미가 있도록 조건부로 썼다 |
+| `tools/sqli/blind_verdict.md` | 3단계를 "인자 없이 `blind_sqli_verify` 한 번 호출(호스트가 이 실행의 모든 시도 ID를 수집 순서대로 사용)"로 바꾸고, 그 전에 다른 요청을 보내지 말 것과 오류는 아무것도 기록하지 않는다는 문장 | ID 목록을 정확히 옮기지 못해 실패하던 모델이 같은 검증을 인자 없이 받게 한다 |
 
 ## 2026-12-12 (Coverage Unlock Close) `auth-tamper` 스킬과 `auth_tamper` 프로필 카드, `passive-verify` 스킬 초안
 

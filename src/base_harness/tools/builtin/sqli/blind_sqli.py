@@ -37,6 +37,16 @@ _ORDER_TEXT = (
     "baseline x3 (samples 1-3), predicate-true x3 (4-6), predicate-false x3 (7-9), "
     "restoration x3 (10-12)"
 )
+# Shown with a rejected plan so the next call can be corrected without guessing the schema.
+_PLAN_SCHEMA_HINT = (
+    "Expected arguments: url (absolute http(s) URL, no fragment), transport (get_query, "
+    "form_urlencoded or json_body), parameter (the tested key of fields), fields (object of "
+    "the baseline field values, including parameter; strings, numbers or booleans), oracle "
+    "(content or status_redirect), parameter_kind (string or number); optional "
+    "content_pointer (RFC 6901 JSON Pointer into a JSON response body, content oracle only)."
+)
+# At most this many host transaction IDs are listed in one verifier error.
+_MAX_LISTED_IDS = 48
 _ORACLES = ("content", "status_redirect")
 _KINDS = ("string", "number")
 _AUTH_OR_CONTEXT_STATUSES = {401, 403, 407, 408, 429}
@@ -495,6 +505,129 @@ def evaluate(case: dict, records: list[dict]) -> Finding:
     )
 
 
+def _matches_planned(record: Any, expected: Mapping[str, Any]) -> bool:
+    """Whether a stored attempt is the planned request (method, URL and body text)."""
+    request = record.get("request") if isinstance(record, Mapping) else None
+    body = request.get("body") if isinstance(request, Mapping) else None
+    text = body.get("text") if isinstance(body, Mapping) else None
+    return (
+        isinstance(request, Mapping)
+        and request.get("method") == expected["method"]
+        and request.get("url") == expected["url"]
+        and (text or "") == expected.get("body", "")
+    )
+
+
+def _plan_incomplete(case: Mapping[str, Any], attempted: list[tuple[str, Any]]) -> ToolOutput:
+    """The run has sent fewer than the 12 planned requests and asked the host for the IDs.
+
+    Diagnostic only: nothing is recorded, and the explicit form still records REVIEW."""
+    attempted_ids = [transaction_id for transaction_id, _record in attempted]
+    sent = len(attempted)
+    expected = requests_for(dict(case))
+    off_plan = next(
+        (
+            index for index, (_tid, record) in enumerate(attempted)
+            if not _matches_planned(record, expected[index])
+        ),
+        None,
+    )
+    if off_plan is None:
+        action = (
+            f"Send the remaining planned requests (requests[{sent}] onward of the "
+            "blind_sqli_plan result) in order, then call blind_sqli_verify with no arguments "
+            "again. If they cannot be sent, pass transaction_ids equal to "
+            "attempted_transaction_ids to record REVIEW."
+        )
+    else:
+        action = (
+            f"{_sample_label(off_plan)} is not the planned request (an extra, retried or "
+            "changed request), so this run can no longer reach PASS or FAIL. Pass "
+            "transaction_ids equal to attempted_transaction_ids to record REVIEW, or leave "
+            "the parameter to a fresh worker that sends only the plan."
+        )
+    return ToolOutput(
+        json.dumps(
+            {
+                "error": "plan_incomplete",
+                "message": (
+                    f"This run has {sent} HTTP attempt(s); the plan needs exactly "
+                    f"{_REQUIRED_SAMPLES}: {_ORDER_TEXT}."
+                ),
+                "attempted_transaction_ids": attempted_ids[:_MAX_LISTED_IDS],
+                "pending_samples": [
+                    _sample_label(index) for index in range(sent, _REQUIRED_SAMPLES)
+                ],
+                "next_action": "Nothing was recorded. " + action,
+            },
+            ensure_ascii=False,
+        ),
+        is_error=True,
+    )
+
+
+def _id_mismatch(supplied: list[Any], attempted_ids: list[str]) -> ToolOutput:
+    """Why explicit transaction_ids differ from this run's attempts, in host values only:
+    supplied entries are described by position, never echoed."""
+    known = set(attempted_ids)
+    unknown_positions = [
+        position
+        for position, value in enumerate(supplied, start=1)
+        if not isinstance(value, str) or value not in known
+    ]
+    supplied_known = [value for value in supplied if isinstance(value, str) and value in known]
+    omitted = [value for value in attempted_ids if value not in set(supplied_known)]
+    duplicates = len(supplied_known) - len(set(supplied_known))
+    reordered = (
+        not unknown_positions
+        and not omitted
+        and not duplicates
+        and supplied_known != attempted_ids
+    )
+    count = len(attempted_ids)
+    if count == _REQUIRED_SAMPLES:
+        outcome = "This run holds exactly the planned number of attempts."
+    elif count < _REQUIRED_SAMPLES:
+        outcome = (
+            f"This run holds {count} attempt(s), fewer than the {_REQUIRED_SAMPLES} planned: "
+            "send the remaining planned requests in order before verifying, or the result "
+            "can only be REVIEW."
+        )
+    else:
+        outcome = (
+            f"This run holds {count} attempts, more than the {_REQUIRED_SAMPLES} planned: "
+            "the result can only be REVIEW; a fresh worker that sends only the plan is needed "
+            "for a PASS or FAIL."
+        )
+    return ToolOutput(
+        json.dumps(
+            {
+                "error": "transaction_ids_mismatch",
+                "message": (
+                    "Use every HTTP attempt ID from this run in exact collection order; "
+                    "cross-run, duplicate, reordered, or cherry-picked evidence is rejected. "
+                    f"Supplied {len(supplied)} ID(s); this run has {count} HTTP attempt(s); "
+                    f"the plan needs exactly {_REQUIRED_SAMPLES}: {_ORDER_TEXT}."
+                ),
+                "unknown_id_positions": unknown_positions[:_MAX_LISTED_IDS],
+                "omitted_transaction_ids": omitted[:_MAX_LISTED_IDS],
+                "duplicate_count": duplicates,
+                "reordered": reordered,
+                "attempted_transaction_ids": attempted_ids[:_MAX_LISTED_IDS],
+                "attempted_count": count,
+                "attempt_count_note": outcome,
+                "next_action": (
+                    "Nothing was recorded. Call blind_sqli_verify with no arguments (the host "
+                    "uses attempted_transaction_ids in collection order), or pass exactly "
+                    "that list."
+                ),
+            },
+            ensure_ascii=False,
+        ),
+        is_error=True,
+    )
+
+
 def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
     """Return the guarded planner and deterministic verifier for this profile."""
 
@@ -506,13 +639,24 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
             candidate = _normalise_case(arguments)
             requests = requests_for(candidate)
         except (KeyError, TypeError, ValueError) as exc:
-            return ToolOutput(f"Invalid Boolean-only SQLi plan: {exc}", is_error=True)
+            return ToolOutput(
+                f"Invalid Boolean-only SQLi plan: {exc}. {_PLAN_SCHEMA_HINT} Nothing was planned.",
+                is_error=True,
+            )
 
         existing = planned.get(context.run_id)
         if existing is not None:
             if candidate != existing:
+                # Argument names only: the values may hold the target's own data.
+                changed = sorted(
+                    key for key in set(candidate) | set(existing)
+                    if candidate.get(key) != existing.get(key)
+                )
                 return ToolOutput(
-                    "This run already has a different immutable Boolean-only SQLi plan.",
+                    "This run already has a different immutable Boolean-only SQLi plan. "
+                    f"Differs in: {', '.join(changed)}. Call blind_sqli_plan again only with "
+                    "exactly the first plan's arguments (it returns the same 12 requests); "
+                    "another parameter or endpoint needs a fresh worker.",
                     is_error=True,
                 )
             candidate = existing
@@ -533,9 +677,13 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
                         "restoration x3",
                     ],
                     "requests": requests,
+                    "required_http_attempt_count": _REQUIRED_SAMPLES,
                     "instructions": (
                         "Send all 12 requests in order and retain every attempt. Then call "
-                        "blind_sqli_verify with transaction_ids only. Do not use response timing."
+                        "blind_sqli_verify with no arguments: the host verifies every HTTP "
+                        "attempt of this run in collection order (passing transaction_ids is "
+                        "optional and must list exactly those IDs). Send no other request in "
+                        "this worker before verifying. Do not use response timing."
                     ),
                 },
                 ensure_ascii=False,
@@ -548,34 +696,69 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
         case = planned.get(context.run_id)
         if case is None:
             return ToolOutput(
-                "Call blind_sqli_plan in this run before verification.", is_error=True
+                "Call blind_sqli_plan in this run before verification. Nothing was recorded. "
+                + _PLAN_SCHEMA_HINT,
+                is_error=True,
             )
-        if set(arguments) != {"transaction_ids"}:
-            return ToolOutput("blind_sqli_verify accepts only transaction_ids.", is_error=True)
-        transaction_ids = arguments.get("transaction_ids")
-        if not isinstance(transaction_ids, list) or not transaction_ids:
-            return ToolOutput("transaction_ids must be a nonempty ordered array.", is_error=True)
+        if set(arguments) - {"transaction_ids"}:
+            # Undeclared keys are counted, never echoed.
+            return ToolOutput(
+                "blind_sqli_verify accepts only transaction_ids "
+                f"({len(set(arguments) - {'transaction_ids'})} other argument(s) given). "
+                "Call it with no arguments to verify every HTTP attempt of this run in "
+                "collection order. Nothing was recorded.",
+                is_error=True,
+            )
 
-        attempted_ids = []
+        attempted: list[tuple[str, Any]] = []
         for transaction_id in store.ids(context.run_id):
             record = store.get(context.run_id, transaction_id)
             if record is not None:
-                attempted_ids.append(transaction_id)
+                attempted.append((transaction_id, record))
+        attempted_ids = [transaction_id for transaction_id, _record in attempted]
+        if "transaction_ids" not in arguments:
+            # The host supplies exactly the set the explicit form must name, so nothing can be
+            # cherry-picked. A run that has not sent the whole plan yet is told what is
+            # missing instead of settling REVIEW for a sequence it may still complete.
+            if len(attempted_ids) < _REQUIRED_SAMPLES:
+                return _plan_incomplete(case, attempted)
+            transaction_ids = list(attempted_ids)
+        else:
+            transaction_ids = arguments["transaction_ids"]
+            if not isinstance(transaction_ids, list) or not transaction_ids:
+                return ToolOutput(
+                    "transaction_ids must be a nonempty ordered array of this run's HTTP "
+                    "attempt IDs, or omit it so the host uses every attempt in collection "
+                    "order. Nothing was recorded.",
+                    is_error=True,
+                )
         if transaction_ids != attempted_ids:
-            return ToolOutput(
-                "Use every HTTP attempt ID from this run in exact collection "
-                "order; cross-run, duplicate, reordered, or cherry-picked evidence is rejected. "
-                f"Supplied {len(transaction_ids)} ID(s); this run has {len(attempted_ids)} "
-                f"HTTP attempt(s); the plan needs exactly {_REQUIRED_SAMPLES}: {_ORDER_TEXT}.",
-                is_error=True,
-            )
-        if any(
-            transaction_id not in context.evidence_ids
-            and store.get(context.run_id, transaction_id).get("response") is not None
+            return _id_mismatch(transaction_ids, attempted_ids)
+        unavailable = [
+            transaction_id
             for transaction_id in transaction_ids
-        ):
+            if transaction_id not in context.evidence_ids
+            and store.get(context.run_id, transaction_id).get("response") is not None
+        ]
+        if unavailable:
             return ToolOutput(
-                "Every completed HTTP transaction must be available as evidence.",
+                json.dumps(
+                    {
+                        "error": "evidence_unavailable",
+                        "message": (
+                            "Every completed HTTP transaction must be available as evidence."
+                        ),
+                        "unavailable_transaction_ids": unavailable[:_MAX_LISTED_IDS],
+                        "unavailable_count": len(unavailable),
+                        "next_action": (
+                            "Nothing was recorded. These completed attempts are not citable "
+                            "evidence of this worker (for example a truncated or replaced "
+                            "result), so this run cannot be verified; a fresh worker must "
+                            "send the plan again."
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
                 is_error=True,
             )
 
@@ -618,15 +801,16 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
             "transaction_ids": {
                 "type": "array",
                 "description": (
-                    "Every HTTP attempt ID of this run in collection order. A verifiable set "
-                    f"is exactly {_REQUIRED_SAMPLES} IDs in plan order: {_ORDER_TEXT}."
+                    "Optional. Omit it to verify every HTTP attempt of this run in collection "
+                    "order. If given, it must list exactly those IDs in that order. A "
+                    f"verifiable set is exactly {_REQUIRED_SAMPLES} IDs in plan order: "
+                    f"{_ORDER_TEXT}."
                 ),
                 "items": {"type": "string", "minLength": 1},
                 "minItems": 1,
                 "uniqueItems": True,
             }
         },
-        "required": ["transaction_ids"],
         "additionalProperties": False,
     }
     return [
@@ -649,8 +833,11 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
         ToolSpec(
             "blind_sqli_verify",
             "Deterministically verify all same-run HTTP evidence and record one finding. "
-            "Pass every HTTP attempt ID of this run in order: exactly 12, as planned "
-            "(baseline x3, predicate-true x3, predicate-false x3, restoration x3).",
+            "Call it with no arguments after sending the plan: the host takes every HTTP "
+            "attempt ID of this run in collection order, which must be exactly 12, as planned "
+            "(baseline x3, predicate-true x3, predicate-false x3, restoration x3). Optional "
+            "transaction_ids must list exactly those IDs in that order. Errors name the "
+            "attempt IDs this run holds and record nothing.",
             verify_schema,
             verify,
         ),
