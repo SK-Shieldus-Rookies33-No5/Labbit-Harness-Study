@@ -1,7 +1,7 @@
 """ENH-06 checkpoint contracts that hold without running an engine.
 
 Protected contracts (RFC docs/engineering/enh06-sqlite-checkpoint-rfc.md, revision 5):
-- AT-17 census: every attribute `_RunAccumulator.__init__` assigns, every name `run()` binds
+- AT-17 census: each `_RunAccumulator.__init__` attribute, every name `_run_observed()` binds
   before its round loop, and every `EngineEventType` member has a row; every field of every
   stored dataclass is classed K or A. A new attribute, local, event or field fails here until
   someone classes it, instead of being silently stored or silently dropped.
@@ -74,12 +74,12 @@ def _init_attributes() -> set[str]:
 def test_every_accumulator_attribute_has_a_state_class() -> None:
     assigned = _init_attributes()
     assert assigned, "census read nothing"
-    assert assigned - set(checkpoint.ACCUMULATOR_CLASSES) == set()
+    assert assigned == set(checkpoint.ACCUMULATOR_CLASSES)
     assert set(checkpoint.ACCUMULATOR_CLASSES.values()) <= {"C", "R", "Z", "D", "bind"}
 
 
 class _RunScope(ast.NodeVisitor):
-    """Names bound in `run()`'s own scope: not inside nested functions, lambdas, classes or
+    """Names bound in `_run_observed()`: not inside nested functions, lambdas, classes or
     comprehensions (their own scopes). Loop and with targets count: they are run locals too."""
 
     def __init__(self) -> None:
@@ -108,7 +108,7 @@ class _RunScope(ast.NodeVisitor):
 
 
 def _loop_locals() -> tuple[set[str], set[str]]:
-    source = textwrap.dedent(inspect.getsource(runtime.ExplorationEngine.run))
+    source = textwrap.dedent(inspect.getsource(runtime.ExplorationEngine._run_observed))
     func = ast.parse(source).body[0]
     scope = _RunScope()
     for stmt in func.body:
@@ -122,7 +122,7 @@ def test_every_run_local_before_the_loop_has_a_state_class() -> None:
     names, functions = _loop_locals()
     assert {"acc", "seq_counter", "rounds", "work_deadline"} <= names, "census read nothing"
     # Nested functions are code, not state; every other name needs a row (2.2).
-    assert sorted(names - functions - set(checkpoint.LOOP_CLASSES)) == []
+    assert names - functions == set(checkpoint.LOOP_CLASSES)
 
 
 def test_every_engine_event_has_a_tail_row() -> None:

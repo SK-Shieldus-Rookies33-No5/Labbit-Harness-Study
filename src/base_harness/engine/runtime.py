@@ -1313,9 +1313,7 @@ class ExplorationEngine:
         def checkpoint_commit(round_index: int) -> None:
             """Call site 1 and 2 of 3.5: commit the previous iteration (J-3)."""
             assert checkpoint is not None
-            refresh = getattr(acc, "refresh_release", None)
-            if callable(refresh):
-                refresh()  # H6, before event_lock: a refresh may emit
+            acc.refresh_release()  # H6, before event_lock: a refresh may emit
             with event_lock:
                 checkpoint.commit_round(
                     round_index - 1, export_checkpoint, first=round_index == first_round

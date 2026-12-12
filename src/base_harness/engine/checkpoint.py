@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from base_harness.discovery_release import export_release_checkpoint, restore_release_checkpoint
 from base_harness.run_checkpoint import (
     FORMAT_VERSION,
     USER_VERSION,
@@ -128,8 +129,8 @@ ACCUMULATOR_CLASSES: Mapping[str, str] = {
     "_seen_tool_observations": "C",
     "_seen_transactions": "C",
     "_seen_finding_signatures": "C",
-    # Iter43 slice C (J-6), once merged: withdrawals C, the rest Z/D/R through its functions.
-    "discovery_release": "C",
+    # Iter43 slice C (J-6): withdrawals C, the rest Z/D/R through its functions.
+    "release": "C",
 }
 
 # Every name `ExplorationEngine.run` assigns at its top level before the round loop (2.2). "-"
@@ -309,13 +310,6 @@ def export_accumulator(acc: Any) -> ParticipantState:
 
 
 def _export_release(acc: Any) -> int:
-    """J-4/J-6 through Iter43's functions when slice C is merged; 0 for an engine without it."""
-    if getattr(acc, "discovery_release", None) is None:
-        return 0
-    try:
-        from base_harness.discovery_release import export_release_checkpoint  # type: ignore
-    except ImportError as exc:  # pragma: no cover - slice C ships both together
-        raise QuiescenceError(CloseReason.CONTRACT_VIOLATION, "release state") from exc
     checkpoint = export_release_checkpoint(acc)
     if not checkpoint.quiescent:
         reason = CloseReason(checkpoint.reason or CloseReason.WITHHELD_STATE.value)
@@ -361,7 +355,7 @@ class RestoredParticipant:
 
 def restore_accumulator(acc: Any, state: RestoredParticipant) -> None:
     """Replace the accumulator's collections from the store, keeping the objective node the
-    constructor built from the rebuilt spec (2.1). Release state: J-5 step 3 (when present)."""
+    constructor built from the rebuilt spec (2.1). Release state: J-5 step 3."""
     col = state.collections
     for name in _ACC_SCALARS:
         setattr(acc, name, int(state.scalars[name]))
@@ -378,10 +372,7 @@ def restore_accumulator(acc: Any, state: RestoredParticipant) -> None:
     for name in _ACC_SETS:
         setattr(acc, name, set(col.get(name, [])))
     (acc.last_no_progress_candidates,) = col.get("last_no_progress_candidates", [None])
-    if getattr(acc, "discovery_release", None) is not None:
-        from base_harness.discovery_release import restore_release_checkpoint  # type: ignore
-
-        restore_release_checkpoint(acc, int(state.scalars.get("release_withdrawals", 0)))
+    restore_release_checkpoint(acc, int(state.scalars["release_withdrawals"]))
 
 
 def seeded_scope_matches(spec: ObjectiveSpec, run_id: str, restored_assets: Sequence[Any]) -> bool:
