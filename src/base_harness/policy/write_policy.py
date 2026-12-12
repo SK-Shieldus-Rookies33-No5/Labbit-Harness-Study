@@ -31,6 +31,8 @@ from threading import Lock
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+import httpx
+
 from base_harness.auth_contract import canonical_http_origin
 from base_harness.config import _url_path_matches, url_path_is_ambiguous
 from base_harness.types import PolicyDecision
@@ -91,9 +93,14 @@ _VALUE_TRANSFER_WORDS = frozenset({"transfer", "remit", "payment", "withdrawal",
 
 _TOKEN_SPLIT = re.compile(r"[^A-Za-z0-9]+")
 _CAMEL = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
-_MULTIPART_NAME = re.compile(
-    r'content-disposition:[^\r\n]*?\bname="([^"\r\n]*)"', re.IGNORECASE
+_HEADER_TOKEN = r"[!#$%&'*+\-.^_\x60|~0-9A-Za-z]+"
+_PART_HEADER = re.compile(rf"({_HEADER_TOKEN}):([^\x00-\x08\x0a-\x1f\x7f]*)")
+_MEDIA_TYPE = re.compile(rf"{_HEADER_TOKEN}/{_HEADER_TOKEN}")
+_MIME_PARAMETER = re.compile(
+    rf'[ \t]*;[ \t]*({_HEADER_TOKEN})[ \t]*=[ \t]*'
+    rf'({_HEADER_TOKEN}|"((?:[^"\\\x00-\x1f\x7f]|\\[ -~])*)")',
 )
+_MULTIPART_BOUNDARY = re.compile(r"[0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-]")
 _XML_NAME = re.compile(r"<\s*/?\s*([A-Za-z_][\w.:-]*)|\s([A-Za-z_][\w.:-]*)\s*=\s*[\"']")
 
 
@@ -236,7 +243,7 @@ def _parse_entry(raw: object, path: str, *, value_transfer: bool) -> WritePolicy
             raise WritePolicyError(
                 where, f"DELETE is not allowed in ruleset {WRITE_POLICY_RULESET}",
             )
-        if method not in WRITE_POLICY_METHODS:
+        if not isinstance(method, str) or method not in WRITE_POLICY_METHODS:
             raise WritePolicyError(where, "must be one of PATCH, POST, PUT")
         if method in seen:
             raise WritePolicyError(where, "duplicate method")
@@ -277,7 +284,7 @@ def parse_write_policy(raw: object, *, target_base_url: str) -> WritePolicy:
     if "mode" not in raw:
         raise WritePolicyError(f"{root}.mode", "is required")
     mode = raw["mode"]
-    if mode not in WRITE_POLICY_MODES:
+    if not isinstance(mode, str) or mode not in WRITE_POLICY_MODES:
         raise WritePolicyError(f"{root}.mode", "must be 'off' or 'test_account'")
     test_account = mode == "test_account"
     for key in ("lab_confirmed", "accounts", "allow"):
@@ -391,12 +398,71 @@ def _json_names(value: object, out: list[str]) -> None:
             _json_names(item, out)
 
 
-def _content_type(headers: object) -> str:
-    if isinstance(headers, dict):
-        for name, value in headers.items():
-            if isinstance(name, str) and name.lower() == "content-type" and isinstance(value, str):
-                return value.split(";", 1)[0].strip().lower()
-    return ""
+def _mime_parameters(suffix: str) -> dict[str, str] | None:
+    """Parse complete token or quoted-string parameters, refusing ambiguous duplicates."""
+    parameters: dict[str, str] = {}
+    suffix = suffix.rstrip(" \t")
+    position = 0
+    while position < len(suffix):
+        match = _MIME_PARAMETER.match(suffix, position)
+        if match is None:
+            return None
+        name, value, quoted = match.groups()
+        name = name.lower()
+        if name in parameters:
+            return None
+        parameters[name] = value if quoted is None else re.sub(r"\\(.)", r"\1", quoted)
+        position = match.end()
+    return parameters
+
+
+def _multipart_names(body: str, parameters: str) -> list[str] | None:
+    parsed = _mime_parameters(parameters)
+    boundary = parsed.get("boundary", "") if parsed is not None else ""
+    if not _MULTIPART_BOUNDARY.fullmatch(boundary):
+        return None
+    delimiter = f"--{boundary}"
+    if not body.startswith(delimiter + "\r\n"):
+        return None
+    # Inspect every boundary line, including malformed ones that a lenient parser may accept.
+    *parts, closing = body[len(delimiter):].split("\n" + delimiter)
+    if not parts or closing not in {"--", "--\r\n"}:
+        return None
+    names: list[str] = []
+    for part in parts:
+        if not part.startswith("\r\n") or not part.endswith("\r"):
+            return None
+        header_block, separator, _ = part[2:-1].partition("\r\n\r\n")
+        if not separator:
+            return None
+        headers: dict[str, str] = {}
+        for line in header_block.split("\r\n"):
+            match = _PART_HEADER.fullmatch(line)
+            if match is None:
+                return None
+            name, value = match.groups()
+            name = name.lower()
+            if name in headers:
+                return None
+            headers[name] = value.strip(" \t")
+        disposition, semicolon, arguments = headers.get("content-disposition", "").partition(";")
+        fields = _mime_parameters(semicolon + arguments)
+        if (
+            disposition.rstrip(" \t").lower() != "form-data"
+            or fields is None or not fields.get("name")
+            or any(name.startswith("name*") for name in fields)
+        ):
+            return None
+        if "content-type" in headers:
+            media_type, semicolon, arguments = headers["content-type"].partition(";")
+            media_type = media_type.rstrip(" \t").lower()
+            if (
+                not _MEDIA_TYPE.fullmatch(media_type) or media_type.startswith("multipart/")
+                or _mime_parameters(semicolon + arguments) is None
+            ):
+                return None
+        names.append(fields["name"])
+    return names
 
 
 def body_field_names(body: str, headers: object) -> list[str] | None:
@@ -404,9 +470,19 @@ def body_field_names(body: str, headers: object) -> list[str] | None:
 
     JSON, form, multipart and XML bodies are tokenized; a body with no Content-Type counts as
     JSON only if it parses as JSON. Any other content type with a body is refused."""
+    types = [
+        value for name, value in headers.items()
+        if isinstance(name, str) and name.lower() == "content-type"
+    ] if isinstance(headers, dict) else []
+    if len(types) > 1 or (types and not isinstance(types[0], str)):
+        return None
+    content_type = types[0] if types else ""
+    media_type, semicolon, parameters = content_type.partition(";")
+    kind = media_type.strip(" \t").lower()
+    if kind == "multipart/form-data":
+        return _multipart_names(body, semicolon + parameters)
     if not body:
         return []
-    kind = _content_type(headers)
     names: list[str] = []
     if kind == "application/json" or kind.endswith("+json") or not kind:
         try:
@@ -421,8 +497,6 @@ def body_field_names(body: str, headers: object) -> list[str] | None:
         except ValueError:
             return None
         return [name for name, _value in pairs]
-    if kind == "multipart/form-data":
-        return _MULTIPART_NAME.findall(body)
     if kind in {"application/xml", "text/xml"} or kind.endswith("+xml"):
         for element, attribute in _XML_NAME.findall(body):
             names.append(element or attribute)
@@ -464,9 +538,21 @@ def screen_write(
     if _origin_or_none(f"{parts.scheme}://{parts.netloc}") != policy.target_origin:  # W1
         return _deny(WRITE_POLICY_CROSS_ORIGIN, _NOT_TARGET)
     path = parts.path or "/"
+    ambiguous = "write path is ambiguous; use its plain spelling"
     if url_path_is_ambiguous(path):  # W2
-        return _deny(WRITE_POLICY_PATH_AMBIGUOUS, "write path is ambiguous; use its plain spelling")
-    segments = [segment for segment in unquote(path).split("/") if segment]
+        return _deny(WRITE_POLICY_PATH_AMBIGUOUS, ambiguous)
+    try:
+        canonical_path = urlsplit(canonical_write_url(url)).path
+        canonical_deny = [
+            urlsplit(canonical_write_url(policy.target_origin + pattern)).path
+            for pattern in policy.deny
+        ]
+    except ValueError:
+        return _deny(WRITE_POLICY_PATH_AMBIGUOUS, ambiguous)
+    if url_path_is_ambiguous(canonical_path):
+        return _deny(WRITE_POLICY_PATH_AMBIGUOUS, ambiguous)
+    decoded_path = unquote(canonical_path)
+    segments = [segment for segment in decoded_path.split("/") if segment]
     query_names = [name for name, _value in parse_qsl(parts.query, keep_blank_values=True)]
     destructive = (
         any(_word_hits(segment, _DESTRUCTIVE_WORDS) for segment in segments)
@@ -479,8 +565,9 @@ def screen_write(
             )
         )
         or any(
-            _url_path_matches(spelling, pattern)
-            for spelling in (path, unquote(path)) for pattern in policy.deny
+            _url_path_matches(path, pattern) or _url_path_matches(decoded_path, pattern)
+            or _url_path_matches(canonical_path, canonical_pattern)
+            for pattern, canonical_pattern in zip(policy.deny, canonical_deny, strict=True)
         )
     )
     if destructive:  # W3
@@ -526,9 +613,14 @@ def screen_write(
 
 
 def canonical_write_url(url: str) -> str:
-    """One spelling of a write URL for the ticket (P2, P4): lowercase scheme and host, default
-    port dropped, empty path as '/', fragment dropped, query kept verbatim. Raises ValueError."""
-    parts = urlsplit(url)
+    """Use the sender's HTTPX spelling for the wire path and query, dropping the fragment.
+
+    Default ports are omitted and empty paths become '/', as in the proxy binding contract.
+    Raises ValueError for invalid write URLs."""
+    try:
+        parts = urlsplit(str(httpx.URL(url)))
+    except (httpx.InvalidURL, UnicodeError) as exc:
+        raise ValueError("invalid write URL") from exc
     host = parts.hostname
     if parts.scheme not in {"http", "https"} or not host:
         raise ValueError("write URL needs http(s) and a host")
@@ -614,8 +706,8 @@ class WritePolicyLedger:
     - `close` is permanent: every ticket is dropped; nothing is reserved or redeemed again.
 
     `account_ids` maps a declared credential id to the private account id its login records in
-    the auth-context store (the login `user_id`). Without it a credential id is its own account
-    id, so a credential whose user_id differs never gets a policy write (fail closed)."""
+    the auth-context store (the login `user_id`). Only declared credentials with an explicit
+    mapping can satisfy W7."""
 
     def __init__(
         self,
@@ -635,7 +727,9 @@ class WritePolicyLedger:
         self._policy = policy
         self._entries = policy.entries
         mapping = dict(account_ids or {})
-        self._accounts = frozenset(mapping.get(account, account) for account in policy.accounts)
+        self._accounts = frozenset(
+            mapping[credential] for credential in policy.accounts if credential in mapping
+        )
         self._clock = clock
         self._ttl = float(ticket_ttl_s)
         self._max_pending = int(max_pending)
@@ -660,7 +754,7 @@ class WritePolicyLedger:
             return self._closed
 
     def account_allowed(self, account_id: str) -> bool:
-        """W7: `account_id` (a private store account id) is one of the declared accounts."""
+        """W7: `account_id` is explicitly mapped from a declared credential."""
         return bool(account_id) and account_id in self._accounts
 
     def _purge_locked(self, now: float) -> None:
@@ -684,11 +778,13 @@ class WritePolicyLedger:
         method = method.upper()
         try:
             canonical = canonical_write_url(url)
+            declared_path = urlsplit(url).path or "/"
         except ValueError:
             return False
         path = urlsplit(canonical).path
         definition = self._entries[entry]
-        if not definition.matches(method, path):
+        # Keep the same literal allow-entry match as W5/W6 while accounting by wire path.
+        if not definition.matches(method, declared_path):
             return False
         key = (worker_run_id, call_id)
         with self._lock:

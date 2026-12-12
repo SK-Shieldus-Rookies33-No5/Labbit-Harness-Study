@@ -68,6 +68,7 @@ WORKER = "worker-wp"
 INQUIRY = ORIGIN + "/api/inquiries/1"
 CTX_TEST1, CTX_TEST3, CTX_OPERATOR = "ctx-test1", "ctx-test3", "ctx-operator"
 TOKEN = "Bearer TOKEN-test1-7c41"
+TEST_ACCOUNT_IDS = {"test1": "test1", "test2": "test2"}
 
 RAW = {
     "mode": "test_account",
@@ -142,6 +143,7 @@ class Run:
     def __init__(
         self, wp: WritePolicy | None = None, *, approvals: tuple[Approval, ...] = (),
         store: AuthContextStore | None = None, ledger: Any = "new",
+        account_ids: dict[str, str] | None = TEST_ACCOUNT_IDS,
         require_http_permissions: bool = False, **ledger_options: Any,
     ) -> None:
         self.wp = wp if wp is not None else policy()
@@ -150,7 +152,8 @@ class Run:
         )
         self.store = store if store is not None else make_store()
         self.ledger = (
-            WritePolicyLedger(RUN, self.wp, **ledger_options) if ledger == "new" else ledger
+            WritePolicyLedger(RUN, self.wp, account_ids=account_ids, **ledger_options)
+            if ledger == "new" else ledger
         )
         self.calls = 0
         self._require = require_http_permissions
@@ -222,6 +225,7 @@ def _entry(**changes: Any) -> dict[str, Any]:
         ({"surprise": 1}, "$.write_policy"),
         ({"ruleset": "write-policy-2"}, "$.write_policy.ruleset"),
         ({"mode": "on"}, "$.write_policy.mode"),
+        ({"mode": ["test_account"]}, "$.write_policy.mode"),
         ({"lab_confirmed": False}, "$.write_policy.lab_confirmed"),
         ({"lab_confirmed": "true"}, "$.write_policy.lab_confirmed"),
         ({"lab_confirmed": 1}, "$.write_policy.lab_confirmed"),
@@ -245,6 +249,7 @@ def _entry(**changes: Any) -> dict[str, Any]:
         ({"allow": [_entry(methods=["POST", "DELETE"])]}, "$.write_policy.allow[0].methods[1]"),
         ({"allow": [_entry(methods=["GET"])]}, "$.write_policy.allow[0].methods[0]"),
         ({"allow": [_entry(methods=["post"])]}, "$.write_policy.allow[0].methods[0]"),
+        ({"allow": [_entry(methods=[{"method": "POST"}])]}, "$.write_policy.allow[0].methods[0]"),
         ({"allow": [_entry(methods=["POST", "POST"])]}, "$.write_policy.allow[0].methods[1]"),
         ({"allow": [_entry(methods=[])]}, "$.write_policy.allow[0].methods"),
         ({"allow": [_entry(max_calls=0)]}, "$.write_policy.allow[0].max_calls"),
@@ -441,6 +446,19 @@ def test_w3_paired_allows_are_not_swallowed():
         assert allowed_by_policy(run.send(ORIGIN + path)), path
 
 
+@pytest.mark.parametrize("pattern", [
+    "/api/inquiries/café-é",
+    "/api/inquiries/caf%C3%A9-%C3%A9",
+    "/api/inquiries/caf%C3%A9-é",
+])
+def test_w3_deny_matches_both_spellings_of_the_same_httpx_path(pattern):
+    run = Run(policy(deny=[pattern]))
+    for path in ("/api/inquiries/café-é", "/api/inquiries/caf%C3%A9-%C3%A9"):
+        assert denied(run.send(ORIGIN + path), WRITE_POLICY_DENIED_DESTRUCTIVE)
+    assert run.ledger.usage()["total"] == 0
+    assert allowed_by_policy(run.send(ORIGIN + "/api/inquiries/other"))
+
+
 @pytest.mark.parametrize(
     ("body", "content_type"),
     [
@@ -453,6 +471,23 @@ def test_w3_paired_allows_are_not_swallowed():
         ("nickname=x&pwd=1", "application/x-www-form-urlencoded"),
         ('--b\r\nContent-Disposition: form-data; name="passcode"\r\n\r\n1\r\n--b--',
          "multipart/form-data; boundary=b"),
+        ("--b\r\nContent-Disposition: form-data; name=passcode\r\n\r\n1\r\n--b--",
+         "multipart/form-data; boundary=b"),
+        ("--b\r\nContent-Disposition: form-data; name=title\r\n\r\n1",
+         "multipart/form-data; boundary=b"),
+        ("--b\r\nContent-Disposition: form-data; name=title\r\n\r\n1\r\n--b--",
+         "multipart/form-data; boundary=wrong"),
+        ("--b\r\nContent-Disposition: form-data; name=title\r\n\r\n1\r\n--b--",
+         "multipart/form-data"),
+        ("--b\nContent-Disposition: form-data; name=title\n\n1\n--b--",
+         "multipart/form-data; boundary=b"),
+        ("--b\r\nContent-Disposition: form-data; name=title\r\nMalformed\r\n\r\n1\r\n--b--",
+         "multipart/form-data; boundary=b"),
+        ("--b\r\nContent-Disposition: form-data; filename=title\r\n\r\n1\r\n--b--",
+         "multipart/form-data; boundary=b"),
+        ("--b\r\nContent-Disposition: form-data; name=title; name=other\r\n\r\n1\r\n--b--",
+         "multipart/form-data; boundary=b"),
+        ("", "multipart/form-data; boundary=b"),
         ("<profile><secret>1</secret></profile>", "application/xml"),
         ('<profile pin="1"/>', "text/xml"),
         ('{"q":"1 OR sleep(5)"}', "application/json"),
@@ -491,6 +526,9 @@ def test_w4_paired_allows_keep_csrf_tokens_and_ordinary_fields():
         ('{"nickname":"x","csrfToken":"t"}', "application/json"),
         ('{"spinner":"x","pinned":false,"opinion":"y"}', "application/json"),
         ("nickname=x&csrf_token=t", "application/x-www-form-urlencoded"),
+        ('--b\r\nContent-Disposition: form-data; name=nickname\r\n\r\nx\r\n'
+         '--b\r\nContent-Disposition: form-data; name="csrf_token"\r\n\r\nt\r\n--b--\r\n',
+         'multipart/form-data; boundary="b"'),
         ("", "application/json"),
     ):
         decision = run.guard.check(
@@ -530,6 +568,14 @@ def test_w6_unlisted_route_and_delete_keep_the_per_write_approval():
     unlisted = run.send(ORIGIN + "/api/other")
     assert not unlisted.allowed and unlisted.rule == "approval"
     assert run.ledger.usage()["total"] == 0
+
+
+def test_wire_path_accounting_preserves_literal_allow_matching():
+    run = Run(policy(allow=[_entry(path="/api/inquiries/café")]))
+    encoded = run.send(ORIGIN + "/api/inquiries/caf%C3%A9")
+    assert not encoded.allowed and encoded.rule == "approval"
+    assert run.ledger.usage()["total"] == 0
+    assert allowed_by_policy(run.send(ORIGIN + "/api/inquiries/café"))
 
 
 @pytest.mark.parametrize(
@@ -572,10 +618,19 @@ def test_w7_has_no_opinion_without_a_declared_run_owned_login(variant):
 def test_w7_maps_credential_ids_to_their_login_user_ids():
     store = AuthContextStore()
     login(store, "ctx-user", "example-user")  # credential "test1" logs in as user_id
-    unmapped = Run(store=store)
+    unmapped = Run(store=store, account_ids=None)
     assert not unmapped.send(context="ctx-user").allowed  # fail closed without the map
     mapped = Run(store=store, account_ids={"test1": "example-user"})
     assert allowed_by_policy(mapped.send(context="ctx-user"))
+
+
+@pytest.mark.parametrize("account_ids", [None, {"test2": "test2"}])
+def test_w7_matching_login_user_id_does_not_replace_a_missing_credential_mapping(account_ids):
+    run = Run(account_ids=account_ids)
+    decision = run.send()
+    assert not decision.allowed and decision.rule == "approval"
+    assert run.ledger.usage()["total"] == run.ledger.usage()["pending_tickets"] == 0
+    assert allowed_by_policy(Run(store=run.store, account_ids={"test1": "test1"}).send())
 
 
 # --------------------------------------------------------------------------- W8 (budget)
@@ -592,6 +647,21 @@ def test_w8_run_path_and_entry_budgets():
     entry = Run(policy(allow=[_entry(max_calls=1)]))
     assert allowed_by_policy(entry.send(INQUIRY))
     assert denied(entry.send(ORIGIN + "/api/inquiries/2"), WRITE_POLICY_BUDGET_EXHAUSTED)
+
+
+@pytest.mark.parametrize("paths", [
+    ("/api/inquiries/café", "/api/inquiries/caf%C3%A9"),
+    ("/api/inquiries/caf%C3%A9", "/api/inquiries/café"),
+])
+def test_w8_uses_one_path_budget_for_both_httpx_spellings(paths):
+    run = Run(policy(max_writes_per_path=1))
+    first, second = (ORIGIN + path for path in paths)
+    assert allowed_by_policy(run.send(first))
+    assert run.ledger.remaining(second, 0) == 0
+    assert denied(run.send(second), WRITE_POLICY_BUDGET_EXHAUSTED)
+    assert run.ledger.usage()["per_path"] == {"/api/inquiries/caf%C3%A9": 1}
+    assert run.ledger.usage()["pending_tickets"] == 1
+    assert allowed_by_policy(run.send(ORIGIN + "/api/inquiries/other"))
 
 
 def test_w8_closed_ledger_refuses_and_missing_or_foreign_ledger_has_no_opinion():
@@ -717,21 +787,23 @@ def test_canonical_write_url_is_one_spelling():
 # --------------------------------------------------------------------------- proxy (P1-P5)
 
 
-def test_proxy_redeems_the_tool_guards_ticket_once_and_never_charges():
+@pytest.mark.parametrize("tool_url", [INQUIRY, ORIGIN + "/api/inquiries/café"])
+def test_proxy_redeems_the_tool_guards_ticket_once_and_never_charges(tool_url):
     run = Run()
-    assert allowed_by_policy(run.send(call_id="tx-1"))
+    assert allowed_by_policy(run.send(tool_url, call_id="tx-1"))
+    wire_url = str(httpx.Request("POST", tool_url).url)
     proxy = HttpForwardProxy(TrafficStore(":memory:"), allowed_hosts=("bank.test",),
                              guard=run.build())
     state = proxy._state
     try:
         # No trusted key (no binding ticket): the mirrored-approval flow decides (P5).
-        assert state.check_target_allowed("POST", INQUIRY, "bank.test", 443) is not None
+        assert state.check_target_allowed("POST", wire_url, "bank.test", 443) is not None
         assert state.check_target_allowed(
-            "POST", INQUIRY, "bank.test", 443, worker_run_id=WORKER, transaction_id="tx-1",
+            "POST", wire_url, "bank.test", 443, worker_run_id=WORKER, transaction_id="tx-1",
         ) is None
         # The same call's second request (retry, redirect hop) misses and is refused.
         assert state.check_target_allowed(
-            "POST", INQUIRY, "bank.test", 443, worker_run_id=WORKER, transaction_id="tx-1",
+            "POST", wire_url, "bank.test", 443, worker_run_id=WORKER, transaction_id="tx-1",
         ) is not None
         assert run.ledger.usage()["total"] == 1
         # P1: an allow path never opens a proxy write by itself.
