@@ -23,6 +23,7 @@ SHARED = {
     "original_receipts",
     "settlement",
     "run_db",
+    "public_result_codec",
     "sqlite_snapshot",
     "traffic_schema",
     "publication_fields",
@@ -89,7 +90,10 @@ def test_module_depends_only_on_shared_contracts(module):
 
 @pytest.mark.parametrize("name", sorted(SHARED))
 def test_shared_contracts_do_not_depend_on_modules(name):
-    assert _internal_imports(SRC / f"{name}.py") <= SHARED
+    allowed = SHARED
+    if name == "public_result_codec":
+        allowed = {"types", "verdict_tiers", "supersession"}
+    assert _internal_imports(SRC / f"{name}.py") <= allowed
 
 
 def test_public_run_storage_does_not_import_approval_implementation():
