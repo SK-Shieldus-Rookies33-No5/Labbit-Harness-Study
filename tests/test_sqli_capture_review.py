@@ -11,7 +11,7 @@ from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.sqli.capture_review import sqli_review_captures_tool
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolCall, ToolContext
+from base_harness.types import ToolCall, ToolContext, ToolStatus
 
 _URL = "https://fixture.invalid/search?q=ordinary&token=private-marker&private-marker=x"
 
@@ -232,3 +232,42 @@ def test_unusable_own_baseline_names_its_state():
     partial["response"]["status"] = 206
     result = _review(partial)
     assert result.is_error and "[incomplete]" in result.content
+
+
+@pytest.mark.parametrize(
+    ("arguments", "diagnostic"),
+    [
+        ({}, "required baseline_transaction_id"),
+        ({"baseline_transaction_id": []}, "baseline_transaction_id: type"),
+        ({"baseline_transaction_id": ""}, "baseline_transaction_id: minLength"),
+        ({"baseline_transaction_id": "x" * 257}, "baseline_transaction_id: maxLength"),
+        (
+            {"baseline_transaction_id": "normal", "private-key": "private-value"},
+            "unexpected property",
+        ),
+        (
+            {"baseline_transaction_id": {"private-key": "private-value"}},
+            "baseline_transaction_id: type",
+        ),
+    ],
+)
+def test_invalid_review_arguments_name_schema_rules_without_echoing_inputs(arguments, diagnostic):
+    store = TransactionStore()
+    store.add("worker", _record("normal"))
+    spec = sqli_review_captures_tool(store)
+    registry = ToolRegistry()
+    registry.register_all([spec])
+    executor = DefaultToolExecutor(registry, DefaultPolicyGuard(PolicyConfig()), ToolLimits())
+    context = ToolContext("worker", "review", frozenset({"normal"}))
+
+    rejected = executor.execute(ToolCall("review", spec.name, arguments), context)
+    assert rejected.status == ToolStatus.INVALID_ARGS
+    assert "private-key" not in rejected.content
+    assert "private-value" not in rejected.content
+    assert diagnostic in rejected.content
+
+    accepted = executor.execute(
+        ToolCall("review", spec.name, {"baseline_transaction_id": "normal"}), context
+    )
+    assert accepted.ok
+    assert json.loads(accepted.content)["baseline_transaction_id"] == "normal"

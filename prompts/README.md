@@ -27,6 +27,7 @@
 | `tools/file_download_discover_urls/description.md` | 관찰한 HTML·JSON에서 완전한 다운로드 URL 후보를 추출하는 도구 설명 | 없음 |
 | `tools/file_download_plan/description.md` | 기본 등록하는 파일 다운로드 계획 도구 설명 | 없음 |
 | `tools/file_download_verify/description.md` | 기본 등록하는 파일 다운로드 판정 도구 설명 | 없음 |
+| `tools/file_download_verify_flow/description.md` | 호스트 GET 바인딩이 있고 운영자 제어 파일 사례가 없는 실행에만 등록하는 파일 다운로드 한 번 호출 검증 도구(계획·계획된 GET 전송·판정) 설명. 설정된 대상이 있으면 코드가 요청 수 문장을 덧붙인다 | 없음 |
 | `tools/discover_endpoints/description.md` | discover_endpoints 도구 설명 | 없음 |
 | `tools/api_inventory/description.md` | 같은 실행의 수집 트래픽을 자동 집계하는 API 인벤토리 도구 설명 | 없음 |
 | `tools/api_verify_public_access/description.md` | 무인증 접근 정책 비교 도구 설명 | 없음 |

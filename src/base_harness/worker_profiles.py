@@ -409,8 +409,17 @@ VERIFIER_GATES: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyType({
             "xss_verify_stored_flow",
         }),
     ),
-    "file_download": ("file_download_proof", frozenset({"file_download_verify"})),
+    "file_download": (
+        "file_download_proof",
+        # ENH-05: the one-call facade grades with the same verifier; the loop attests it
+        # (VerifiedFileDownloadExecution) and settlement re-checks its host-sent chain.
+        frozenset({"file_download_verify", "file_download_verify_flow"}),
+    ),
 })
+# The one-call observed-download verifier of the file_download_proof profile (ENH-05). Not a
+# HOST_VERIFIER_TOOLS binding: its proof is the file-download execution record, whose first
+# capture is the worker's own observed GET.
+FILE_DOWNLOAD_FLOW_TOOL = "file_download_verify_flow"
 
 # Operator-configured private scanner of the sqli_proof profile. It is not a gate tool: it never
 # decides whether report_finding is restricted, and a profile cannot list it. Its PASS/FAIL is a

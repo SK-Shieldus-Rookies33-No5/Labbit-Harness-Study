@@ -97,7 +97,8 @@ def report_finding_tool(
             and arguments["verdict"] != "REVIEW"
         ):
             return ToolOutput(
-                "File download PASS/FAIL must use file_download_verify; "
+                "File download PASS/FAIL must use file_download_verify or "
+                "file_download_verify_flow; "
                 "this tool accepts REVIEW",
                 is_error=True,
             )

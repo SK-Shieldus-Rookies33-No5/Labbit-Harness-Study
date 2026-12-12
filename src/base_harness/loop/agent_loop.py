@@ -93,7 +93,11 @@ from base_harness.verdict_tiers import (
     owned_http_anchor,
     resolve_family,
 )
-from base_harness.worker_profiles import HOST_VERIFIER_TOOLS, VERIFIER_GATES
+from base_harness.worker_profiles import (
+    FILE_DOWNLOAD_FLOW_TOOL,
+    HOST_VERIFIER_TOOLS,
+    VERIFIER_GATES,
+)
 
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
@@ -1515,6 +1519,21 @@ class AgentLoop:
                         evidence_call_ids=tuple(call.arguments["transaction_ids"]),
                     )
                 )
+            elif self._trusted_file_download_verifiers and (
+                flow_ids := self._verified_file_download_flow_execution(
+                    state, call, result, finding
+                )
+            ):
+                # ENH-05: the same execution record; its chain is the cited observed GET
+                # followed by the GETs this call sent itself.
+                attested = self._file_download_flow_order_ok(state, flow_ids)
+                state.verified_file_download_executions.append(
+                    VerifiedFileDownloadExecution(
+                        verifier_call_id=call.id,
+                        finding_index=len(state.findings),
+                        evidence_call_ids=flow_ids,
+                    )
+                )
             if self._trusted_sqli_verifier is not None:
                 attested = self._attest_sqli(state, call, result, finding) or attested
             if self._trusted_host_verifiers:
@@ -1678,6 +1697,18 @@ class AgentLoop:
             and positions[ids[0]] < finder
             and all(positions[call_id] > plan for call_id in ids[1:])
             for finder in finders for plan in plans
+        )
+
+    @staticmethod
+    def _file_download_flow_order_ok(state: _RunState, ids: tuple[str, ...]) -> bool:
+        """The call order settlement requires of an attested flow chain: the observed GET
+        before a candidate finder; the flow call itself (now) is after both and is the plan."""
+        names = list(state.successful_tool_names.items())
+        positions = {call_id: index for index, (call_id, _name) in enumerate(names)}
+        return ids[0] in positions and any(
+            positions[ids[0]] < index
+            for index, (_c, name) in enumerate(names)
+            if name == "file_download_find_candidates"
         )
 
     def _attest_sqli(
@@ -1912,6 +1943,62 @@ class AgentLoop:
             return json.loads(result.content) == json.loads(json.dumps(asdict(finding)))
         except (TypeError, ValueError):
             return False
+
+    def _verified_file_download_flow_execution(
+        self, state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
+    ) -> tuple[str, ...]:
+        """The chain of a code-owned file_download_verify_flow PASS/FAIL, or () when none.
+
+        Only a real handler execution of this call counts, with exactly this one complete
+        finding of the download check, no declared missing evidence and output equal to the
+        finding. Its ordered evidence must be at least three captures: first the observed GET
+        the call named as baseline_transaction_id, a successful http_request/http_send call of
+        this worker, then only direct captures of this worker that this very call produced
+        (`producer_call_id`), read from the host store. A candidate finder must have run. No
+        evidence lookup means no record (fail closed)."""
+        args = call.arguments
+        if (
+            call.name != FILE_DOWNLOAD_FLOW_TOOL
+            or not isinstance(args, dict)
+            or result.dispatched_spec is None
+            or result.call_id != call.id
+            or result.name != call.name
+            or result.status is not ToolStatus.OK
+            or result.synthetic
+            or result.truncated
+            or len(result.findings) != 1
+            or finding.check != "file-download-path-traversal"
+            or finding.verdict not in {Verdict.FAIL, Verdict.PASS}
+            or finding.missing_evidence
+            or self._evidence_lookup is None
+        ):
+            return ()
+        ids = tuple(dict.fromkeys(ref.call_id for ref in finding.evidence))
+        if (
+            len(ids) < 3
+            or any(not isinstance(value, str) or not value for value in ids)
+            or ids[0] != args.get("baseline_transaction_id")
+            or state.successful_tool_names.get(ids[0]) not in {"http_request", "http_send"}
+            or "file_download_find_candidates" not in state.successful_tool_names.values()
+        ):
+            return ()
+        for call_id in ids[1:]:
+            if call_id in state.successful_tool_names:
+                return ()
+            try:
+                record = self._evidence_lookup(call_id)
+            except Exception:
+                return ()
+            if (
+                not owned_http_anchor(record, call_id=call_id, worker_run_id=state.run_id)
+                or record.get("producer_call_id") != call.id
+            ):
+                return ()
+        try:
+            same = json.loads(result.content) == json.loads(json.dumps(asdict(finding)))
+        except (TypeError, ValueError):
+            return ()
+        return ids if same else ()
 
     @staticmethod
     def _verified_xss_execution(

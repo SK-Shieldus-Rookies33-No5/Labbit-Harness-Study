@@ -47,7 +47,8 @@ _QUIET_KEYWORDS = frozenset({
 })
 # Never echo submitted values or undeclared keys in these tools' validation messages.
 ALWAYS_QUIET_SCHEMA_TOOLS = frozenset({
-    "verifier_baseline", "run_api_inventory", "record_discovery",
+    "verifier_baseline", "run_api_inventory", "record_discovery", "sqli_review_captures",
+    "file_download_verify_flow", "blind_sqli_verify",
 })
 
 

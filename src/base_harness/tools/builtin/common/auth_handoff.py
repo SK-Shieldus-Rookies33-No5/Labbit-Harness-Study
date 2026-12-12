@@ -293,19 +293,22 @@ class HostGetSender:
 
     def precheck(
         self, url: str, context: ToolContext, *, auth_context_id: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> HostGet | None:
-        """The gates that spend nothing, in the executor's order; None when all pass."""
+        """The gates that spend nothing, in the executor's order; None when all pass.
+        `headers` is the worker's own `http_request` headers argument (see `get`)."""
         scope = current_scope()
         if scope is None:
             return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
         with scope.deciding() as open_:
             if not open_:
                 return HostGet(refusal=CALL_TIME_EXHAUSTED)
-            gated = self._gates(scope, url, context, auth_context_id)
+            gated = self._gates(scope, url, context, auth_context_id, headers)
             return gated if isinstance(gated, HostGet) else None
 
     def _gates(
         self, scope: CallScope, url: str, context: ToolContext, auth_context_id: str | None,
+        headers: Mapping[str, str] | None = None,
     ) -> HostGet | dict[str, Any]:
         """`precheck` under the scope's decision gate (held by the caller): the refusal, or the
         request to send, which is what the dispatching `http_request` spec resolved the GET to
@@ -315,7 +318,7 @@ class HostGetSender:
             return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
         request: dict[str, Any] | None = None
         for spec in specs:
-            request = _http_request_arguments(spec, url, auth_context_id, context)
+            request = _http_request_arguments(spec, url, auth_context_id, context, headers)
             if request is None:
                 return _blocked(HTTP_REQUEST_SCOPE_BLOCK)
         assert request is not None  # `specs` is not empty; the last one dispatches
@@ -338,6 +341,7 @@ class HostGetSender:
         auth_context_id: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
         credential_variant: CredentialVariant | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> HostGet:
         """Gate, authorize (one grant call when the run needs one), then send one GET stored
         under `transaction_id` in this worker. No retry and no redirect is followed, and no
@@ -353,7 +357,12 @@ class HostGetSender:
         - `credential_variant`: an opaque `CredentialVariant` handed to `send_recorded`,
           which builds the credential through `AuthContextStore.inject_variant` (ENH-09). It
           needs `auth_context_id`; without one it is refused before any gate. The guard sees
-          the same GET as for the context's own credential."""
+          the same GET as for the context's own credential.
+
+        `headers` is not a seam: it is the `headers` argument of the worker's own
+        `http_request` GET (for example the Authorization header a worker sent on an observed
+        request that a host verifier replays), checked by that spec's schema and resolver
+        exactly as a direct call's would be; a spec that refuses it sends nothing."""
         refusal = _seam_refusal(extra_headers, auth_context_id, credential_variant)
         if refusal:
             return HostGet(refusal=refusal)
@@ -365,7 +374,7 @@ class HostGetSender:
         with scope.deciding() as open_:
             if not open_:
                 return HostGet(refusal=CALL_TIME_EXHAUSTED)
-            decided = self._decide(scope, url, context, auth_context_id)
+            decided = self._decide(scope, url, context, auth_context_id, headers)
         if isinstance(decided, HostGet):
             return decided
         decision, request = decided
@@ -393,10 +402,11 @@ class HostGetSender:
 
     def _decide(
         self, scope: CallScope, url: str, context: ToolContext, auth_context_id: str | None,
+        headers: Mapping[str, str] | None = None,
     ) -> HostGet | tuple[PolicyDecision, dict[str, Any]]:
         """Under the decision gate: the refusal, or the guard's allowing decision for a GET
         that may start now with the request to send."""
-        request = self._gates(scope, url, context, auth_context_id)
+        request = self._gates(scope, url, context, auth_context_id, headers)
         if isinstance(request, HostGet):
             return request
         if scope.time_left() < MIN_REQUEST_SECONDS:
@@ -467,6 +477,7 @@ def _blocked(refusal: str) -> HostGet:
 
 def _http_request_arguments(
     spec: ToolSpec, url: str, auth_context_id: str | None, context: ToolContext,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """The arguments this `http_request` spec would dispatch for the GET as a direct call, or
     None when it refuses it, as the executor checks one (executor.py `_execute`): its
@@ -482,6 +493,10 @@ def _http_request_arguments(
         arguments["method"] = "GET"
     if auth_context_id is not None:
         arguments["auth_context_id"] = auth_context_id
+    if headers:
+        # The worker's own headers argument: its schema and resolver judge it as they would
+        # a direct call's (a spec without `headers` refuses the GET).
+        arguments["headers"] = dict(headers)
     validator = Draft202012Validator(parameters)
     if not validator.is_valid(arguments):
         return None
@@ -497,12 +512,21 @@ def _http_request_arguments(
         and resolved.get("url") == url
         and str(resolved.get("method", "GET")).upper() == "GET"
         and resolved.get("auth_context_id") == auth_context_id
+        and (not headers or _keeps_headers(resolved.get("headers"), headers))
     ):
         return None
     request = {**resolved, "url": url, "method": "GET"}
     if auth_context_id is None:
         request.pop("auth_context_id", None)
     return request
+
+
+def _keeps_headers(resolved: object, headers: Mapping[str, str]) -> bool:
+    """Whether a resolver kept every header the host asked for, byte for byte (it may add
+    others, as for a direct call)."""
+    return isinstance(resolved, dict) and all(
+        resolved.get(name) == value for name, value in headers.items()
+    )
 
 
 # One `ensure` at a time per account binding, so two concurrent calls send one identity GET.
