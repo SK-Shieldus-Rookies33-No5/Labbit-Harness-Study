@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
-import time
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -39,7 +36,14 @@ from base_harness.types import (
     WORKER_PROFILE_ID_RE,
 )
 from base_harness.types import PLANNER_GUIDANCE_PROFILE as _GUIDANCE_PROFILE_OF
-from base_harness.ui_config_files import _ID_RE, UiJobApiError, _validate_id, staged_json
+from base_harness.ui_config_files import (
+    _ID_RE,
+    UiJobApiError,
+    _validate_id,
+    config_lock,
+    config_storage_errors,
+    staged_json,
+)
 from base_harness.ui_providers import (
     _resolve_ui_provider_relpath,
     _resolve_worker_profile_provider_files,
@@ -523,47 +527,12 @@ def _public_config_error(path: Path, exc: BaseException) -> dict[str, str | None
 
 # Longest wait for another writer of the same job before the save is refused with 409 job_busy.
 _JOB_LOCK_WAIT_S = 5.0
-_JOB_LOCK_POLL_S = 0.005
 _MASKED_MARKER_RE = re.compile(r"\[(?:path|masked|redacted)\]", re.IGNORECASE)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-@contextmanager
 def _job_lock(experiments_dir: Path, job_id: str, *, wait_s: float = _JOB_LOCK_WAIT_S):
-    """Exclusive per-job write lock shared by threads and processes (flock, bounded wait).
-
-    The lock file lives in `<experiments>/.locks/<job_id>.lock` (mode 0600), which is neither a
-    `*.json` file nor a regular entry of the listing. Guarantee: it serializes every writer that
-    goes through `save_job`. A person editing the JSON by hand is outside the lock; the
-    `expected_revision` check inside the lock still rejects a hand edit made before it.
-    """
-    lock_dir = experiments_dir / ".locks"
-    lock_dir.mkdir(mode=0o700, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(lock_dir / f"{job_id}.lock", flags, 0o600)
-    except OSError as exc:
-        raise UiJobApiError(
-            HTTPStatus.FORBIDDEN, "unsafe_path", "job lock file is not usable"
-        ) from exc
-    try:
-        deadline = time.monotonic() + wait_s
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise UiJobApiError(
-                        HTTPStatus.CONFLICT, "job_busy", "job definition is being edited"
-                    ) from None
-                time.sleep(_JOB_LOCK_POLL_S)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    return config_lock(experiments_dir, job_id, "job", wait_s=wait_s)
 
 
 def _job_revision(raw: bytes) -> str:
@@ -718,12 +687,7 @@ def _save_job_locked(
             raise _invalid_job("expected_revision must be a SHA-256 hex digest")
     raw_doc: dict[str, Any] | None = None
     if not create_only:
-        try:
-            raw_bytes = target.read_bytes()
-        except OSError as exc:
-            raise UiJobApiError(
-                HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found"
-            ) from exc
+        raw_bytes = target.read_bytes()
         if expected_revision is not None and _job_revision(raw_bytes) != expected_revision:
             raise UiJobApiError(
                 HTTPStatus.CONFLICT,
@@ -735,6 +699,22 @@ def _save_job_locked(
             raw_doc = parsed if isinstance(parsed, dict) else None
         except (ValueError, RecursionError):
             raw_doc = None
+    # A revision-bound PUT containing only provider selections repairs missing routes
+    # without rebuilding (and potentially dropping) unrelated file-only settings.
+    route_keys = {field.replace("_file", "_id") for field in _ROUTE_FIELDS}
+    route_keys.add("worker_profile_provider_ids")
+    if (
+        expected_revision is not None and raw_doc is not None
+        and set(payload) - {"expected_revision"} <= route_keys
+    ):
+        repaired = _repair_missing_routes(
+            raw_doc, payload, exp_root, providers_dir, catalog_ids(providers_dir)
+        )
+        return _publish_job(
+            target, safe_id, repaired, exp_root, providers_dir, catalog_ids, load_config,
+            repair_source=raw_doc,
+        )
+
     has_coverage, coverage_value = _merge_coverage_checks(
         payload, raw_doc, create_only=create_only
     )
@@ -816,7 +796,7 @@ def _save_job_locked(
             doc[field.replace("_id", "_file")] = relpath
     _merge_judge_provider(
         doc, payload, stored, providers_dir, exp_root,
-        create_only=create_only, catalog_ids=catalog_ids,
+        create_only=create_only,
     )
 
     profile_files = _resolve_worker_profile_provider_files(
@@ -871,18 +851,76 @@ def _save_job_locked(
     elif not create_only and "llm_admission" in stored:
         doc["llm_admission"] = stored["llm_admission"]
 
-    content = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    stage = staged_json(target, content)
+    return _publish_job(target, safe_id, doc, exp_root, providers_dir, catalog_ids, load_config)
+
+
+def _repair_missing_routes(
+    stored: dict[str, Any], payload: Mapping[str, Any], exp_root: Path,
+    providers_dir: Path, catalog: frozenset[str],
+) -> dict[str, Any]:
+    doc = copy.deepcopy(stored)
+    changed = False
+    for key, value in payload.items():
+        if key == "expected_revision":
+            continue
+        if key == "worker_profile_provider_ids":
+            replacements = _resolve_worker_profile_provider_files(providers_dir, exp_root, value)
+            original = doc.get("worker_profile_provider_files", {})
+            if not isinstance(original, dict) or not value or len(replacements) != len(value):
+                raise _invalid_job("explicit replacement provider ids required")
+            for profile, path in replacements.items():
+                if (
+                    _route_issue(exp_root, original.get(profile), providers_dir, catalog)
+                    != "missing"
+                ):
+                    raise UiJobApiError(409, "job_route_unrepresentable", "route is not missing")
+                original[profile] = path
+                changed = True
+        else:
+            field = key.replace("_id", "_file")
+            if _route_issue(exp_root, doc.get(field), providers_dir, catalog) != "missing":
+                raise UiJobApiError(409, "job_route_unrepresentable", "route is not missing")
+            path = _resolve_ui_provider_relpath(providers_dir, exp_root, value, key)
+            if path is None:
+                raise _invalid_job("explicit replacement provider id required")
+            doc[field] = path
+            changed = True
+    if not changed:
+        raise _invalid_job("missing provider selection")
+    return doc
+
+
+def _publish_job(
+    target: Path, safe_id: str, doc: dict[str, Any], exp_root: Path, providers_dir: Path,
+    catalog_ids: Callable[[Path], frozenset[str]], load_config: Callable[[Path], ExperimentConfig],
+    *, repair_source: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     try:
-        with stage as tmp_path:
+        content = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    except (OverflowError, ValueError) as exc:
+        raise _invalid_job("job contains an invalid value") from exc
+    with staged_json(target, content) as tmp_path:
+        try:
             cfg = load_config(tmp_path)
-    except (ConfigError, OSError, ValueError) as exc:
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST, "invalid_job_config", sanitize_output_text(str(exc))
-        ) from exc
-    guards = _edit_guards(doc, exp_root, providers_dir, catalog_ids(providers_dir))
-    summary = public_job_summary(safe_id, cfg, providers_dir=providers_dir, edit_guards=guards)
-    summary["revision"] = _job_revision(content)
+        except (ConfigError, ValueError) as exc:
+            if isinstance(exc.__context__, OSError):
+                raise OSError("cannot read staged configuration") from exc
+            raise _invalid_job(sanitize_output_text(str(exc))) from exc
+        guards = _edit_guards(doc, exp_root, providers_dir, catalog_ids(providers_dir))
+        for issue in guards["routes"]:
+            field = issue["field"]
+            if repair_source is not None:
+                # Other missing or external declarations must survive a targeted repair.
+                before, after = repair_source.get(field), doc.get(field)
+                if isinstance(before, dict) and isinstance(after, dict):
+                    profile = issue.get("profile_id")
+                    before, after = before.get(profile), after.get(profile)
+                if before == after:
+                    continue
+            key = field.replace("_file", "_id")
+            raise _invalid_job(f"unavailable {key}: select a valid catalog provider")
+        summary = public_job_summary(safe_id, cfg, providers_dir=providers_dir, edit_guards=guards)
+        summary["revision"] = _job_revision(content)
     return summary
 
 
@@ -941,30 +979,17 @@ def _merge_judge_provider(
     exp_root: Path,
     *,
     create_only: bool,
-    catalog_ids: Callable[[Path], frozenset[str]] = provider_catalog_ids,
 ) -> None:
-    """The opt-in judge route: an absent key keeps the stored RAW value on update (no silent
-    removal), null or "" clears it, and a catalog id replaces it. Create uses the payload as is.
-
-    A stored route the editor cannot represent never reaches here: `_enforce_edit_guards`
-    already refused the whole update with 409 and left the bytes unchanged.
-    """
+    """Omission preserves the opt-in judge route. Explicit null or blank clears it."""
     if not create_only and "judge_provider_id" not in payload:
         if stored.get("judge_provider_file") is not None:
             doc["judge_provider_file"] = stored["judge_provider_file"]
         return
-    raw = payload.get("judge_provider_id")
-    if raw is not None and not isinstance(raw, str):
-        raise _invalid_job("judge_provider_id must be a string or null")
-    relpath = _resolve_ui_provider_relpath(providers_dir, exp_root, raw, "judge_provider_id")
+    relpath = _resolve_ui_provider_relpath(
+        providers_dir, exp_root, payload.get("judge_provider_id"), "judge_provider_id"
+    )
     if relpath is None:
         return
-    # A newly chosen id must be in the current VALIDATED catalog, not merely an existing file:
-    # persisting a stale choice whose provider no longer validates would store an `unavailable`
-    # route that the edit guard then refuses to change (409). Refuse it here, before the write.
-    safe_pid = Path(relpath).stem
-    if safe_pid not in catalog_ids(providers_dir):
-        raise _invalid_job(f"unavailable judge_provider_id: {safe_pid}")
     doc["judge_provider_file"] = relpath
 
 
@@ -1045,7 +1070,8 @@ def save_job(
     The whole read -> merge -> temp write -> `load_experiment` -> replace sequence runs under the
     job's exclusive lock (409 `job_busy` after a bounded wait). An update may carry
     `expected_revision`: it is compared inside the lock to the hash of the bytes just read and a
-    mismatch is 409 `job_conflict` with the file untouched.
+    mismatch is 409 `job_conflict` with the file untouched. A PUT with just that revision
+    and provider IDs replaces only missing routes, preserving all unrelated declarations.
 
     Update semantics of the sections the editor cannot always represent (`file_download`,
     `worker_profiles`/`scan_profiles`, `output_subdir` -> `output`, `private_tools`): an absent
@@ -1059,14 +1085,13 @@ def save_job(
     """
     safe_id = _validate_id(job_id, _ID_RE, "job_id")
     exp_root = experiments_dir.resolve()
-    exp_root.mkdir(parents=True, exist_ok=True)
-    target = exp_root / f"{safe_id}.json"
-    if target.is_symlink():
-        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
-    with lock(exp_root, safe_id):
-        return save_locked(
-            exp_root, providers_dir, safe_id, target, payload, create_only=create_only
-        )
+    with config_storage_errors():
+        exp_root.mkdir(parents=True, exist_ok=True)
+        target = exp_root / f"{safe_id}.json"
+        with lock(exp_root, safe_id):
+            return save_locked(
+                exp_root, providers_dir, safe_id, target, payload, create_only=create_only
+            )
 
 
 def _read_job_snapshot_doc(

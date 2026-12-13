@@ -521,7 +521,7 @@ class _UiJobHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         self._dispatch("DELETE", self._delete)
 
-    def _delete(self, owner: str, path: str, _query: str, svc: UiJobService) -> None:
+    def _delete(self, owner: str, path: str, query: str, svc: UiJobService) -> None:
         if m := _WORKER_PROFILE_DETAIL_RE.fullmatch(path):
             if (
                 "?" in self.path
@@ -550,5 +550,13 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 svc.clear_xss_credential(owner, m.group(1), m.group(2)),
             )
         if m := _PROVIDER_DETAIL_RE.fullmatch(path):
-            return self._send_json(HTTPStatus.OK, svc.delete_provider(m.group(1)))
+            expected = None
+            if query:
+                params = parse_qs(query, keep_blank_values=True)
+                if set(params) != {"expected_revision"} or len(params["expected_revision"]) != 1:
+                    raise UiJobApiError(400, "invalid_query_param", "invalid revision query")
+                expected = params["expected_revision"][0]
+            return self._send_json(
+                HTTPStatus.OK, svc.delete_provider(m.group(1), expected_revision=expected)
+            )
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")

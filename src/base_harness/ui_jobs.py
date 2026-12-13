@@ -191,7 +191,6 @@ _DECLARATION_FIELDS = ui_job_config._DECLARATION_FIELDS
 _EXPERIMENT_TOP_FIELDS = ui_job_config._EXPERIMENT_TOP_FIELDS
 _GUIDANCE_PROFILE_OF = ui_job_config._GUIDANCE_PROFILE_OF
 _INVALID_DEFINITION_MESSAGE = ui_job_config._INVALID_DEFINITION_MESSAGE
-_JOB_LOCK_POLL_S = ui_job_config._JOB_LOCK_POLL_S
 _JOB_LOCK_WAIT_S = ui_job_config._JOB_LOCK_WAIT_S
 _JSON_PATH_TOP_RE = ui_job_config._JSON_PATH_TOP_RE
 _MASKED_MARKER_RE = ui_job_config._MASKED_MARKER_RE
@@ -580,10 +579,11 @@ def save_provider(
     payload: Mapping[str, Any],
     *,
     create_only: bool,
+    runtime_keys: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically write a strict provider-1 JSON file (no secret values)."""
     return ui_providers.save_provider(
-        providers_dir, provider_id, payload, create_only=create_only,
+        providers_dir, provider_id, payload, create_only=create_only, runtime_keys=runtime_keys,
         read_env=read_experiment_env, load_config=load_model_config,
     )
 
@@ -1236,21 +1236,26 @@ class UiJobService:
             )
         body = {k: v for k, v in payload.items() if k != "provider_id"}
         with self._lock:
-            return self._key_status(save_provider(self._providers_dir, pid, body, create_only=True))
+            return self._key_status(save_provider(
+                self._providers_dir, pid, body, create_only=True, runtime_keys=self._provider_keys,
+            ))
 
     def update_provider(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         body = {k: v for k, v in payload.items() if k != "provider_id"}
         with self._lock:
-            before = get_provider(self._providers_dir, provider_id)
-            updated = save_provider(self._providers_dir, provider_id, body, create_only=False)
-            if (before["base_url"], before["api_key_env"]) != (updated["base_url"], updated["api_key_env"]):
-                self._provider_keys.pop(updated["provider_id"], None)
-            return self._key_status(updated)
+            return self._key_status(save_provider(
+                self._providers_dir, provider_id, body, create_only=False,
+                runtime_keys=self._provider_keys,
+            ))
 
-    def delete_provider(self, provider_id: str) -> dict[str, Any]:
+    def delete_provider(
+        self, provider_id: str, *, expected_revision: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            delete_provider(self._providers_dir, provider_id)
-            self._provider_keys.pop(provider_id, None)
+            delete_provider(
+                self._providers_dir, provider_id, expected_revision=expected_revision,
+                runtime_keys=self._provider_keys,
+            )
         return {"deleted": provider_id}
 
     def list_jobs(self) -> dict[str, Any]:

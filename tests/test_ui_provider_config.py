@@ -212,7 +212,7 @@ def test_retry_backoff_can_be_changed_cleared_and_is_validated(tmp_path: Path) -
     assert rejected.value.status == HTTPStatus.BAD_REQUEST
     assert rejected.value.code == "invalid_provider_config"
     assert path.read_bytes() == saved
-    assert [item.name for item in tmp_path.iterdir()] == ["sample.json"]
+    assert sorted(item.name for item in tmp_path.iterdir()) == [".locks", "sample.json"]
 
     cleared = _edit(tmp_path, {**REQUIRED, "retry_backoff_base_s": None, "retry_backoff_max_s": ""})
     assert cleared["retry_backoff_base_s"] is None
@@ -249,7 +249,7 @@ def test_number_beyond_float_range_is_rejected_as_invalid_config(
     assert rejected.value.status == HTTPStatus.BAD_REQUEST
     assert rejected.value.code == "invalid_provider_config"
     assert path.read_bytes() == saved
-    assert [item.name for item in tmp_path.iterdir()] == ["sample.json"]
+    assert sorted(item.name for item in tmp_path.iterdir()) == [".locks", "sample.json"]
     # The same field still accepts an in-range value afterwards (not an always-reject guard).
     _edit(tmp_path, {**REQUIRED, field: valid})
     assert json.loads(path.read_text(encoding="utf-8"))[field] == valid
@@ -267,7 +267,7 @@ def test_unstorable_provider_text_is_rejected_as_invalid_config(tmp_path: Path) 
     assert rejected.value.code == "invalid_provider_config"
     assert "\\ud800" not in str(rejected.value) and "codec" not in str(rejected.value)
     assert path.read_bytes() == saved
-    assert [item.name for item in tmp_path.iterdir()] == ["sample.json"]
+    assert sorted(item.name for item in tmp_path.iterdir()) == [".locks", "sample.json"]
     _edit(tmp_path, {**REQUIRED, "prompt_cache_key": "sample-cache-key"})
     assert json.loads(path.read_text(encoding="utf-8"))["prompt_cache_key"] == "sample-cache-key"
 
@@ -356,4 +356,4 @@ def test_invalid_reasoning_edit_is_rejected_and_leaves_the_stored_object(tmp_pat
     assert rejected.value.status == HTTPStatus.BAD_REQUEST
     assert rejected.value.code == "invalid_provider_config"
     assert path.read_bytes() == saved
-    assert [item.name for item in tmp_path.iterdir()] == ["sample.json"]
+    assert sorted(item.name for item in tmp_path.iterdir()) == [".locks", "sample.json"]
