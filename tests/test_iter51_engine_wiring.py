@@ -21,6 +21,8 @@ models only: nothing here is a provider check.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import lineage_fakes as fx
@@ -570,9 +572,21 @@ def test_proposal_ledger_replays_the_recorded_history() -> None:
     ledger = proposal_ledger(decisions, summaries)
     assert ledger.status("P1") == "adopted" and ledger.bound_intents("P1") == ("b1",)
     assert [p.id for p in ledger.pending()] == ["P2", "P3"]
-    # A forged history (a review of an unknown proposal) does not replay.
+    # Review round 1 (P1 3): a review of an unknown proposal is ignored on replay, and an
+    # adopt naming an intent the decision did not record (budget fit or admission dropped it)
+    # leaves the proposal pending instead of trusting the dropped ID.
+    dropped = (decisions[0], PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("b2"),),
+               proposal_reviews=(
+                   {"proposal_id": "P9", "verdict": "reject", "reason": "r"},
+                   {"proposal_id": "P1", "verdict": "adopt", "reason": "r",
+                    "intent_ids": ("b1",)},
+                   {"proposal_id": "P2", "verdict": "reject", "reason": "r"},
+               )))
+    replayed = proposal_ledger(dropped, summaries[:2])
+    assert replayed.status("P1") == "pending" and replayed.status("P2") == "rejected"
+    # A malformed recorded review still does not replay.
     forged = (decisions[0], PlannerDecision(2, PlannerAction.CONTINUE, "go", (),
-              proposal_reviews=({"proposal_id": "P9", "verdict": "reject", "reason": "r"},)))
+              proposal_reviews=({"proposal_id": "P1", "verdict": SECRET, "reason": "r"},)))
     with pytest.raises(ValueError):
         proposal_ledger(forged, summaries[:2])
 
@@ -712,15 +726,33 @@ def test_engine_backstop_refuses_placeholders_and_unreviewed_complete_from_any_p
     assert engine.core_compat_state.proposals.status("P1") == "rejected"
 
 
-def test_engine_strips_invalid_reviews_from_a_continue_and_keeps_the_proposal_pending() -> None:
+def test_engine_fails_closed_on_invalid_reviews_before_any_decision_event() -> None:
+    """Review round 1 (P1 2): an invalid review on a continue is not stripped; the decision is
+    refused before PLANNER_DECISION names it and before anything records it."""
     first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a1"),))
     forged = PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("b1"),), proposal_reviews=(
         {"proposal_id": "P1", "verdict": "adopt", "reason": "r", "intent_ids": ("ghost",)},))
     stop = PlannerDecision(3, PlannerAction.ABORT, "stop", proposed_outcome="incomplete")
-    result, engine = _engine_run([first, forged, stop], ProposingWorker({"a1": [PROPOSAL]}))
-    assert result.stop_reason is EngineStopReason.PLANNER_ABORTED
-    assert result.state.decisions[1].proposal_reviews == ()
+    events: list[Any] = []
+    engine = ExplorationEngine(FakePlanner([first, forged, stop]),
+                               ProposingWorker({"a1": [PROPOSAL]}))
+    result = engine.run(
+        ObjectiveSpec("offline", core_compat=True,
+                      constraints=RunConstraints(max_rounds=4, max_run_seconds=None)),
+        on_event=events.append,
+    )
+    assert result.stop_reason is EngineStopReason.PLANNER_ERROR
+    assert "must name intents issued in this decision" in result.error
+    assert "ghost" not in result.error
+    decided = [e.round_index for e in events if e.event == "planner_decision"]
+    assert decided == [1], decided
+    assert len(result.state.decisions) == 1
     assert [p.id for p in engine.core_compat_state.proposals.pending()] == ["P1"]
+    # Twin: an invalid review on an abort is refused the same way.
+    bad_abort = replace(stop, round_index=2, proposal_reviews=(
+        {"proposal_id": "P7", "verdict": "reject", "reason": "r"},))
+    aborted, _ = _engine_run([first, bad_abort], ProposingWorker({"a1": [PROPOSAL]}))
+    assert aborted.stop_reason is EngineStopReason.PLANNER_ERROR
 
 
 def test_engine_drops_proposals_outside_core_compat_and_from_private_producers() -> None:
@@ -793,3 +825,218 @@ def test_core_compat_lineage_run_surfaces_and_settles_a_proposal() -> None:
     assert model.payloads[2]["pending_proposals"] == [{"id": "P1", "origin": "a1", **PROPOSAL}]
     assert model.payloads[3]["pending_proposals"] == []
     assert engine.core_compat_state.proposals.status("P1") == "rejected"
+
+
+# ============================================================================ review round 1
+
+
+class _Exclusion:
+    def __init__(self, ids=(), texts=()) -> None:
+        self.ids, self.texts = set(ids), tuple(texts)
+
+    def excluded_identifier(self, value: str) -> bool:
+        return value.split(":", 1)[-1] in self.ids
+
+    def excluded(self, value: str) -> bool:
+        return any(text in value for text in self.texts)
+
+
+def _record(intent_id: str, *, visibility: str = "shareable", redacted: bool = False,
+            profile: str = "general", skip: str = "") -> SimpleNamespace:
+    from base_harness.intent_context import SkipKind, Visibility
+
+    return SimpleNamespace(intent_id=intent_id, visibility=Visibility(visibility),
+                           redacted=redacted, profile_id=profile,
+                           card=SimpleNamespace(skip_kind=SkipKind(skip)))
+
+
+def _round_input(records, exclusion=None) -> SimpleNamespace:
+    return SimpleNamespace(exclusion=exclusion or _Exclusion(),
+                           snapshot=SimpleNamespace(records=tuple(records)))
+
+
+def test_proposals_of_hidden_or_excluded_origins_are_never_surfaced() -> None:
+    """Review round 1 (P1 1): private, not clean, redacted, skipped, excluded-ID and
+    excluded-text proposals never enter the ledger, so their raw text cannot be shown."""
+    from base_harness.core_compat_wiring import lineage_proposal_filter, pending_proposal_view
+
+    ids = ["ok", "nc", "rd", "sk", "ex", "tx", "pv"]
+    decisions = (PlannerDecision(1, PlannerAction.CONTINUE, "go",
+                                 tuple(task(i) for i in ids)),)
+    secret_row = {"issue": f"leak {SECRET}", "suggestion": "s"}
+    summaries = tuple(
+        summary(i, 1, [secret_row if i == "tx" else {**PROPOSAL, "issue": f"issue {i}"}])
+        for i in ids
+    )
+    round_input = _round_input([
+        _record("ok"), _record("nc", visibility="not_clean"), _record("rd", redacted=True),
+        _record("sk", skip="unstarted"), _record("ex"), _record("tx"),
+        _record("pv", profile="auth_tamper"),
+    ], _Exclusion(ids={"ex"}, texts=(SECRET,)))
+    ledger = proposal_ledger(decisions, summaries,
+                             allowed=lineage_proposal_filter(round_input))
+    view = pending_proposal_view(ledger, {"ok"})
+    assert view == [{"id": "P1", "origin": "ok", **PROPOSAL, "issue": "issue ok"}]
+    # IDs stay stable: the screened proposals still consumed P2..P7.
+    later = proposal_ledger(decisions, (*summaries, summary("zz", 2, [PROPOSAL])),
+                            allowed=lineage_proposal_filter(round_input))
+    assert [p.id for p in later.pending()] == ["P1"]
+    # A pending row whose origin the payload does not show keeps only its host ID.
+    assert pending_proposal_view(ledger, set()) == [{"id": "P1", "withheld": True}]
+    assert lineage_proposal_filter(None) is None
+
+
+def test_duplicate_keys_in_proposal_reviews_are_not_echoed() -> None:
+    """Review round 1 (P1 5): a repeated model key is withheld in the error and events."""
+    body = ('{"action": "continue", "summary": "go", "intents": [], "proposal_reviews": '
+            f'[{{"proposal_id": "P1", "{SECRET}": 1, "{SECRET}": 2, "verdict": "reject", '
+            '"reason": "r"}]}')
+    with pytest.raises(PlannerError) as caught:
+        Planner(ScriptedClient([]), ToolRegistry()).parse_decision(
+            CORE, body, ExplorationState(run_id="r1"))
+    assert SECRET not in str(caught.value)
+    assert "duplicate JSON key (name withheld)" in str(caught.value)
+    named = ('{"action": "continue", "summary": "go", "intents": [], "proposal_reviews": '
+             '[{"proposal_id": "P1", "verdict": "reject", "verdict": "adopt", "reason": "r"}]}')
+    with pytest.raises(PlannerError, match="duplicate JSON key: verdict"):
+        Planner(ScriptedClient([]), ToolRegistry()).parse_decision(
+            CORE, named, ExplorationState(run_id="r1"))
+    # Through a real planner run: the model_error event and the retry prompt withhold it.
+    events: list[Any] = []
+    model = ScriptedClient([_text(body), _decision_json("complete")])
+    planner = Planner(model, _registry(), snapshot=load_snapshot())
+    engine = ExplorationEngine(planner, ProposingWorker({}), assurance_policy=AssurancePolicy())
+    result = engine.run(ObjectiveSpec(
+        "Assess the target", scope=ScopeSpec(allowed_hosts=(HOST,), target_urls=(TARGET + "/",)),
+        constraints=RunConstraints(max_rounds=2, max_run_seconds=None), core_compat=True,
+    ), on_event=events.append)
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED, result.error
+    assert SECRET not in json.dumps([to_jsonable(e) for e in events], default=str)
+    # The retry prompt (the host's feedback after the model's own reply) withholds it.
+    assert SECRET not in model.calls[1][0][-1].content
+
+
+def test_replay_accepts_underscore_ids_and_queues_past_the_pending_cap() -> None:
+    """Review round 1 (edge 6a)."""
+    from base_harness.core_compat_wiring import MAX_PENDING_PROPOSALS, pending_proposal_view
+
+    underscore = (PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("_a1"),)),
+                  PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("_b1"),),
+                                  proposal_reviews=({"proposal_id": "P1", "verdict": "adopt",
+                                                     "reason": "r", "intent_ids": ("_b1",)},)))
+    ledger = proposal_ledger(underscore[:1], (summary("_a1", 1, [PROPOSAL]),))
+    assert pending_proposal_view(ledger) == [{"id": "P1", "origin": "_a1", **PROPOSAL}]
+    adopted = {"action": "continue", "summary": "go", "intents": [_intent_json("_b1")],
+               "proposal_reviews": [{"proposal_id": "P1", "verdict": "adopt", "reason": "r",
+                                     "intent_ids": ["_b1"]}]}
+    state = ExplorationState(run_id="r1", round_index=1, decisions=underscore[:1],
+                             summaries=(summary("_a1", 1, [PROPOSAL]),))
+    assert _parse(CORE, state, adopted).proposal_reviews[0]["intent_ids"] == ("_b1",)
+    assert proposal_ledger(underscore, (summary("_a1", 1, [PROPOSAL]),)).status("P1") == "adopted"
+
+    ids = [f"m{i}" for i in range(18)]                     # 18 x 4 = 72 proposals
+    many = (PlannerDecision(1, PlannerAction.CONTINUE, "go", tuple(task(i) for i in ids)),)
+    rows = [{"issue": f"i{n}", "suggestion": "s"} for n in range(4)]
+    summaries = tuple(summary(i, 1, rows) for i in ids)
+    big = proposal_ledger(many, summaries)
+    assert len(big.pending()) == MAX_PENDING_PROPOSALS == 64
+    assert [p.id for p in big.queued] == [f"P{n}" for n in range(65, 73)]
+    state = ExplorationState(run_id="r1", round_index=1, decisions=many, summaries=summaries)
+    payload = json.loads(_messages(CORE, state)[1].content)
+    assert len(payload["pending_proposals"]) == 64 and payload["pending_proposals_queued"] == 8
+    reject_all = [{"proposal_id": f"P{n}", "verdict": "reject", "reason": "r"}
+                  for n in range(1, 65)]
+    complete = {"action": "complete", "summary": "done", "intents": [],
+                "proposed_outcome": "achieved", "proposal_reviews": reject_all}
+    with pytest.raises(PlannerError, match="still queued"):
+        _parse(CORE, state, complete)
+    cont = {"action": "continue", "summary": "go", "intents": [_intent_json("n1")],
+            "proposal_reviews": reject_all}
+    parsed = _parse(CORE, state, cont)
+    after = proposal_ledger((*many, replace(parsed, round_index=2)), summaries)
+    assert [p.id for p in after.pending()] == [f"P{n}" for n in range(65, 73)]
+    assert not after.queued
+
+
+def test_engine_adopt_of_a_fit_dropped_intent_leaves_the_proposal_pending() -> None:
+    """Review round 1 (P1 3) through the engine: the budget fit keeps one intent per round, so
+    the adopted b2 is never dispatched and P1 stays pending."""
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a1"),))
+    adopt = PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("b1"), task("b2")),
+                            proposal_reviews=({"proposal_id": "P1", "verdict": "adopt",
+                                               "reason": "r", "intent_ids": ("b2",)},))
+    stop = PlannerDecision(3, PlannerAction.ABORT, "stop", proposed_outcome="incomplete",
+                           proposal_reviews=({"proposal_id": "P1", "verdict": "defer",
+                                              "reason": "later"},))
+    worker = ProposingWorker({"a1": [PROPOSAL]})
+    engine = ExplorationEngine(FakePlanner([first, adopt, stop]), worker)
+    result = engine.run(ObjectiveSpec("offline", core_compat=True, constraints=RunConstraints(
+        max_rounds=4, max_run_seconds=None, max_intents_per_round=1)))
+    assert result.stop_reason is EngineStopReason.PLANNER_ABORTED, result.error
+    assert "b2" not in worker.executed
+    recorded = proposal_ledger(result.state.decisions, result.state.summaries)
+    assert recorded.status("P1") == "pending"
+
+
+def test_sweep_fallback_does_not_restore_complete_while_a_proposal_is_open() -> None:
+    """Review round 1 (P1 4): the held COMPLETE of a sweep is dropped when a proposal arrived
+    during the sweep and is still open; without one it is kept."""
+    from base_harness.engine.runtime import _core_compat_open_proposals
+
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a1"),))
+    acc = SimpleNamespace(decisions=(first,), summaries=(summary("a1", 1, [PROPOSAL]),))
+    assert _core_compat_open_proposals(acc, None) is True
+    quiet = SimpleNamespace(decisions=(first,), summaries=(summary("a1", 1),))
+    assert _core_compat_open_proposals(quiet, None) is False
+    hidden = _round_input([_record("a1", visibility="not_clean")])
+    assert _core_compat_open_proposals(acc, hidden) is False
+
+
+def test_sweep_end_of_run_check_is_wired_before_the_held_complete_is_restored() -> None:
+    import inspect
+
+    from base_harness.engine import runtime
+
+    source = inspect.getsource(runtime.ExplorationEngine._run_observed)
+    guard = source.index("_core_compat_open_proposals(acc, state.lineage_round_input)")
+    assert guard < source.index("restore_sweep_outcome(state)")
+
+
+def test_reused_planner_resolves_the_projector_per_run() -> None:
+    """Review round 1 (edge 6b): a Planner reused for a default run after a stable_prefix run
+    goes back to the sliding window, and each stable_prefix run gets a fresh projector."""
+    stable = {"ledger_projection": "stable_prefix", "ledger_fold_threshold_bytes": 1}
+    first = RoundPlanner(_fill(3))
+    _model, planner, _ = _lineage_run(first, stable)
+    stable_projector = planner.ledger_projector
+    assert isinstance(stable_projector, StablePrefixProjector)
+
+    def again(spec_kwargs, run_id):
+        model = RoundPlanner(_fill(3))
+        planner._model = model
+        planner._round_session = type(planner._round_session)(model, enabled=False)
+        engine = ExplorationEngine(
+            planner, ScriptWorker(), lineage_host=fx.FakeLineageHost(),
+            document_reader=lambda _id, _digest: "doc text", assurance_policy=AssurancePolicy(),
+        )
+        spec = ObjectiveSpec(
+            "Assess the target",
+            scope=ScopeSpec(allowed_hosts=(HOST,), target_urls=(TARGET + "/",)),
+            constraints=RunConstraints(
+                max_rounds=4, max_total_steps=400, max_total_intents=200,
+                max_total_tool_calls=400, max_intents_per_round=8, max_run_seconds=None,
+                context_mode=LINEAGE, max_consecutive_planner_errors=0,
+            ),
+            **spec_kwargs,
+        )
+        engine.run(spec, run_id=run_id, on_event=lambda _event: None)
+        return model
+
+    plain = again({}, fx.RUN_ID)
+    assert type(planner.ledger_projector) is SlidingWindowProjector
+    reference, _, _ = _lineage_run(RoundPlanner(_fill(3)), {})
+    assert {k: _wire(v) for k, v in plain.payloads.items()} == {
+        k: _wire(v) for k, v in reference.payloads.items()}
+    again(stable, fx.RUN_ID)
+    assert isinstance(planner.ledger_projector, StablePrefixProjector)
+    assert planner.ledger_projector is not stable_projector

@@ -119,7 +119,7 @@ from .iterative import (
     validate_decision_payload,
     wait_before_in_round_retry,
 )
-from .projection import LedgerProjector, SlidingWindowProjector, StablePrefixProjector
+from .projection import LedgerProjector, SlidingWindowProjector
 
 if TYPE_CHECKING:  # core_compat_wiring imports core_compat, which imports this package.
     from base_harness.core_compat_wiring import CoreCompatState
@@ -584,6 +584,7 @@ class Planner:
             ledger_projector if ledger_projector is not None else SlidingWindowProjector()
         )
         self._ledger_projector_injected = ledger_projector is not None
+        self._spec_projector_key: tuple[str, str, int | None] | None = None
         # Iteration 51: the caller-owned core_compat holder (question ledger view); read only in
         # a spec.core_compat run.
         self._core_compat_state = core_compat_state
@@ -983,18 +984,23 @@ class Planner:
         """The projector the next lineage decision uses (Iteration 51 wiring checks)."""
         return self._ledger_projector
 
-    def _spec_ledger_projector(self, spec: ObjectiveSpec) -> LedgerProjector:
-        """The injected projector, or for a Planner built without one the projector of the
-        spec's `ledger_projection`, made once and kept for the run (its marker cache)."""
-        if (
-            not self._ledger_projector_injected
-            and spec.ledger_projection == "stable_prefix"
-            and not isinstance(self._ledger_projector, StablePrefixProjector)
-        ):
-            # Deferred: core_compat_wiring imports core_compat, which imports this package.
-            from base_harness.core_compat_wiring import ledger_projector_for
+    def _spec_ledger_projector(self, spec: ObjectiveSpec, run_id: str) -> LedgerProjector:
+        """The injected projector, or for a Planner built without one the projector of this
+        run's spec, resolved per run: a fresh `StablePrefixProjector` for each stable_prefix
+        run (its marker cache never crosses runs) and the default sliding window otherwise, so
+        a reused Planner does not carry an earlier run's projector into a default run."""
+        if self._ledger_projector_injected:
+            return self._ledger_projector
+        key = (run_id, spec.ledger_projection, spec.ledger_fold_threshold_bytes)
+        if key != self._spec_projector_key:
+            if spec.ledger_projection == "stable_prefix":
+                # Deferred: core_compat_wiring imports core_compat, which imports this package.
+                from base_harness.core_compat_wiring import ledger_projector_for
 
-            self._ledger_projector = ledger_projector_for(spec)
+                self._ledger_projector = ledger_projector_for(spec)
+            elif not isinstance(self._ledger_projector, SlidingWindowProjector):
+                self._ledger_projector = SlidingWindowProjector()
+            self._spec_projector_key = key
         return self._ledger_projector
 
     def decide(
@@ -1074,7 +1080,9 @@ class Planner:
             remaining_tool_calls,
         )
         input_budget = input_token_budget(getattr(self._model, "model_config", None))
-        ledger_projector = self._spec_ledger_projector(normalized_spec)
+        ledger_projector = self._spec_ledger_projector(
+            normalized_spec, normalized_state.run_id,
+        )
         fold_threshold = _ledger_threshold_bytes(normalized_spec, input_budget)
         gate = self._frontier_gate
         frontier = frontier_summary = None

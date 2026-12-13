@@ -8,7 +8,7 @@ import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -201,6 +201,12 @@ _INSTRUCTIONS_DESCRIPTION = (
 )
 
 
+def _echoable_key(key: str) -> bool:
+    """Whether a duplicate key may be named in an error: a field name of the decision grammar
+    or a canonical `permission_intents` index. Anything else is withheld."""
+    return key in _DECISION_KEY_NAMES or bool(_CANONICAL_INDEX.fullmatch(key))
+
+
 def parse_strict_json(content: str, max_chars: int, error_cls: type[ValueError]) -> Any:
     """Parse strict JSON text with size limit, duplicate-key rejection, and finite numbers."""
     if not isinstance(content, str) or len(content) > max_chars:
@@ -210,7 +216,12 @@ def parse_strict_json(content: str, max_chars: int, error_cls: type[ValueError])
         result: dict[str, Any] = {}
         for key, value in pairs:
             if key in result:
-                raise error_cls(f"duplicate JSON key: {key}")
+                # Only a name of the decision grammar is repeated back; any other key is model
+                # text (Iter51 review: proposal_reviews) and is withheld.
+                raise error_cls(
+                    f"duplicate JSON key: {key}" if _echoable_key(key)
+                    else "duplicate JSON key (name withheld)"
+                )
             result[key] = value
         return result
 
@@ -237,6 +248,13 @@ _OUTER_CODE_FENCE = re.compile(
 _TASK_FROM_INSTRUCTIONS_CHARS = 200
 _REPAIR_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _CANONICAL_INDEX = re.compile(r"0|[1-9][0-9]*")
+# Every key name the planner decision grammar defines (decision, intent, permission request,
+# requirement closure and proposal review fields).
+_DECISION_KEY_NAMES = frozenset({
+    *(f.name for f in fields(PlannerDecision)), *(f.name for f in fields(IntentTask)),
+    "tool", "method", "url", "max_calls", "reason", "id", "status", "reports",
+    "proposal_id", "verdict", "intent_ids",
+})
 
 
 def _unfinished_decision_error(
@@ -831,6 +849,7 @@ def _ccw() -> Any:
 def _add_core_compat_payload(
     payload: dict[str, Any], state: ExplorationState, round_index: int,
     core_compat_state: CoreCompatState | None, *, visible: set[str] | None,
+    round_input: LineageRoundInput | None = None,
 ) -> set[str]:
     """Append the Iter51 core_compat keys to `payload` (in place, last, so the shared prefix is
     unchanged): `pending_proposals` always, `question_ledger` when a `QuestionLedger` is
@@ -839,16 +858,19 @@ def _add_core_compat_payload(
     A recorded history that does not replay shows no proposals; validation then refuses every
     decision of the round with a position-only error, so nothing is silently settled."""
     try:
-        ledger = run_proposal_ledger(state)
+        ledger = run_proposal_ledger(state, round_input)
     except _ccw().CoreCompatError:
-        ledger = _ccw().ProposalLedger()
+        ledger = _ccw().RunProposalLedger()
     rows = _ccw().pending_proposal_view(ledger, visible)
     payload["pending_proposals"] = rows
+    if ledger.queued:
+        # More proposals than one decision reviews: they wait, in order, and are counted.
+        payload["pending_proposals_queued"] = len(ledger.queued)
     if core_compat_state is not None:
         view = core_compat_state.question_view(round_index)
         if view is not None:
             payload["question_ledger"] = view
-    return {row["origin"] for row in rows if isinstance(row["origin"], str)}
+    return {row["origin"] for row in rows if isinstance(row.get("origin"), str)}
 
 
 def _requirements_schema_argument(spec: ObjectiveSpec) -> dict[str, Any]:
@@ -860,10 +882,16 @@ def _requirements_schema_argument(spec: ObjectiveSpec) -> dict[str, Any]:
     }
 
 
-def run_proposal_ledger(state: ExplorationState) -> ProposalLedger:
+def run_proposal_ledger(
+    state: ExplorationState, round_input: LineageRoundInput | None = None,
+) -> ProposalLedger:
     """The run's worker-proposal ledger (Iter51 core_compat), replayed from the recorded
-    decisions and summaries; never cached (like `run_requirement_tracker`)."""
-    return _ccw().proposal_ledger(state.decisions, state.summaries)
+    decisions and summaries and screened with the round's lineage disclosure state (None in
+    legacy mode); never cached (like `run_requirement_tracker`)."""
+    ccw = _ccw()
+    return ccw.proposal_ledger(
+        state.decisions, state.summaries, allowed=ccw.lineage_proposal_filter(round_input),
+    )
 
 
 def requirement_report_links(
@@ -2037,7 +2065,7 @@ def build_decision_messages(
             # withholds is not named; their origins keep their ledger detail below.
             proposal_origins = _add_core_compat_payload(
                 user_payload, state, round_index, core_compat_state,
-                visible=payload_intent_ids(user_payload),
+                visible=payload_intent_ids(user_payload), round_input=lineage.round_input,
             )
         # Iteration 29: the planner view of the ledger, after every ID check above read the
         # complete one. A run inside the window keeps its bytes.
@@ -3934,7 +3962,9 @@ def validate_decision_payload(
         # proposal is reviewed; complete is refused while one stays pending (axis 2).
         errors.extend(_ccw().placeholder_task_errors(decision.intents, position=_intent_position))
         try:
-            errors.extend(_ccw().proposal_review_errors(run_proposal_ledger(state), decision))
+            errors.extend(_ccw().proposal_review_errors(
+                run_proposal_ledger(state, round_input), decision,
+            ))
         except _ccw().CoreCompatError:
             errors.append("the recorded proposal reviews do not replay")
     if spec.requirements:

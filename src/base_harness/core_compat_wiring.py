@@ -32,7 +32,9 @@ host-assigned IDs only, never a model- or worker-supplied value.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import hashlib
+import re
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -68,7 +70,9 @@ __all__ = [
     "MAX_PROPOSAL_REVIEWS",
     "PROPOSAL_ID_PATTERN",
     "CoreCompatState",
+    "core_intent_alias",
     "ledger_projector_for",
+    "lineage_proposal_filter",
     "ledger_threshold_bytes",
     "placeholder_task_errors",
     "proposal_eligible",
@@ -86,6 +90,9 @@ _BYTES_PER_TOKEN = 3  # context_compaction.estimate_wire_tokens
 _THRESHOLD_SHARE = 2
 MAX_PROPOSALS_PER_SUMMARY = 4
 MAX_PROPOSAL_REVIEWS = 64
+# Pending proposals a decision must review at once; later ones queue (never dropped).
+MAX_PENDING_PROPOSALS = MAX_PROPOSAL_REVIEWS
+_CORE_INTENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")  # core_compat._INTENT_ID
 PROPOSAL_ID_PATTERN = r"^P[1-9][0-9]{0,5}$"
 _REVIEW_KEYS = frozenset({"proposal_id", "verdict", "reason", "intent_ids"})
 
@@ -188,7 +195,8 @@ def proposal_reviews_of(rows: Sequence[Mapping[str, Any]]) -> tuple[ProposalRevi
                 proposal_id=row.get("proposal_id"),  # type: ignore[arg-type]
                 verdict=row.get("verdict"),  # type: ignore[arg-type]
                 reason=row.get("reason"),  # type: ignore[arg-type]
-                intent_ids=tuple(row.get("intent_ids", ())),
+                intent_ids=tuple(core_intent_alias(i) if type(i) is str else i
+                                 for i in row.get("intent_ids", ())),
             ))
         except (CoreCompatError, TypeError):
             raise CoreCompatError(f"proposal_reviews[{position}] is malformed") from None
@@ -203,19 +211,116 @@ def _intent_index(decisions: Iterable[PlannerDecision]) -> dict[str, IntentTask]
     return index
 
 
+ProposalFilter = Callable[[str, Mapping[str, str]], bool]
+
+
+def lineage_proposal_filter(round_input: Any) -> ProposalFilter | None:
+    """The intent-lineage disclosure screen of worker proposals for one round, or None in
+    legacy mode (no round input).
+
+    A proposal passes only when every record of its origin intent in the round's snapshot is
+    an executed, unredacted, shareable record of a sharing profile, the origin's ID is not an
+    excluded identifier, and neither its issue nor its suggestion is excluded text under the
+    round's exclusion state. Planner and engine read the same round input, so they screen the
+    same proposals; anything else is never submitted, so its text can never be surfaced."""
+    if round_input is None:
+        return None
+    from base_harness.intent_context import (
+        PRIOR_INTENT_LABEL_PREFIX,
+        LineageContractError,
+        SkipKind,
+        Visibility,
+    )
+
+    exclusion = round_input.exclusion
+    shareable: set[str] = set()
+    withheld: set[str] = set()
+    for record in round_input.snapshot.records:
+        clean = (
+            record.visibility is Visibility.SHAREABLE and not record.redacted
+            and record.profile_id in SHARING_PROFILES
+            and record.card.skip_kind is SkipKind.NONE
+        )
+        (shareable if clean else withheld).add(record.intent_id)
+    allowed_origins = shareable - withheld
+
+    def allowed(origin: str, row: Mapping[str, str]) -> bool:
+        if origin not in allowed_origins:
+            return False
+        try:
+            return not (
+                exclusion.excluded_identifier(PRIOR_INTENT_LABEL_PREFIX + origin)
+                or exclusion.excluded(row["issue"]) or exclusion.excluded(row["suggestion"])
+            )
+        except (LineageContractError, KeyError, TypeError):
+            return False
+
+    return allowed
+
+
+class RunProposalLedger(ProposalLedger):
+    """`ProposalLedger` of one run: keeps each proposal's real origin intent ID (a base-harness
+    intent ID may start with `_`, which the core identifier grammar refuses, so the core record
+    holds a digest alias) and the proposals still queued behind the pending cap."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.origins: dict[str, str] = {}
+        self.queued: list[WorkerProposal] = []
+
+    def replay_review(self, review: ProposalReview, *, admitted: Collection[str]) -> None:
+        """Re-apply one recorded review without the per-decision completeness rule: a review
+        of a proposal that is not pending (screened out, still queued) is ignored, and an adopt
+        or reframe settles only when every intent it names was actually recorded (admitted and
+        dispatched); otherwise the proposal stays pending."""
+        if review.proposal_id not in {p.id for p in self.pending()}:
+            return
+        if review.verdict == "defer":
+            return
+        if review.verdict in ("adopt", "reframe") and (
+            not review.intent_ids or any(i not in admitted for i in review.intent_ids)
+        ):
+            return
+        self._state[review.proposal_id] = {  # noqa: SLF001 - same run, replay only
+            "status": _SETTLED_PROPOSAL[review.verdict],
+            "intent_ids": review.intent_ids,
+            "reason": review.reason,
+        }
+
+    def drain(self) -> None:
+        """Move queued proposals into the ledger, oldest first, while fewer than
+        `MAX_PENDING_PROPOSALS` are pending."""
+        while self.queued and len(self.pending()) < MAX_PENDING_PROPOSALS:
+            self.submit(self.queued.pop(0))
+
+
+_SETTLED_PROPOSAL = {"adopt": "adopted", "reframe": "reframed", "reject": "rejected"}
+
+
+def core_intent_alias(intent_id: str) -> str:
+    """`intent_id` itself when the core identifier grammar accepts it, else a stable digest
+    alias (a base-harness ID may start with `_`; the core grammar refuses that)."""
+    if _CORE_INTENT_ID.fullmatch(intent_id):
+        return intent_id
+    return "h" + hashlib.sha256(intent_id.encode("utf-8")).hexdigest()[:32]
+
+
 def proposal_ledger(
     decisions: Sequence[PlannerDecision], summaries: Sequence[IntentExecutionSummary],
-) -> ProposalLedger:
+    *, allowed: ProposalFilter | None = None,
+) -> RunProposalLedger:
     """The run's proposal ledger replayed from its recorded history.
 
-    Proposals are submitted in summary order with host IDs `P1, P2, ...` (only those of an
-    eligible origin, `proposal_eligible`); each recorded decision's reviews are applied after
-    the proposals of every earlier round. A recorded decision held only reviews that validated
-    when it was made; its issued intents are the recorded ones plus the intents its reviews
-    name (the budget fit may have dropped an intent after validation). Raises
-    `CoreCompatError` when the recorded history does not replay.
+    Every stored proposal takes the next host ID `P1, P2, ...` in summary order, whether or not
+    it is submitted, so IDs never shift. A proposal is submitted only from an eligible origin
+    (`proposal_eligible`) that `allowed` (the round's lineage disclosure screen) accepts. At most
+    `MAX_PENDING_PROPOSALS` are pending; the rest queue in order. Each recorded decision's
+    reviews are re-applied after the proposals of every earlier round (`replay_review`), with
+    the intents the decision actually recorded as the only issued ones: an adopt naming an
+    intent the budget fit or admission dropped leaves its proposal pending. Raises
+    `CoreCompatError` only on a malformed recorded review.
     """
-    ledger = ProposalLedger()
+    ledger = RunProposalLedger()
     intents = _intent_index(decisions)
     counter = 0
     position = 0
@@ -227,25 +332,27 @@ def proposal_ledger(
         ):
             summary = summaries[position]
             position += 1
-            if not summary.proposals or not proposal_eligible(intents.get(summary.intent_id)):
-                continue
+            eligible = proposal_eligible(intents.get(summary.intent_id))
             for row in summary.proposals:
                 counter += 1
-                ledger.submit(WorkerProposal(
-                    id=f"P{counter}", origin_intent_id=summary.intent_id,
+                if not eligible or (allowed is not None and not allowed(summary.intent_id, row)):
+                    continue
+                pid = f"P{counter}"
+                ledger.origins[pid] = summary.intent_id
+                ledger.queued.append(WorkerProposal(
+                    id=pid, origin_intent_id=core_intent_alias(summary.intent_id),
                     issue=row["issue"], suggestion=row["suggestion"],
                 ))
+        ledger.drain()
 
     for decision in decisions:
         submit_through(decision.round_index)
         if not decision.proposal_reviews:
             continue
-        reviews = proposal_reviews_of(decision.proposal_reviews)
-        issued = {item.id for item in decision.intents}
-        issued.update(i for review in reviews for i in review.intent_ids)
-        ledger.apply_reviews(
-            reviews, action=PlannerAction(decision.action).value, issued_intent_ids=issued,
-        )
+        admitted = {core_intent_alias(item.id) for item in decision.intents}
+        for review in proposal_reviews_of(decision.proposal_reviews):
+            ledger.replay_review(review, admitted=admitted)
+        ledger.drain()
     submit_through(None)
     return ledger
 
@@ -271,7 +378,8 @@ def proposal_review_errors(
             parsed.append(None)
     action = PlannerAction(decision.action).value
     for message in ledger.validate_reviews(
-        parsed, action=action, issued_intent_ids={item.id for item in decision.intents},
+        parsed, action=action,
+        issued_intent_ids={core_intent_alias(item.id) for item in decision.intents},
     ):
         if any(message.startswith(f"reviews[{p}] ") for p in malformed):
             continue
@@ -286,6 +394,11 @@ def proposal_review_errors(
             "complete is refused while worker proposals are pending: review each one with"
             " adopt, reframe (on continue) or reject first"
         )
+    if action == "complete" and getattr(ledger, "queued", None):
+        errors.append(
+            "complete is refused while worker proposals are still queued behind the pending"
+            " ones: continue and review them first"
+        )
     return errors
 
 
@@ -293,12 +406,16 @@ def pending_proposal_view(
     ledger: ProposalLedger, visible_intent_ids: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     """The planner's `pending_proposals` rows. With `visible_intent_ids` (intent-lineage mode),
-    an origin the payload does not show is written as null: the row stays reviewable by its
-    host ID without naming an intent the lineage view withholds."""
+    a row whose origin the payload does not show keeps only its host ID and `withheld: true`:
+    it stays reviewable without naming the origin or showing any worker text."""
     visible = None if visible_intent_ids is None else set(visible_intent_ids)
+    origins = getattr(ledger, "origins", {})
     rows: list[dict[str, Any]] = []
     for row in ledger.pending_view():
-        origin = row["origin"] if visible is None or row["origin"] in visible else None
+        origin = origins.get(row["id"], row["origin"])
+        if visible is not None and origin not in visible:
+            rows.append({"id": row["id"], "withheld": True})
+            continue
         rows.append({
             "id": row["id"], "origin": origin, "issue": row["issue"],
             "suggestion": row["suggestion"],
@@ -331,7 +448,7 @@ def proposal_review_schema() -> dict[str, Any]:
                 "intent_ids": {
                     "type": "array",
                     "uniqueItems": True,
-                    "items": {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+                    "items": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,64}$"},
                 },
             },
         },

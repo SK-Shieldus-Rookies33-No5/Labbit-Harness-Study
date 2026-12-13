@@ -785,7 +785,7 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 |---|---|---|
 | `ledger_projection` | `sliding_window`(기본)·`stable_prefix` | 실험 검증이 읽어 `ObjectiveSpec`에 고정한다. `run_plan`과 `ui_jobs`(시작·복구)는 `ExperimentConfig.objective_options()` 하나로 같은 값을 넘긴다. `app`이 `lineage_assembly.lineage_bundle_for`로 묶음을 만들고 `bundle.projector`를 `Planner`에 준다. 투영은 `intent_lineage` 모드의 원장 화면에만 적용된다 |
 | `ledger_fold_threshold_bytes` | 양의 정수 또는 `null`, `stable_prefix`에서만 허용 | 플래너가 `LedgerProjector.project(threshold_bytes=…)`로 넘긴다. `null`이면 플래너 입력 예산의 절반(토큰당 3바이트), 예산을 모르면 196608바이트 |
-| `core_compat` | `true`·`false`(기본) | 켜지면 플래너 검증과 엔진 차단이 같은 규칙을 쓴다(`core_compat_wiring`). 목표가 ID나 `task_1`·`r1t1` 같은 자리표시자인 intent는 위치만 밝혀 거부한다. 워커 제안(`IntentExecutionSummary.proposals`)은 공유 프로필이고 비공개 입력이 없는 intent의 것만 호스트 ID `P1..Pn`으로 `pending_proposals`에 보이고, 결정마다 `proposal_reviews`로 모두 검토해야 한다. 대기·보류 제안이 남으면 `complete`를 거부한다. 검토는 `prior_intent_refs`를 추가하거나 공개 범위를 넓히지 않는다. 제안 원장은 기록된 결정·요약에서 재생하므로 따로 저장하지 않는다. `U1..Un` 요구사항과 `Q1..Qn` 질문은 섞지 않는다 |
+| `core_compat` | `true`·`false`(기본) | 켜지면 플래너 검증과 엔진 차단이 같은 규칙을 쓴다(`core_compat_wiring`). 목표가 ID나 `task_1`·`r1t1` 같은 자리표시자인 intent는 위치만 밝혀 거부한다. 워커 제안(`IntentExecutionSummary.proposals`)은 공유 프로필이고 비공개 입력이 없는 intent의 것만 호스트 ID `P1..Pn`으로 `pending_proposals`에 보이고, 결정마다 `proposal_reviews`로 모두 검토해야 한다. intent-lineage 모드에서는 그 회차 입력의 공개 상태(공유 가능·미가림·미제외 기록, 제외 문구 없음)를 통과한 제안만 원장에 들어간다. 한 결정이 검토할 대기 제안은 최대 64건이고 나머지는 순서대로 줄을 선다. 검토가 잘못되면 행동과 관계없이 결정 이벤트 전에 실행을 실패로 닫는다. 대기·보류·줄 선 제안이 남으면 `complete`를 거부하고, 스윕이 붙잡아 둔 `complete`도 되살리지 않는다. 검토는 `prior_intent_refs`를 추가하거나 공개 범위를 넓히지 않는다. 제안 원장은 기록된 결정·요약에서 재생하므로 따로 저장하지 않는다. `U1..Un` 요구사항과 `Q1..Qn` 질문은 섞지 않는다 |
 
 ### 커버리지 정산 계약 (1a단계)
 

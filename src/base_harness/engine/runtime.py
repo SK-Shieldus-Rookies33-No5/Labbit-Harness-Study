@@ -71,6 +71,8 @@ from base_harness.contracts import ContractRunner
 from base_harness.core_compat import CoreCompatError
 from base_harness.core_compat_wiring import (
     CoreCompatState,
+    core_intent_alias,
+    lineage_proposal_filter,
     placeholder_task_errors,
     proposal_eligible,
     proposal_ledger,
@@ -1218,6 +1220,22 @@ class ExplorationEngine:
             if objective_spec.requirements:
                 # Iter49: whatever planner produced it, an intent links only to catalog IDs.
                 decision = _known_requirement_links(objective_spec, decision)
+            if objective_spec.core_compat:
+                # Iter51 core_compat backstop, whatever planner produced the decision: checked
+                # before any event names the decision and before any branch journals or records
+                # it. A placeholder goal, an invalid proposal review (any action) or a COMPLETE
+                # that leaves a proposal pending or queued refuses the decision and fails the
+                # run closed; valid reviews are applied to the replayed ledger first.
+                core_errors = _core_compat_screen(
+                    self.core_compat_state, acc, decision, state.lineage_round_input,
+                )
+                if core_errors:
+                    state.final_status = RunLifecycleStatus.FAILED
+                    state.final_reason = EngineStopReason.PLANNER_ERROR
+                    state.final_error = (
+                        "planner decision refused (core_compat): " + "; ".join(core_errors)
+                    )
+                    break
             acc.round_index = round_index
             admission: RoundAdmission | None = None
             decision_intent_ids = [item.id for item in decision.intents]
@@ -1296,25 +1314,6 @@ class ExplorationEngine:
                     )
                     break
                 decision = replace(decision, requirement_closures=())
-
-            if objective_spec.core_compat:
-                # Iter51 core_compat backstop, whatever planner produced the decision and before
-                # any branch records it: a placeholder goal refuses the decision; the proposal
-                # reviews are applied to the replayed ledger, and a COMPLETE that leaves a
-                # proposal pending (or cites invalid reviews) fails closed. Any other action
-                # with invalid reviews proceeds without them (its proposals stay pending).
-                core_errors, reviews_ok = _core_compat_screen(
-                    self.core_compat_state, acc, decision,
-                )
-                if core_errors:
-                    state.final_status = RunLifecycleStatus.FAILED
-                    state.final_reason = EngineStopReason.PLANNER_ERROR
-                    state.final_error = (
-                        "planner decision refused (core_compat): " + "; ".join(core_errors)
-                    )
-                    break
-                if not reviews_ok:
-                    decision = replace(decision, proposal_reviews=())
 
             if token.is_cancelled():
                 acc.record_decision(replace(decision, intents=()))
@@ -2305,6 +2304,13 @@ class ExplorationEngine:
             else SWEEP_END_STOPPED,
             acc.round_index,
         )
+        if (
+            objective_spec.core_compat and state.sweep_held_outcome is not None
+            and _core_compat_open_proposals(acc, state.lineage_round_input)
+        ):
+            # Iter51: a proposal that arrived during the sweep was never reviewed, so the
+            # COMPLETE that opened the sweep no longer stands; the run keeps its limit stop.
+            state.sweep_held_outcome = None
         physical_stop_reason = restore_sweep_outcome(state)
         if pause_control is not None:
             # Finalization and settlement have begun: later pause requests are refused.
@@ -3774,33 +3780,48 @@ def _selected_bola_assessment_active(
 
 
 def _core_compat_screen(
-    holder: CoreCompatState | None, acc: Any, decision: PlannerDecision,
-) -> tuple[list[str], bool]:
-    """Iter51 core_compat engine screen of `decision`: (refusing errors, reviews applicable).
+    holder: CoreCompatState | None, acc: Any, decision: PlannerDecision, round_input: Any,
+) -> list[str]:
+    """Iter51 core_compat engine screen of `decision`; empty means it may proceed.
 
-    Refusing: a placeholder goal on any intent, a recorded proposal history that does not
-    replay, and for COMPLETE any review error (a pending or deferred proposal included). When
-    the reviews validate they are applied to the replayed ledger (`ProposalLedger.apply_reviews`)
-    before the decision is recorded, and `holder.proposals` becomes that ledger. Messages are
-    position-only and name host proposal IDs at most."""
+    Refusing: a placeholder goal on any intent, any proposal review error on any action, and
+    for COMPLETE a proposal left pending or queued. The ledger is replayed from the recorded
+    history under the round's lineage disclosure screen (`round_input`, None in legacy mode),
+    the same one the planner validated against. When the reviews validate they are applied
+    (`ProposalLedger.apply_reviews`) before the decision is recorded, and `holder.proposals`
+    becomes that ledger (an adopt binds for good only once its intents are recorded: the next
+    replay re-reads it from the recorded decision). Position-only and host-ID-only messages."""
     errors = placeholder_task_errors(decision.intents)
     try:
-        ledger = proposal_ledger(acc.decisions, acc.summaries)
+        ledger = proposal_ledger(
+            acc.decisions, acc.summaries, allowed=lineage_proposal_filter(round_input),
+        )
     except CoreCompatError:
-        return [*errors, "the recorded proposal reviews do not replay"], False
+        return [*errors, "the recorded proposal reviews do not replay"]
     review_errors = proposal_review_errors(ledger, decision)
-    if not review_errors and decision.proposal_reviews:
+    errors.extend(review_errors)
+    if not errors and decision.proposal_reviews:
         ledger.apply_reviews(
             proposal_reviews_of(decision.proposal_reviews),
             action=PlannerAction(decision.action).value,
-            issued_intent_ids={item.id for item in decision.intents},
+            issued_intent_ids={core_intent_alias(item.id) for item in decision.intents},
         )
     if holder is not None:
         holder.proposals = ledger
         holder.round_index = decision.round_index
-    if decision.action is PlannerAction.COMPLETE:
-        errors.extend(review_errors)
-    return errors, not review_errors
+    return errors
+
+
+def _core_compat_open_proposals(acc: Any, round_input: Any) -> bool:
+    """Whether the recorded history leaves a worker proposal pending or queued (a history that
+    does not replay counts as open)."""
+    try:
+        ledger = proposal_ledger(
+            acc.decisions, acc.summaries, allowed=lineage_proposal_filter(round_input),
+        )
+    except CoreCompatError:
+        return True
+    return bool(ledger.pending() or ledger.queued)
 
 
 def _requirement_check(
