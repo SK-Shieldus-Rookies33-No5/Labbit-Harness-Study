@@ -2709,3 +2709,80 @@ def test_credential_ref_allows_submit_disabled_until_password_filled(monkeypatch
     assert not out.is_error, out.content
     assert "spa-disabled-ctx" in out.content
 
+
+
+# fddd2eb6/reauth_test1_r19: the reauthentication worker derived one activation selector from
+# the bundle (the password tab) for a page_url whose login form sits behind a landing-page
+# gate. The host waited out the step and answered a bare `login_form_activation: TimeoutError`,
+# which named neither the failing step nor that the control was never rendered.
+
+
+@pytest.mark.parametrize(
+    ("state", "expected_state"),
+    [("missing", "element not found"), ("hidden", "element present but not visible")],
+)
+@pytest.mark.parametrize(
+    ("supplied", "failed_step"),
+    [(["#password-tab"], 1), (["#landing-login", "#not-rendered"], 2)],
+)
+def test_ordered_activation_timeout_names_step_state_and_missing_gate(
+    monkeypatch, state, expected_state, supplied, failed_step,
+) -> None:
+    failing = supplied[-1]
+    routes: list = []
+    actions: list[str] = []
+    _install_fake_playwright(
+        monkeypatch,
+        activation_sequence=("#landing-login", "#password-tab"),
+        missing_selectors={failing} if state == "missing" else (),
+        hidden_selectors={failing} if state == "hidden" else (),
+        actions=actions, routes=routes,
+    )
+    tool = module.browser_login_tool(AuthContextStore(), POLICY)
+    args = _base_args(form_activation_selectors=supplied)
+    output = tool.handler(args, ToolContext("run", "r19"))
+    assert output.is_error
+    assert (
+        "Browser login failed at login_form_activation: TimeoutError at activation step "
+        f"{failed_step} of {len(supplied)} ({expected_state}); this control was not rendered"
+    ) in output.content
+    assert "an earlier gate" in output.content and "prepare_e2e_body" in output.content
+    diagnostic = json.loads(output.content.split("diagnostic: ", 1)[1])
+    assert diagnostic["activation_failed_step"] == failed_step
+    assert diagnostic["activation_steps"] == len(supplied)
+    assert diagnostic["timeout_type"] == "TimeoutError"
+    assert diagnostic["attempted_post_count"] == 0 and diagnostic["submit_started"] is False
+    # The model's selector text, credentials and the steps before the failure stay out.
+    for value in (failing, "super-secret-password", "test1"):
+        assert value not in output.content
+    assert actions == [f"click:{item}" for item in supplied[:-1]]
+    assert all(route.request.method != "POST" for route in routes)
+    # A timeout is no ambiguous-activation verdict: the same call is not refused as a repeat.
+    again = tool.handler({**args, "context_id": "again"}, ToolContext("run", "r19-again"))
+    assert "already rejected" not in again.content
+
+
+def test_ordered_activation_with_every_observed_gate_still_logs_in(monkeypatch) -> None:
+    """Paired acceptance: the landing gate followed by the tab reaches one approved POST."""
+    routes: list = []
+    actions: list[str] = []
+    _install_fake_playwright(
+        monkeypatch, activation_sequence=("#landing-login", "#password-tab"),
+        actions=actions, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(form_activation_selectors=["#landing-login", "#password-tab"]),
+        ToolContext("run", "r19-fixed"),
+    )
+    assert not output.is_error, output.content
+    assert actions[:2] == ["click:#landing-login", "click:#password-tab"]
+    assert sum(route.request.method == "POST" and not route.aborted for route in routes) == 1
+
+
+def test_activation_diagnostic_rejects_out_of_range_step_values() -> None:
+    error = module.BrowserLoginError("login_form_activation", "TimeoutError")
+    for step, steps in ((0, 1), (2, 1), (4, 4), (True, 1), ("1", 1)):
+        payload = module._safe_login_diagnostic(
+            {"activation_failed_step": step, "activation_steps": steps}, error,
+        )
+        assert "activation_failed_step" not in payload and "activation_steps" not in payload

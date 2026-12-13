@@ -166,6 +166,12 @@ def _safe_login_diagnostic(diagnostic: dict[str, Any], error: BrowserLoginError)
             in {"request_limit", "ValueError", "OSError"} else None
         ),
     }
+    failed_step, steps = diagnostic.get("activation_failed_step"), diagnostic.get(
+        "activation_steps"
+    )
+    if type(failed_step) is int and type(steps) is int and 1 <= failed_step <= steps <= 3:
+        payload["activation_failed_step"] = failed_step
+        payload["activation_steps"] = steps
     verdict_error = diagnostic.get("e2e_verdict_error")
     if (
         isinstance(verdict_error, str)
@@ -311,6 +317,42 @@ def _form_stage(
         state = _describe_element_state(locator)
         reason = f"{type(exc).__name__} ({state})" if state else type(exc).__name__
         raise BrowserLoginError(stage, reason) from exc
+
+
+_ACTIVATION_NOT_RENDERED_HINT = (
+    "this control was not rendered on page_url when the step ran: an earlier gate (such as "
+    "a landing-page login button) may be missing from form_activation_selectors, or the "
+    "selector was not observed on the rendered page. Inspect page_url with prepare_e2e_body "
+    "mode=inspect and the same form_activation_selectors, or reuse the page_url and "
+    "activation selectors of the last successful browser_login for this origin, and list "
+    "every observed gate in order"
+)
+
+
+def _wait_for_activation_step(
+    locator: Any, step: int, steps: int, remaining_ms: Callable[[], int],
+    diagnostic: dict[str, Any],
+) -> None:
+    """Wait for one control of an ordered activation sequence, naming the failing step.
+
+    fddd2eb6/reauth_test1_r19 waited 10 s for a tab that only a landing-page button reveals
+    and got a bare `TimeoutError`. The failure now names the step position and the element
+    state (never the model's selector text) and is recorded as bounded diagnostic integers.
+    """
+    try:
+        locator.first.wait_for(state="visible", timeout=remaining_ms())
+    except BrowserLoginError:
+        raise
+    except Exception as exc:
+        state = _describe_element_state(locator)
+        diagnostic["activation_failed_step"] = step
+        diagnostic["activation_steps"] = steps
+        reason = f"{type(exc).__name__} at activation step {step} of {steps}"
+        if state:
+            reason += f" ({state})"
+        if state in {"element not found", "element present but not visible"}:
+            reason += "; " + _ACTIVATION_NOT_RENDERED_HINT
+        raise BrowserLoginError("login_form_activation", reason) from exc
 
 
 def _validated_submit(
@@ -753,8 +795,10 @@ def _browser_login(
                 activations = activation_selectors(args)
             except ValueError as exc:
                 raise BrowserLoginError("input_validation", str(exc)) from exc
-            for activation_selector in activations:
-                def activate(activation_selector: str = activation_selector) -> None:
+            for step, activation_selector in enumerate(activations, start=1):
+                def activate(
+                    activation_selector: str = activation_selector, step: int = step,
+                ) -> None:
                     locator = page.locator(activation_selector)
                     if args.get("form_activation_selectors") is None:
                         _form_stage(
@@ -764,11 +808,8 @@ def _browser_login(
                             ),
                         )
                     else:
-                        _at_stage(
-                            "login_form_activation",
-                            lambda: locator.first.wait_for(
-                                state="visible", timeout=remaining_ms()
-                            ),
+                        _wait_for_activation_step(
+                            locator, step, len(activations), remaining_ms, diagnostic,
                         )
                     count = _at_stage("login_form_activation", locator.count)
                     if count > 1:
