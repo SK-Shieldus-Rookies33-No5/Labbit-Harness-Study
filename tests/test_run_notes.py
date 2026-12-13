@@ -37,6 +37,8 @@ from test_worker_prompt_layers import _worker
 
 from base_harness import private_files
 from base_harness.app import Harness, _run_notes_store
+from base_harness.app_events import _ForwardingEventSink
+from base_harness.audit import JsonlEventLog
 from base_harness.config import HarnessConfig
 from base_harness.documents import pin_document
 from base_harness.engine import ExplorationEngine, checkpoint
@@ -198,10 +200,17 @@ JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl"
 @pytest.mark.parametrize(("fact", "hit"), [
     (f"token {JWT} works", ScreenHit.JWT),
     ("send Bearer abcDEF1234567890xyz", ScreenHit.AUTH_SCHEME_TOKEN),
+    ("Bearer sampletoken", ScreenHit.AUTH_SCHEME_TOKEN),
+    ("Bearer a12", ScreenHit.AUTH_SCHEME_TOKEN),
+    ("token Bearer sampletoken", ScreenHit.AUTH_SCHEME_TOKEN),
     ("Basic dXNlcjpwYXNzd29yZA== accepted", ScreenHit.AUTH_SCHEME_TOKEN),
     ("Authorization: anything here", ScreenHit.CREDENTIAL_HEADER),
+    ('{"Authorization":"opaque"}', ScreenHit.CREDENTIAL_HEADER),
+    ('{"Cookie":"sample=value"}', ScreenHit.CREDENTIAL_HEADER),
+    ("Cookie=sample", ScreenHit.CREDENTIAL_HEADER),
     ("Cookie: PHPSESSID=abc", ScreenHit.CREDENTIAL_HEADER),
     ("login with password=hunter22", ScreenHit.CREDENTIAL_ASSIGNMENT),
+    ("password=$example123", ScreenHit.CREDENTIAL_ASSIGNMENT),
     ('{"password":"hunter22"}', ScreenHit.CREDENTIAL_ASSIGNMENT),
     ("PIN 1234 unlocks transfer", ScreenHit.CREDENTIAL_ASSIGNMENT),
     ("api_key: k-live-0001", ScreenHit.CREDENTIAL_ASSIGNMENT),
@@ -240,6 +249,41 @@ def test_ordinary_navigation_facts_pass_the_screen(fact) -> None:
 
 
 SECRET = "S3cr3t-Pa55word"
+
+
+@pytest.mark.parametrize(("field", "secret"), [
+    ("producer_intent_id", "private-label"),
+    ("origin", ORIGIN),
+])
+def test_note_metadata_is_screened_at_write_delivery_and_restore(field, secret) -> None:
+    secrets = [secret]
+    store = _store(secret_values=lambda: tuple(secrets))
+    metadata = {field: secret}
+    rejected = _write(store, **metadata)
+    assert rejected.reason is RunNoteRejection.SECRET_SCREEN
+    assert rejected.screen_hit is ScreenHit.KNOWN_SECRET
+    assert store.notes() == ()
+
+    secrets.clear()
+    safe = _write(store, "public label")
+    assert safe.written
+    assert _write(store, **metadata).written
+    snapshot = store.to_dict()
+    assert store.deliverable() == (store.notes(), 0)
+    assert store.deliverable(extra_secret_values=(secret,)) == ((safe.note,), 1)
+    secrets.append(secret)
+    assert store.deliverable() == ((safe.note,), 1)
+    assert store.restore(snapshot) == 1
+    assert store.notes() == (safe.note,)
+
+
+def test_secret_screen_covers_the_stored_form_of_an_origin() -> None:
+    normalized = "https://t.example:444"
+    store = _store(secret_values=lambda: (normalized,), origin_check=lambda s: s == normalized)
+    rejected = _write(store, origin="https://t.example:0444/")
+    assert rejected.screen_hit is ScreenHit.KNOWN_SECRET
+    assert store.notes() == ()
+    assert _write(store).written
 
 
 @pytest.mark.parametrize("form", [
@@ -456,6 +500,21 @@ def test_the_system_prompt_is_identical_with_and_without_delivered_notes(tmp_pat
         w.execute_intent(_intent("b"), run_id="run", round_index=2)
         systems.append(_norm(model.calls[0][0][0].content))
     assert systems[0] == systems[1]
+
+
+@pytest.mark.parametrize("known", [(), ("record",)])
+def test_public_note_call_hides_arguments_even_if_tool_name_is_masked(tmp_path, known) -> None:
+    forwarded = []
+    with closing(JsonlEventLog(tmp_path / "private.jsonl", "run")) as log:
+        sink = _ForwardingEventSink(log, "run", forwarded.append, known_secrets=lambda: known)
+        for topic in ("other", SECRET):
+            sink.emit(
+                EventType.TOOL_CALL, name=RECORD_RUN_NOTE_TOOL,
+                arguments={"topic": topic, "fact": SECRET, "limitations": SECRET, "origin": ORIGIN},
+            )
+    assert forwarded == sink.records
+    assert [event["data"]["arguments"] for event in forwarded] == [{"topic": "other"}, {}]
+    assert SECRET not in json.dumps(forwarded)
 
 
 def test_a_refused_note_is_reported_without_echoing_it(tmp_path) -> None:

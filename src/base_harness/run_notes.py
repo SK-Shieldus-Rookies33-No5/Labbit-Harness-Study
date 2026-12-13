@@ -13,8 +13,8 @@ at the end of its initial user message. The design keeps six invariants:
 3. Evidence independence: the tool result is synthetic (never an evidence call ID, never an
    `owned_http_anchor`); the block is labelled ADVISORY NAVIGATION NOTES ONLY.
 4. Verdict independence: a note carries no check status; nothing reads a verdict from it.
-5. Privacy and secrets (fail-closed): a private-visibility worker cannot write; every fact and
-   limitation is screened at write, at delivery and at checkpoint restore
+5. Privacy and secrets (fail-closed): a private-visibility worker cannot write; fact, limitations,
+   origin and producer ID are screened at write, at delivery and at checkpoint restore
    (`screen_note_text`); any hit, or a run-secret index that cannot answer, refuses the note.
 6. Anti-bloat: append-only, deduplicated by (topic, origin, normalized fact), at most
    `MAX_NOTES` entries and `MAX_RENDERED_BYTES` UTF-8 bytes of rendered block. A full store
@@ -88,11 +88,12 @@ class ScreenHit(StrEnum):
 
 
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?")
-_AUTH_SCHEME_RE = re.compile(r"(?i)\b(?:bearer|basic|digest|token)\s+([A-Za-z0-9\-._~+/]+=*)")
+# Leave the argument available as a potential next scheme in phrases like "token Bearer …".
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic|digest|token)\s+(?=([A-Za-z0-9\-._~+/]+=*))")
 _CREDENTIAL_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(?:proxy-authorization|authorization|set-cookie|cookie|x-api-key|"
     r"x-auth-token|x-access-token|x-refresh-token|x-csrf-token|x-xsrf-token|x-session-id)"
-    r"\s*:\s*\S"
+    r"""["']?\s*[:=]\s*\S"""
 )
 _CREDENTIAL_NAME = (
     r"password|passwd|pwd|passcode|pin|otp|secret|client_secret|api[_-]?key|"
@@ -108,7 +109,7 @@ _PLACEHOLDER_VALUES = frozenset({
     "", "string", "str", "text", "number", "int", "integer", "null", "none", "required",
     "optional", "redacted", "masked", "empty", "any", "value", "field", "bool", "boolean",
 })
-_PLACEHOLDER_STARTS = ("<", "{", "$", "[", "*", "(", "…", "...")
+_PLACEHOLDER_LITERALS = frozenset(f"<{name}>" for name in _PLACEHOLDER_VALUES if name)
 # A PIN or password literal written as prose ("PIN 1234", "password is 0000").
 _PROSE_CREDENTIAL_RE = re.compile(
     r"(?i)\b(?:pin|otp|passcode|password|passwd|pwd)\b\s*(?:(?:is|was|of)\s+)?[\"']?\d{4,}"
@@ -119,8 +120,10 @@ _OPAQUE_RUN_RE = re.compile(r"[A-Za-z0-9_\-+=]{32,}")
 _CONTROL_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 
-def _looks_like_token(value: str) -> bool:
+def _looks_like_token(scheme: str, value: str) -> bool:
     """A scheme argument that is a credential, not an English word (`Bearer authentication`)."""
+    if scheme.casefold() == "bearer" and value.casefold() not in {"authentication", "token"}:
+        return True
     if len(value) < 8:
         return False
     if any(not ch.isalpha() for ch in value):
@@ -182,17 +185,15 @@ def screen_note_text(
     for form in raw_forms:
         if _JWT_RE.search(form):
             return ScreenHit.JWT
-        if any(_looks_like_token(m.group(1)) for m in _AUTH_SCHEME_RE.finditer(form)):
+        if any(_looks_like_token(*m.groups()) for m in _AUTH_SCHEME_RE.finditer(form)):
             return ScreenHit.AUTH_SCHEME_TOKEN
         if _CREDENTIAL_HEADER_RE.search(form):
             return ScreenHit.CREDENTIAL_HEADER
         if _PROSE_CREDENTIAL_RE.search(form):
             return ScreenHit.CREDENTIAL_ASSIGNMENT
         for match in _CREDENTIAL_ASSIGNMENT_RE.finditer(form):
-            value = match.group(1)
-            if value.casefold() not in _PLACEHOLDER_VALUES and not value.startswith(
-                _PLACEHOLDER_STARTS
-            ):
+            value = match.group(1).casefold()
+            if value not in _PLACEHOLDER_VALUES and value not in _PLACEHOLDER_LITERALS:
                 return ScreenHit.CREDENTIAL_ASSIGNMENT
         for url in _INLINE_URL_RE.findall(form):
             if MASK in mask_url(url):
@@ -266,6 +267,9 @@ class RunNote:
 
     def dedup_key(self) -> tuple[str, str, str]:
         return (self.topic, self.origin, normalize_fact(self.fact))
+
+    def _screenable_texts(self) -> tuple[str, ...]:
+        return self.fact, self.limitations, self.origin, self.producer_intent_id
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -440,12 +444,19 @@ class RunNotesStore:
             _check_text(limitations, "limitations", MAX_LIMITATIONS_CHARS, required=False)
         except ValueError:
             return RunNoteWrite(False, reason=RunNoteRejection.INVALID_ARGUMENT)
-        hit = self._screen((fact, limitations, origin), tuple(extra_secret_values))
+        if not isinstance(producer_intent_id, str):
+            return RunNoteWrite(False, reason=RunNoteRejection.INVALID_ARGUMENT)
+        extra = tuple(extra_secret_values)
+        hit = self._screen((fact, limitations, origin, producer_intent_id), extra)
         if hit is not None:
             return RunNoteWrite(False, reason=_screen_rejection(hit), screen_hit=hit)
         normalized_origin = self._check_origin(origin)
         if normalized_origin is None:
             return RunNoteWrite(False, reason=RunNoteRejection.ORIGIN_OUT_OF_SCOPE)
+        if normalized_origin != origin:
+            hit = self._screen((normalized_origin,), extra)
+            if hit is not None:
+                return RunNoteWrite(False, reason=_screen_rejection(hit), screen_hit=hit)
         with self._lock:
             try:
                 note = RunNote(
@@ -489,7 +500,7 @@ class RunNotesStore:
         kept: list[RunNote] = []
         withheld = 0
         for note in self.notes():
-            if self._screen((note.fact, note.limitations), extra) is None:
+            if self._screen(note._screenable_texts(), extra) is None:
                 kept.append(note)
             else:
                 withheld += 1
@@ -523,7 +534,7 @@ class RunNotesStore:
             except (ValueError, TypeError):
                 dropped += 1
                 continue
-            if self._screen((note.fact, note.limitations, note.origin), ()) is not None or (
+            if self._screen(note._screenable_texts(), ()) is not None or (
                 note.origin and self._check_origin(note.origin) != note.origin
             ):
                 dropped += 1
