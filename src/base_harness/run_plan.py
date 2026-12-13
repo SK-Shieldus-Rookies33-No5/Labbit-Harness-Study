@@ -791,7 +791,7 @@ def run_experiment(
             **(xss_browser_metadata(cfg) if xss_observer is not None else {}),
         },
         criteria=cfg.criteria,
-        requirements=cfg.requirements,
+        **cfg.objective_options(),
     )
     reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer
     # ENH-06 (5.1): the manager owns the liveness lock now. It takes `.run.lock` before it

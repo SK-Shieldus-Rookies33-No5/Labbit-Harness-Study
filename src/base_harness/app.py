@@ -115,6 +115,7 @@ from base_harness.config import (
     url_path_is_ambiguous,
 )
 from base_harness.contracts import ContractCatalog, ContractRunner, ContractTraffic
+from base_harness.core_compat_wiring import CoreCompatState
 from base_harness.discovery_release import (
     DiscoveryLedger as DiscoveryLedger,
 )
@@ -150,6 +151,7 @@ from base_harness.errors import (
 )
 from base_harness.intent_context import ExclusionEpoch as ExclusionEpoch
 from base_harness.intent_context import ExclusionState as ExclusionState
+from base_harness.lineage_assembly import lineage_bundle_for
 from base_harness.lineage_capabilities import (
     SESSION_TOOL_NAMES,
     assert_session_boundary,
@@ -2171,6 +2173,11 @@ class Harness:
             )
         # A declared coverage ledger needs its closing profile in the effective snapshot.
         require_dispatchable_coverage(spec, snapshot.profiles)
+        # Iter51: the run's lineage seams from its spec opt-ins (projector, requirement tracker)
+        # and, for a core_compat run, its core_compat holder. At the defaults both the planner
+        # and the engine get exactly what they used before.
+        lineage_bundle = lineage_bundle_for(spec)
+        core_compat_state = CoreCompatState() if spec.core_compat else None
         planning_model = planner_model if planner_model is not None else self._planner_model
         unique_profile_clients = tuple(dict.fromkeys(profile_models.values()))
         capture = ExchangeCapture.for_models(
@@ -2809,6 +2816,8 @@ class Harness:
                 output_guard=self._output_guard,
                 checklist_status=self._checklist_status,
                 frontier_gate=self._frontier_coverage_gate,
+                ledger_projector=lineage_bundle.projector,
+                core_compat_state=core_compat_state,
             )
             worker = _LoopIntentWorker(
                 snapshot=snapshot,
@@ -2855,6 +2864,8 @@ class Harness:
                 lineage_host=_RunLineageHost(None, run_store, run_dir.name),
                 grant_fence=grant_index.fence if grant_index is not None else None,
                 discovery_release=custom_release,
+                lineage_bundle=lineage_bundle,
+                core_compat_state=core_compat_state,
             )
             engine.checkpoint_support = self._checkpoint_support(
                 run_store, run_dir.name, capture=capture
@@ -3398,6 +3409,8 @@ class Harness:
             output_guard=self._output_guard,
             checklist_status=self._checklist_status,
             frontier_gate=self._frontier_coverage_gate,
+            ledger_projector=lineage_bundle.projector,
+            core_compat_state=core_compat_state,
         )
 
         def pin_observed_sources(worker_id: str, parent_run: str, intent_id: str) -> None:
@@ -3569,6 +3582,8 @@ class Harness:
             lineage_host=_RunLineageHost(run_auth_store, run_store, run_dir.name),
             grant_fence=grant_index.fence if grant_index is not None else None,
             discovery_release=release_policy,
+            lineage_bundle=lineage_bundle,
+            core_compat_state=core_compat_state,
         )
         engine.checkpoint_support = self._checkpoint_support(
             run_store, run_dir.name, auth_store=run_auth_store, capture=capture

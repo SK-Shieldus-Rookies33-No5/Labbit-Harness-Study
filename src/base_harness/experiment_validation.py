@@ -85,6 +85,8 @@ from base_harness.tools.builtin.xss.browser_runtime import (
 )
 from base_harness.types import (
     CONTEXT_MODES,
+    LEDGER_PROJECTION_DEFAULT,
+    LEDGER_PROJECTIONS,
     LLM_ADMISSION_MODES,
     MAX_FINAL_REVIEW_SWEEP_ROUNDS,
     MAX_RETRY_CAP,
@@ -278,6 +280,9 @@ def _validate_experiment(
             "write_policy",
             "passive_http_verify",
             "requirements",
+            "ledger_projection",
+            "ledger_fold_threshold_bytes",
+            "core_compat",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -292,6 +297,7 @@ def _validate_experiment(
             requirements = normalize_requirement_texts(top["requirements"])
         except RequirementError as exc:
             raise r.fail("$.requirements", str(exc)) from None
+    ledger_projection, ledger_fold_threshold_bytes, core_compat = _load_ledger_options(r, top)
     if "scan_profiles" in top:
         # Legacy name written by earlier scan-launch jobs: the same list, read as worker_profiles.
         if "worker_profiles" in top:
@@ -642,7 +648,30 @@ def _validate_experiment(
         passive_http_verify=passive_http_verify,
         auth_token_tamper=auth_token_tamper,
         requirements=requirements,
+        ledger_projection=ledger_projection,
+        ledger_fold_threshold_bytes=ledger_fold_threshold_bytes,
+        core_compat=core_compat,
     )
+
+
+def _load_ledger_options(r: _Reader, top: Mapping[str, Any]) -> tuple[str, int | None, bool]:
+    """Iter51 opt-ins: `$.ledger_projection` (`sliding_window` default, or `stable_prefix`),
+    `$.ledger_fold_threshold_bytes` (positive integer or null; stable_prefix only) and
+    `$.core_compat` (boolean, default false). Absent keys keep the legacy defaults."""
+    projection = top.get("ledger_projection", LEDGER_PROJECTION_DEFAULT)
+    if projection not in LEDGER_PROJECTIONS or type(projection) is not str:
+        raise r.fail("$.ledger_projection", f"must be one of {list(LEDGER_PROJECTIONS)}")
+    threshold = top.get("ledger_fold_threshold_bytes")
+    if threshold is not None:
+        threshold = r.integer(threshold, "$.ledger_fold_threshold_bytes", 1, None)
+        if projection != "stable_prefix":
+            raise r.fail(
+                "$.ledger_fold_threshold_bytes", "requires ledger_projection 'stable_prefix'",
+            )
+    core_compat = (
+        r.boolean(top["core_compat"], "$.core_compat") if "core_compat" in top else False
+    )
+    return projection, threshold, core_compat
 
 
 def _load_auth_token_tamper(r: _Reader, raw: Any) -> AuthTokenTamperSettings:

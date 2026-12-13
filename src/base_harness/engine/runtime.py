@@ -68,6 +68,16 @@ from base_harness.bola_coverage import (
     post_lead_skip_reason,
 )
 from base_harness.contracts import ContractRunner
+from base_harness.core_compat import CoreCompatError
+from base_harness.core_compat_wiring import (
+    CoreCompatState,
+    placeholder_task_errors,
+    proposal_eligible,
+    proposal_ledger,
+    proposal_review_errors,
+    proposal_reviews_of,
+    screen_proposals,
+)
 from base_harness.coverage import (
     BOLA_ARTIFACT,
     BOLA_CHECK,
@@ -442,7 +452,12 @@ class ExplorationEngine:
         lineage_ops: LineageOps | None = None,
         lineage_policy: DisclosurePolicy | None = None,
         discovery_release: DiscoveryReleasePolicy | None = None,
+        core_compat_state: CoreCompatState | None = None,
     ) -> None:
+        # Iter51: the run's core_compat holder (proposal ledger, optional question/access
+        # ledgers). Read and written only in a spec.core_compat run; one is made when none was
+        # given. Every other run never touches it.
+        self.core_compat_state = core_compat_state
         # Iter43 slice C: the host's discovery release policy. None releases nothing.
         self._discovery_release = discovery_release
         # Intent-lineage mode only (RFC v6, sections 5.5 and 5.6): the host's exclusion inputs,
@@ -655,6 +670,8 @@ class ExplorationEngine:
         # profile. A set without it, or no snapshot at all (None), is an obligation no worker
         # of this run is known to close, so the run is refused instead of started.
         require_dispatchable_coverage(objective_spec, run_profile_ids)
+        if objective_spec.core_compat and self.core_compat_state is None:
+            self.core_compat_state = CoreCompatState()
         lineage_mode = objective_spec.constraints.context_mode == CONTEXT_MODE_INTENT_LINEAGE
         if lineage_mode and self._lineage_host is None:
             # Section 3.4: no exclusion inputs, no lineage run; never a pattern-scrub fallback.
@@ -1279,6 +1296,25 @@ class ExplorationEngine:
                     )
                     break
                 decision = replace(decision, requirement_closures=())
+
+            if objective_spec.core_compat:
+                # Iter51 core_compat backstop, whatever planner produced the decision and before
+                # any branch records it: a placeholder goal refuses the decision; the proposal
+                # reviews are applied to the replayed ledger, and a COMPLETE that leaves a
+                # proposal pending (or cites invalid reviews) fails closed. Any other action
+                # with invalid reviews proceeds without them (its proposals stay pending).
+                core_errors, reviews_ok = _core_compat_screen(
+                    self.core_compat_state, acc, decision,
+                )
+                if core_errors:
+                    state.final_status = RunLifecycleStatus.FAILED
+                    state.final_reason = EngineStopReason.PLANNER_ERROR
+                    state.final_error = (
+                        "planner decision refused (core_compat): " + "; ".join(core_errors)
+                    )
+                    break
+                if not reviews_ok:
+                    decision = replace(decision, proposal_reviews=())
 
             if token.is_cancelled():
                 acc.record_decision(replace(decision, intents=()))
@@ -2128,6 +2164,8 @@ class ExplorationEngine:
                     round_kwargs["lineage_blocks"] = admission.blocks
             else:
                 round_kwargs["required_work"] = objective_spec.required_work
+                if objective_spec.core_compat:
+                    round_kwargs["core_compat"] = True
                 known_secrets = (
                     self._model_capture.keys if self._model_capture is not None else ()
                 )
@@ -2630,6 +2668,7 @@ class ExplorationEngine:
                 notify_state=notify_state,
                 deadline=work_deadline,
                 required_work=spec.required_work,
+                **({"core_compat": True} if spec.core_compat else {}),
                 prerequisite_outputs={
                     item.id: merge_prerequisites(
                         _prerequisite_outputs_for(item, acc, known_secrets=known_secrets),
@@ -3166,6 +3205,7 @@ class ExplorationEngine:
                 deadline=deadline,
                 prerequisite_outputs=prerequisite_outputs,
                 required_work=spec.required_work,
+                **({"core_compat": True} if spec.core_compat else {}),
                 **(
                     {
                         "pause_gate": pause_gate,
@@ -3206,6 +3246,7 @@ class ExplorationEngine:
         pause_gate: PauseControl | None = None,
         pause_adjusted_remaining: Callable[[Deadline], float | None] | None = None,
         worker_checkpoint: Callable[[IntentTask], WorkerPauseCheckpoint | None] | None = None,
+        core_compat: bool = False,
     ) -> _RoundOutcome:
         work_deadline = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
         recorder = _DISPATCH_RECORDER.get()
@@ -3472,6 +3513,13 @@ class ExplorationEngine:
             ):
                 # A summary cannot introduce findings its worker result does not hold.
                 summary = replace(summary, findings=artifact.result.findings)
+            if summary.proposals or core_compat:
+                # Iter51: worker proposals are kept only in a core_compat run, screened, and
+                # only from an eligible (sharing, no private input) intent; never otherwise.
+                kept = screen_proposals(summary.proposals) if core_compat else ()
+                summary = replace(
+                    summary, proposals=kept if proposal_eligible(item) else (),
+                )
             made_progress = acc.record_summary(item, summary, artifact.masked_transactions)
             if summary.progressed is not made_progress:
                 summary = replace(summary, progressed=made_progress)
@@ -3723,6 +3771,36 @@ def _selected_bola_assessment_active(
         or "bola" in declared_planner_guidance(spec.metadata)
         or bola_assessment_active(state)
     )
+
+
+def _core_compat_screen(
+    holder: CoreCompatState | None, acc: Any, decision: PlannerDecision,
+) -> tuple[list[str], bool]:
+    """Iter51 core_compat engine screen of `decision`: (refusing errors, reviews applicable).
+
+    Refusing: a placeholder goal on any intent, a recorded proposal history that does not
+    replay, and for COMPLETE any review error (a pending or deferred proposal included). When
+    the reviews validate they are applied to the replayed ledger (`ProposalLedger.apply_reviews`)
+    before the decision is recorded, and `holder.proposals` becomes that ledger. Messages are
+    position-only and name host proposal IDs at most."""
+    errors = placeholder_task_errors(decision.intents)
+    try:
+        ledger = proposal_ledger(acc.decisions, acc.summaries)
+    except CoreCompatError:
+        return [*errors, "the recorded proposal reviews do not replay"], False
+    review_errors = proposal_review_errors(ledger, decision)
+    if not review_errors and decision.proposal_reviews:
+        ledger.apply_reviews(
+            proposal_reviews_of(decision.proposal_reviews),
+            action=PlannerAction(decision.action).value,
+            issued_intent_ids={item.id for item in decision.intents},
+        )
+    if holder is not None:
+        holder.proposals = ledger
+        holder.round_index = decision.round_index
+    if decision.action is PlannerAction.COMPLETE:
+        errors.extend(review_errors)
+    return errors, not review_errors
 
 
 def _requirement_check(

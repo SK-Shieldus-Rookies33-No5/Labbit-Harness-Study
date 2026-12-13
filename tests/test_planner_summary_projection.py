@@ -241,7 +241,7 @@ def test_every_summary_field_is_projected_or_withheld_exactly_once():
     names = [f.name for f in dataclasses.fields(IntentExecutionSummary)]
     fields = set(_PLANNER_SUMMARY_FIELDS)
     assert len(_PLANNER_SUMMARY_FIELDS) == len(fields) == 29
-    assert len(_PLANNER_SUMMARY_WITHHELD) == 9
+    assert len(_PLANNER_SUMMARY_WITHHELD) == 10  # Iter51: proposals
     assert not fields & _PLANNER_SUMMARY_WITHHELD
     assert fields | _PLANNER_SUMMARY_WITHHELD == set(names)
     assert list(_PLANNER_SUMMARY_FIELDS) == [n for n in names if n in fields]

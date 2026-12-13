@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from base_harness.app_worker import _LoopIntentWorker
 from base_harness.contracts import ContractRunner
+from base_harness.core_compat_wiring import CoreCompatState
 from base_harness.discovery_release import DiscoveryReleasePolicy
 from base_harness.engine import ExplorationEngine
 from base_harness.engine.permissions import GrantFence
@@ -19,7 +20,13 @@ from base_harness.engine.runtime import _ReviewedPermission
 from base_harness.intent_context import ExclusionEpoch, ExclusionState
 from base_harness.model.exchanges import ExchangeCapture
 from base_harness.planner import Planner
-from base_harness.protocols import IntentWorker, RunExporter, ToolExecutor, VulnerabilityRevalidator
+from base_harness.protocols import (
+    IntentWorker,
+    LineageBundle,
+    RunExporter,
+    ToolExecutor,
+    VulnerabilityRevalidator,
+)
 from base_harness.tools.auth import (
     OPERATOR_PHP_AUTH_CONTEXT_ID,
     AuthContextError,
@@ -162,6 +169,8 @@ class _ResourceScopedEngine(ExplorationEngine):
         lineage_host: _RunLineageHost | None = None,
         grant_fence: GrantFence | None = None,
         discovery_release: DiscoveryReleasePolicy | None = None,
+        lineage_bundle: LineageBundle | None = None,
+        core_compat_state: CoreCompatState | None = None,
     ) -> None:
         if not isinstance(assurance_policy, AssurancePolicy):
             # Every engine the application assembles is tier-aware; there is no legacy default.
@@ -185,7 +194,12 @@ class _ResourceScopedEngine(ExplorationEngine):
             lineage_host=lineage_host,
             grant_fence=grant_fence,
             discovery_release=discovery_release,
+            # Iter51: the run's assembled lineage seams (`lineage_assembly.lineage_bundle_for`);
+            # None keeps the engine default (`LINEAGE_OPS`, the same object a bundle holds).
+            lineage_ops=lineage_bundle.ops if lineage_bundle is not None else None,
+            core_compat_state=core_compat_state,
         )
+        self.lineage_bundle = lineage_bundle
         self._on_open_resources = on_open_resources
         self._default_planner_tools = default_planner_tools
         self._operator_auth_store = operator_auth_store

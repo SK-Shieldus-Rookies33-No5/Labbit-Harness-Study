@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -159,6 +159,10 @@ from .input_queue import build_sqli_input_queue, payload_intent_ids, restrict_in
 from .ledger_folding import fold_planner_ledger
 from .projection import LedgerProjector
 from .restricted import RestrictedCatalog, RestrictedExecutor
+
+if TYPE_CHECKING:  # core_compat_wiring imports core_compat, which imports this package.
+    from base_harness.core_compat import ProposalLedger
+    from base_harness.core_compat_wiring import CoreCompatState
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 # Iter49 run requirements (schema descriptions; present only when the run declares them).
@@ -380,6 +384,7 @@ def _intent_position(index: int) -> int:
 
 
 _REQUIREMENT_CLOSURE_FIELDS = ("id", "status", "reports", "reason")
+_PROPOSAL_REVIEW_FIELDS = ("proposal_id", "verdict", "reason", "intent_ids")
 
 
 def _requirement_schema_path(path: Sequence[Any]) -> str | None:
@@ -395,6 +400,13 @@ def _requirement_schema_path(path: Sequence[Any]) -> str | None:
 
     if parts and parts[0] == "requirement_closures":
         return ".".join(["requirement_closures", *(part(p) for p in parts[1:4])])
+    if parts and parts[0] == "proposal_reviews":
+        # Iter51 core_compat: proposal IDs, reasons and intent IDs are model text.
+        return ".".join([
+            "proposal_reviews",
+            *(str(p) if type(p) is int else p if p in _PROPOSAL_REVIEW_FIELDS else "*"
+              for p in parts[1:4]),
+        ])
     if (
         len(parts) >= 3 and parts[0] == "intents" and type(parts[1]) is int
         and parts[2] == "requirement_ids"
@@ -808,8 +820,50 @@ def run_requirement_tracker(spec: ObjectiveSpec, state: ExplorationState) -> Req
     return tracker
 
 
+def _ccw() -> Any:
+    """`base_harness.core_compat_wiring`, imported on first use: it imports `core_compat`, which
+    imports this package (`planner.projection`), so a module-level import would be circular."""
+    from base_harness import core_compat_wiring
+
+    return core_compat_wiring
+
+
+def _add_core_compat_payload(
+    payload: dict[str, Any], state: ExplorationState, round_index: int,
+    core_compat_state: CoreCompatState | None, *, visible: set[str] | None,
+) -> set[str]:
+    """Append the Iter51 core_compat keys to `payload` (in place, last, so the shared prefix is
+    unchanged): `pending_proposals` always, `question_ledger` when a `QuestionLedger` is
+    attached. Returns the origin intent IDs of the pending proposals shown (ledger pins).
+
+    A recorded history that does not replay shows no proposals; validation then refuses every
+    decision of the round with a position-only error, so nothing is silently settled."""
+    try:
+        ledger = run_proposal_ledger(state)
+    except _ccw().CoreCompatError:
+        ledger = _ccw().ProposalLedger()
+    rows = _ccw().pending_proposal_view(ledger, visible)
+    payload["pending_proposals"] = rows
+    if core_compat_state is not None:
+        view = core_compat_state.question_view(round_index)
+        if view is not None:
+            payload["question_ledger"] = view
+    return {row["origin"] for row in rows if isinstance(row["origin"], str)}
+
+
 def _requirements_schema_argument(spec: ObjectiveSpec) -> dict[str, Any]:
-    return {"requirements": True} if spec.requirements else {}
+    """The opt-in `decision_schema` keywords of `spec`: Iter49 requirements and Iter51
+    core_compat. A run with neither gets none, so its schema is unchanged."""
+    return {
+        **({"requirements": True} if spec.requirements else {}),
+        **({"core_compat": True} if spec.core_compat else {}),
+    }
+
+
+def run_proposal_ledger(state: ExplorationState) -> ProposalLedger:
+    """The run's worker-proposal ledger (Iter51 core_compat), replayed from the recorded
+    decisions and summaries; never cached (like `run_requirement_tracker`)."""
+    return _ccw().proposal_ledger(state.decisions, state.summaries)
 
 
 def requirement_report_links(
@@ -909,6 +963,7 @@ def decision_schema(
     context_mode: str = CONTEXT_MODE_LEGACY,
     card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     requirements: bool = False,
+    core_compat: bool = False,
 ) -> dict[str, Any]:
     """Return the JSON Schema for an iterative PlannerDecision.
 
@@ -925,6 +980,9 @@ def decision_schema(
     `requirements=True` (a run that declares `spec.requirements`, Iter49) adds the intent's
     `requirement_ids` and the decision's `requirement_closures`; without it the schema is
     unchanged.
+
+    `core_compat=True` (Iter51, `spec.core_compat`) adds the decision's `proposal_reviews`;
+    without it the schema is unchanged.
     """
     del max_intents
     profile_snapshot = snapshot or load_snapshot()
@@ -1095,6 +1153,7 @@ def decision_schema(
                 },
             },
             **requirement_decision_property,
+            **({"proposal_reviews": _ccw().proposal_review_schema()} if core_compat else {}),
         },
     }
 
@@ -1488,6 +1547,8 @@ def build_decision_messages(
     minimal_context: bool = False,
     final_review_sweep: Mapping[str, Any] | None = None,
     ledger_projector: LedgerProjector | None = None,
+    ledger_threshold_bytes: int | None = None,
+    core_compat_state: CoreCompatState | None = None,
 ) -> list[Message]:
     """Construct system and user messages for one iterative planning round.
 
@@ -1501,7 +1562,12 @@ def build_decision_messages(
     (`ledger_folding.fold_planner_ledger`); `minimal_context` folds every card and drops the
     overlay detail, for the one retry after a model refusal. Neither touches the stored records.
     `ledger_projector` replaces that fold with `LedgerProjector.project` (Iteration 49); None
-    keeps the direct `fold_planner_ledger` call.
+    keeps the direct `fold_planner_ledger` call. `ledger_threshold_bytes` (Iteration 51) is
+    passed to `project` as `threshold_bytes` when set; None keeps the earlier call.
+
+    A `spec.core_compat` run (Iteration 51) adds `pending_proposals` (and `question_ledger` when
+    `core_compat_state` holds a `QuestionLedger`) at the end of the payload; every other run
+    ignores `core_compat_state` and builds the earlier payload.
 
     `final_review_sweep` is the engine's sweep marker of a final REVIEW sweep round (ENH-02);
     it is handed to the payload builder in lineage mode and ignored otherwise.
@@ -1943,6 +2009,11 @@ def build_decision_messages(
     if requirements.active and lineage is None:
         # Iter49: per-round requirement status, last so it never breaks the shared prefix.
         user_payload["requirement_progress"] = requirements.progress_payload_view()
+    proposal_origins: set[str] = set()
+    if spec.core_compat and lineage is None:
+        proposal_origins = _add_core_compat_payload(
+            user_payload, state, round_index, core_compat_state, visible=None,
+        )
     if lineage is not None:
         # The legacy payload is complete; the lineage transform replaces it before the
         # reactive-preflight copy (`payload_out`) and compaction see it (RFC v6 section 6.1).
@@ -1961,6 +2032,13 @@ def build_decision_messages(
             user_payload["sqli_input_queue"] = restrict_intent_ids(
                 user_payload["sqli_input_queue"], payload_intent_ids(user_payload),
             )
+        if spec.core_compat:
+            # Iter51: proposals after the lineage transform, so an origin the lineage view
+            # withholds is not named; their origins keep their ledger detail below.
+            proposal_origins = _add_core_compat_payload(
+                user_payload, state, round_index, core_compat_state,
+                visible=payload_intent_ids(user_payload),
+            )
         # Iteration 29: the planner view of the ledger, after every ID check above read the
         # complete one. A run inside the window keeps its bytes.
         if ledger_projector is None:
@@ -1971,8 +2049,11 @@ def build_decision_messages(
         else:
             user_payload = dict(ledger_projector.project(
                 user_payload, current_round=round_index,
-                pinned_ids=_ledger_pins(spec, state), minimal=minimal_context,
+                pinned_ids=_ledger_pins(spec, state) | proposal_origins,
+                minimal=minimal_context,
                 system_bytes=len(system_prompt.encode("utf-8")),
+                **({"threshold_bytes": ledger_threshold_bytes}
+                   if ledger_threshold_bytes is not None else {}),
             ))
     if payload_out is not None:
         payload_out.update(user_payload)
@@ -2166,6 +2247,8 @@ _PLANNER_SUMMARY_FIELDS = (
 # Fields the planner reads through another payload key (discoveries, coverage ledgers).
 _PLANNER_SUMMARY_WITHHELD = frozenset({
     "discoveries", "sqli_chain_records", "sqli_review_records", *_LEDGER_SUMMARY_FIELDS,
+    # Iter51: worker proposals reach the planner only as host-screened `pending_proposals`.
+    "proposals",
 })
 _PLANNER_FINAL_TEXT_CHARS = 1200
 _PLANNER_ERROR_CHARS = 300
@@ -3836,7 +3919,24 @@ def validate_decision_payload(
             }
             for item in data.get("requirement_closures", ())
         ),
+        proposal_reviews=tuple(
+            {
+                "proposal_id": item["proposal_id"],
+                "verdict": item["verdict"],
+                "reason": item["reason"],
+                **({"intent_ids": tuple(item["intent_ids"])} if item.get("intent_ids") else {}),
+            }
+            for item in data.get("proposal_reviews", ())
+        ) if spec.core_compat else (),
     )
+    if spec.core_compat:
+        # Iter51 core_compat: every goal is a goal, not an ID (axis 1), and every pending worker
+        # proposal is reviewed; complete is refused while one stays pending (axis 2).
+        errors.extend(_ccw().placeholder_task_errors(decision.intents, position=_intent_position))
+        try:
+            errors.extend(_ccw().proposal_review_errors(run_proposal_ledger(state), decision))
+        except _ccw().CoreCompatError:
+            errors.append("the recorded proposal reviews do not replay")
     if spec.requirements:
         # Iter49: intents link to open U<n>, closures cite completed linked reports, and a
         # complete decision is refused while any requirement is open.
@@ -4107,6 +4207,18 @@ def decision_to_json(decision: PlannerDecision) -> str:
                     for item in decision.requirement_closures
                 ]}
                 if decision.requirement_closures
+                else {}
+            ),
+            **(
+                {"proposal_reviews": [
+                    {
+                        **item,
+                        **({"intent_ids": list(item["intent_ids"])}
+                           if "intent_ids" in item else {}),
+                    }
+                    for item in decision.proposal_reviews
+                ]}
+                if decision.proposal_reviews
                 else {}
             ),
         }

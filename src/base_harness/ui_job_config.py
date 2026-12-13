@@ -464,6 +464,7 @@ _EXPERIMENT_TOP_FIELDS = frozenset({
     "auto_criteria", "coverage_checks", "contract_checks", "checklist_pdf", "private_tools",
     "worker_profiles",
     "scan_profiles", "planner_guidance", "required_work", "requirements",
+    "ledger_projection", "ledger_fold_threshold_bytes", "core_compat",
 })
 _INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
 _UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"
@@ -792,6 +793,10 @@ def _save_job_locked(
         # Iter49: the run requirement catalog is file-only (not in allowed_top); an unrelated
         # save keeps it.
         "requirements",
+        # Iter51: file-only run opt-ins, kept by an unrelated save like requirements.
+        "ledger_projection",
+        "ledger_fold_threshold_bytes",
+        "core_compat",
     ):
         if not create_only and key in stored:
             doc[key] = copy.deepcopy(stored[key])

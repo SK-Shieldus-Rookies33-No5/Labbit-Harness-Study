@@ -108,7 +108,7 @@ FIELD_TABLE: dict[str, tuple[str, str]] = {
     "PlannerDecision": (
         "round_index action planner_steps planner_tool_calls",
         "summary intents stop_reason permission_requests permission_intents "
-        "proposed_outcome requirement_closures",
+        "proposed_outcome requirement_closures proposal_reviews",
     ),
     "IntentTask": (
         "max_steps max_tool_calls",
@@ -127,7 +127,7 @@ FIELD_TABLE: dict[str, tuple[str, str]] = {
         "completed_js_inventories bola_read_verifications bola_post_verifications "
         "bola_inventory_pending_fetches bola_completed_script_urls e2e_observations "
         "observed_html_documents inventoried_html_documents login_results discoveries "
-        "sqli_chain_records sqli_review_records",
+        "sqli_chain_records sqli_review_records proposals",
     ),
     "ToolActivitySummary": (
         "status",
@@ -300,8 +300,10 @@ _TABLE: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 # without one decodes to the default, so stores written before the field existed still decode
 # and a run that never sets it stores the same bytes as before.
 OMITTED_AT_DEFAULT: dict[str, frozenset[str]] = {
-    "PlannerDecision": frozenset({"requirement_closures"}),
+    "PlannerDecision": frozenset({"requirement_closures", "proposal_reviews"}),
     "IntentTask": frozenset({"requirement_ids"}),
+    # Iter51 core_compat worker proposals.
+    "IntentExecutionSummary": frozenset({"proposals"}),
 }
 _DATACLASSES: dict[str, type] = {name: getattr(_types, name) for name in FIELD_TABLE}
 _ENUMS: dict[str, type[enum.Enum]] = {

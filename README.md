@@ -777,6 +777,16 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 | `auth_token_tamper_verify` 사유 코드 | `FAIL`: `TAMPERED_CREDENTIAL_ACCEPTED`, `CLAIM_TAMPER_IDENTITY_CHANGED`. `PASS`: `TAMPERED_CREDENTIAL_REJECTED`. `REVIEW`: `OWNER_CONTROL_FAILED`, `NOT_AUTH_GATED`, `CONTROLS_NOT_DISCRIMINATING`, `IDENTITY_NOT_HOST_VERIFIED`, `TAMPER_OUTCOME_UNCLASSIFIED`, `SESSION_DISTURBED`, `ARTIFACT_UNAVAILABLE`, `CARRIER_NOT_PRESENT`, `TOKEN_NOT_JWT`, `CLAIM_NOT_PRESENT`, `MUTATION_NOT_EFFECTIVE`. 변조 요청 전 거부(`refused`): `ARGUMENTS_INVALID`, `CLAIM_ARGUMENT_INVALID`, `BASELINE_NOT_ELIGIBLE`, `CONTEXT_NOT_ELIGIBLE`, `PEER_NOT_ELIGIBLE`, `ACCOUNT_CLOSED`, `TAMPER_BUDGET_EXHAUSTED`, `TAMPER_NOT_ISOLATED`. 예산은 대조 조회 전과 변조 요청 직전에 확인한다. 같은 계정의 호출이 겹치면 대조 조회를 마친 뒤 두 번째 확인에서 거부될 수 있다 | 도구 결과와 발견 항목의 `reason_code`. 산출물은 `<run_dir>/auth_token_tamper_verify/<worker_run_id>/<call_id>/manifest.json`(`auth-token-tamper-manifest-1`) |
 | 후속 결과의 대체 | 두 검증기는 `supersession._STAMP_TOOLS`에 등록된 주제 표식 도구다. 패시브 헤더 점검은 출처, 그 밖의 패시브 점검은 쿼리를 포함한 요청 URL, 자격 증명 변조 점검은 경로 단위의 비공개 `verifier_subject`로 같은 주제의 이전 `REVIEW`를 정산한다. 표식 거부(`REJECTED_SUBJECT`)는 대상 URL로 대신하지 않는다 | 엔진이 비공개 실행 상태에 보관하고 정산 때 링크를 만든다. 공개 행만으로 다시 계산하면 대상 URL로 대신하므로 결과가 다를 수 있다(`reproducible_from_public_rows`) |
 
+### Iter51 실행 선택 항목 (`ledger_projection`, `ledger_fold_threshold_bytes`, `core_compat`)
+
+실험 JSON 최상위의 세 키는 모두 선택이며 파일에만 둔다(UI 편집 대상이 아니고, 관련 없는 저장에도 그대로 남는다). 키가 없거나 기본값이면 `ObjectiveSpec`·플래너 입력·결정 스키마·체크포인트 바이트·`spec_shape_digest`가 바뀌지 않는다.
+
+| 계약 | 값 | 누가 쓰고 누가 읽는가 |
+|---|---|---|
+| `ledger_projection` | `sliding_window`(기본)·`stable_prefix` | 실험 검증이 읽어 `ObjectiveSpec`에 고정한다. `run_plan`과 `ui_jobs`(시작·복구)는 `ExperimentConfig.objective_options()` 하나로 같은 값을 넘긴다. `app`이 `lineage_assembly.lineage_bundle_for`로 묶음을 만들고 `bundle.projector`를 `Planner`에 준다. 투영은 `intent_lineage` 모드의 원장 화면에만 적용된다 |
+| `ledger_fold_threshold_bytes` | 양의 정수 또는 `null`, `stable_prefix`에서만 허용 | 플래너가 `LedgerProjector.project(threshold_bytes=…)`로 넘긴다. `null`이면 플래너 입력 예산의 절반(토큰당 3바이트), 예산을 모르면 196608바이트 |
+| `core_compat` | `true`·`false`(기본) | 켜지면 플래너 검증과 엔진 차단이 같은 규칙을 쓴다(`core_compat_wiring`). 목표가 ID나 `task_1`·`r1t1` 같은 자리표시자인 intent는 위치만 밝혀 거부한다. 워커 제안(`IntentExecutionSummary.proposals`)은 공유 프로필이고 비공개 입력이 없는 intent의 것만 호스트 ID `P1..Pn`으로 `pending_proposals`에 보이고, 결정마다 `proposal_reviews`로 모두 검토해야 한다. 대기·보류 제안이 남으면 `complete`를 거부한다. 검토는 `prior_intent_refs`를 추가하거나 공개 범위를 넓히지 않는다. 제안 원장은 기록된 결정·요약에서 재생하므로 따로 저장하지 않는다. `U1..Un` 요구사항과 `Q1..Qn` 질문은 섞지 않는다 |
+
 ### 커버리지 정산 계약 (1a단계)
 
 정산(`src/base_harness/settlement.py`)이 읽고 공개 `run.sqlite3`·보고서에 그대로 남는 문자열이다. 1a단계는 계약만 넣었고, 장부를 계산하는 엔진 코드와 선언 필드는 아래 1b단계 표가 더했다(BOLA 읽기만). 장부를 계산하는 코드가 없는 점검(`xss`·`sqli`·`file_download`)은 범위 문법이 받지 않는다. [결함 원장](docs/reviews/defect-register.md)의 12월 3일 `required_work` 항목에 범위와 검증 기록이 있다.

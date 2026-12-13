@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 from jsonschema import Draft202012Validator
@@ -62,6 +62,7 @@ from base_harness.protocols import (
 )
 from base_harness.scan_selection import decode_scan_profiles, is_category_scan_tool
 from base_harness.types import (
+    LEDGER_PROJECTION_DEFAULT,
     EventType,
     ExplorationState,
     FinishReason,
@@ -118,7 +119,10 @@ from .iterative import (
     validate_decision_payload,
     wait_before_in_round_retry,
 )
-from .projection import LedgerProjector, SlidingWindowProjector
+from .projection import LedgerProjector, SlidingWindowProjector, StablePrefixProjector
+
+if TYPE_CHECKING:  # core_compat_wiring imports core_compat, which imports this package.
+    from base_harness.core_compat_wiring import CoreCompatState
 from .restricted import RestrictedCatalog
 from .round_session import PlannerRoundSession, RoundTurn, planner_delta_rounds
 
@@ -534,6 +538,15 @@ class Plan:
     capability_digest: str | None = None
 
 
+def _ledger_threshold_bytes(spec: ObjectiveSpec, input_budget: int | None) -> int | None:
+    """`core_compat_wiring.ledger_threshold_bytes`, imported on first use (import cycle)."""
+    if spec.ledger_projection == LEDGER_PROJECTION_DEFAULT:
+        return None
+    from base_harness.core_compat_wiring import ledger_threshold_bytes
+
+    return ledger_threshold_bytes(spec, input_budget)
+
+
 class Planner:
     """One model request, no tools executed, strict JSON output with no repair retries."""
 
@@ -560,13 +573,20 @@ class Planner:
         lineage_card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         cross_round_session: bool = True,
         ledger_projector: LedgerProjector | None = None,
+        core_compat_state: CoreCompatState | None = None,
     ) -> None:
         self._model = model
         # Planner view of the intent ledger in lineage mode (Iteration 49). The default sliding
-        # window is `fold_planner_ledger` byte for byte; StablePrefixProjector is opt-in.
+        # window is `fold_planner_ledger` byte for byte; StablePrefixProjector is opt-in. The
+        # assembly root passes `LineageBundle.projector` (Iteration 51); a Planner built
+        # without one follows the spec's `ledger_projection` on its first decision.
         self._ledger_projector: LedgerProjector = (
             ledger_projector if ledger_projector is not None else SlidingWindowProjector()
         )
+        self._ledger_projector_injected = ledger_projector is not None
+        # Iteration 51: the caller-owned core_compat holder (question ledger view); read only in
+        # a spec.core_compat run.
+        self._core_compat_state = core_compat_state
         # Cross-round conversation for a model that resumes sessions or that opted in to being
         # sent it whole (transcript replay, bounded by the client's own round count); inert for
         # every other.
@@ -958,6 +978,25 @@ class Planner:
             raise lineage_unavailable(fault)
         return intent_context, lineage_handoff
 
+    @property
+    def ledger_projector(self) -> LedgerProjector:
+        """The projector the next lineage decision uses (Iteration 51 wiring checks)."""
+        return self._ledger_projector
+
+    def _spec_ledger_projector(self, spec: ObjectiveSpec) -> LedgerProjector:
+        """The injected projector, or for a Planner built without one the projector of the
+        spec's `ledger_projection`, made once and kept for the run (its marker cache)."""
+        if (
+            not self._ledger_projector_injected
+            and spec.ledger_projection == "stable_prefix"
+            and not isinstance(self._ledger_projector, StablePrefixProjector)
+        ):
+            # Deferred: core_compat_wiring imports core_compat, which imports this package.
+            from base_harness.core_compat_wiring import ledger_projector_for
+
+            self._ledger_projector = ledger_projector_for(spec)
+        return self._ledger_projector
+
     def decide(
         self,
         spec: ObjectiveSpec | str,
@@ -1035,6 +1074,8 @@ class Planner:
             remaining_tool_calls,
         )
         input_budget = input_token_budget(getattr(self._model, "model_config", None))
+        ledger_projector = self._spec_ledger_projector(normalized_spec)
+        fold_threshold = _ledger_threshold_bytes(normalized_spec, input_budget)
         gate = self._frontier_gate
         frontier = frontier_summary = None
         stagnant = 0
@@ -1068,7 +1109,9 @@ class Planner:
                 card_overrides=self._lineage_card_overrides,
                 minimal_context=minimal_context,
                 final_review_sweep=final_review_sweep,
-                ledger_projector=self._ledger_projector,
+                ledger_projector=ledger_projector,
+                ledger_threshold_bytes=fold_threshold,
+                core_compat_state=self._core_compat_state,
             )
 
         messages = decision_messages()

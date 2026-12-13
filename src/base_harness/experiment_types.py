@@ -28,6 +28,7 @@ from base_harness.tools.builtin.auth.token_tamper import AuthTokenTamperSettings
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.tools.builtin.oracle.catalog import kinds_for_bundles
 from base_harness.types import (
+    LEDGER_PROJECTION_DEFAULT,
     ORACLE_KINDS_METADATA_KEY,
     ObjectiveOutcome,
     RunConstraints,
@@ -259,6 +260,22 @@ class ExperimentConfig:
     # `$.requirements`: run requirements issued as U1..Un (base_harness.requirements); empty
     # (absent from the JSON) keeps every payload and serialization unchanged.
     requirements: tuple[str, ...] = dataclasses.field(default=(), kw_only=True)
+    # Iter51 opt-ins (`$.ledger_projection`, `$.ledger_fold_threshold_bytes`, `$.core_compat`);
+    # at their defaults they are absent from `to_dict` and every run is unchanged.
+    ledger_projection: str = dataclasses.field(default=LEDGER_PROJECTION_DEFAULT, kw_only=True)
+    ledger_fold_threshold_bytes: int | None = dataclasses.field(default=None, kw_only=True)
+    core_compat: bool = dataclasses.field(default=False, kw_only=True)
+
+    def objective_options(self) -> dict[str, Any]:
+        """The `ObjectiveSpec` keyword arguments of the run-level opt-ins, shared by the CLI
+        (`run_plan`) and the jobs server (`ui_jobs`, start and recovery) so both build the
+        same spec."""
+        return {
+            "requirements": self.requirements,
+            "ledger_projection": self.ledger_projection,
+            "ledger_fold_threshold_bytes": self.ledger_fold_threshold_bytes,
+            "core_compat": self.core_compat,
+        }
 
     @property
     def scan_profiles(self) -> tuple[str, ...] | None:
@@ -406,6 +423,15 @@ class ExperimentConfig:
                 if self.planner_guidance else {}
             ),
             **({"requirements": list(self.requirements)} if self.requirements else {}),
+            **(
+                {"ledger_projection": self.ledger_projection}
+                if self.ledger_projection != LEDGER_PROJECTION_DEFAULT else {}
+            ),
+            **(
+                {"ledger_fold_threshold_bytes": self.ledger_fold_threshold_bytes}
+                if self.ledger_fold_threshold_bytes is not None else {}
+            ),
+            **({"core_compat": True} if self.core_compat else {}),
             "target": target,
             "budgets": c,
             "loop": lp,

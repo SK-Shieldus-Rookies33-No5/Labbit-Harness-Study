@@ -39,6 +39,7 @@ from base_harness.run_checkpoint import (
     sha256_hex,
 )
 from base_harness.types import (
+    LEDGER_PROJECTION_DEFAULT,
     EngineEventType,
     IncompleteWork,
     IntentTask,
@@ -577,6 +578,17 @@ def spec_shape_digest(spec: ObjectiveSpec) -> str:
         # Iter49: a run with requirements binds its resume to the same U1..Un catalog; a run
         # without them keeps its digest.
         **({"requirements": list(spec.requirements)} if spec.requirements else {}),
+        # Iter51: an opted-in ledger projection or core_compat run resumes only under the same
+        # settings; a run at the defaults keeps its digest.
+        **(
+            {"ledger_projection": spec.ledger_projection}
+            if spec.ledger_projection != LEDGER_PROJECTION_DEFAULT else {}
+        ),
+        **(
+            {"ledger_fold_threshold_bytes": spec.ledger_fold_threshold_bytes}
+            if spec.ledger_fold_threshold_bytes is not None else {}
+        ),
+        **({"core_compat": True} if spec.core_compat else {}),
         "metadata": {
             key: spec.metadata[key] for key in SPEC_SHAPE_METADATA_KEYS if key in spec.metadata
         },

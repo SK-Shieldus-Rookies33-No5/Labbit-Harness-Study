@@ -1394,6 +1394,29 @@ def require_dispatchable_coverage(
         raise ValueError(f"declared coverage cannot be dispatched in this run{known}: {detail}")
 
 
+# Iter51: the planner views of the lineage intent ledger an experiment may select.
+LEDGER_PROJECTION_DEFAULT = "sliding_window"
+LEDGER_PROJECTIONS = (LEDGER_PROJECTION_DEFAULT, "stable_prefix")
+
+
+def check_ledger_options(
+    ledger_projection: Any, ledger_fold_threshold_bytes: Any, core_compat: Any,
+) -> None:
+    """Raise ValueError unless the three Iter51 opt-ins are well formed. Messages name the
+    field and the accepted values only, never the given value."""
+    if ledger_projection not in LEDGER_PROJECTIONS or type(ledger_projection) is not str:
+        raise ValueError("ledger_projection must be one of: " + ", ".join(LEDGER_PROJECTIONS))
+    if ledger_fold_threshold_bytes is not None and (
+        type(ledger_fold_threshold_bytes) is not int or ledger_fold_threshold_bytes < 1
+    ):
+        raise ValueError("ledger_fold_threshold_bytes must be a positive integer or null")
+    if ledger_fold_threshold_bytes is not None and ledger_projection != "stable_prefix":
+        # The sliding window folds by age on every round and reads no byte threshold.
+        raise ValueError("ledger_fold_threshold_bytes requires ledger_projection stable_prefix")
+    if type(core_compat) is not bool:
+        raise ValueError("core_compat must be a boolean")
+
+
 @dataclass(frozen=True, slots=True)
 class ObjectiveSpec:
     """엔진 실행의 목표·범위·제약·메타데이터 계약."""
@@ -1408,6 +1431,18 @@ class ObjectiveSpec:
     # Run requirements issued as `U1..Un` (base_harness.requirements): unique, non-blank texts,
     # stored stripped. Empty (the default) keeps every payload and serialization unchanged.
     requirements: tuple[str, ...] = dc_field(default=(), metadata={"omit_default": True})
+    # Iter51 opt-ins (all omitted from serialized output at their defaults, so a run that sets
+    # none of them keeps every payload, digest and checkpoint byte): the planner view of the
+    # lineage intent ledger (`sliding_window` or `stable_prefix`, `planner.projection`), its
+    # fold threshold in UTF-8 bytes (None derives one from the planner input budget), and the
+    # intent-lineage-core compatibility checks (`core_compat`, `base_harness.core_compat`).
+    ledger_projection: str = dc_field(
+        default=LEDGER_PROJECTION_DEFAULT, metadata={"omit_default": True}
+    )
+    ledger_fold_threshold_bytes: int | None = dc_field(
+        default=None, metadata={"omit_default": True}
+    )
+    core_compat: bool = dc_field(default=False, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -1458,6 +1493,9 @@ class ObjectiveSpec:
         except RequirementError as exc:
             raise ValueError(str(exc)) from None
         object.__setattr__(self, "requirements", requirements)
+        check_ledger_options(
+            self.ledger_projection, self.ledger_fold_threshold_bytes, self.core_compat,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1526,6 +1564,13 @@ class PlannerDecision:
     # base_harness.requirements); the requirement state is derived from these alone. Omitted
     # from serialized output at its default.
     requirement_closures: tuple[dict[str, Any], ...] = dc_field(
+        default=(), metadata={"omit_default": True}
+    )
+    # Iter51 core_compat runs only: the planner's reviews of pending worker proposals
+    # (`{"proposal_id", "verdict", "reason", "intent_ids"}`, `core_compat.ProposalReview`).
+    # A review binds a proposal to intents only here; it never adds `prior_intent_refs` or any
+    # disclosure. Omitted from serialized output at its default.
+    proposal_reviews: tuple[dict[str, Any], ...] = dc_field(
         default=(), metadata={"omit_default": True}
     )
 
@@ -1855,6 +1900,13 @@ class IntentExecutionSummary:
     # coverage_sqli inputs: built only from loop attestations of the trusted verifier spec.
     sqli_chain_records: tuple[SqliChainRecord, ...] = ()
     sqli_review_records: tuple[SqliReviewRecord, ...] = ()
+    # Iter51 core_compat runs only: the worker's proposals for the planner (`{"issue",
+    # "suggestion"}` rows, `core_compat.WorkerProposal`). Data, never work: only a planner review
+    # turns one into intents. The engine drops them in every other run and screens them in a
+    # core_compat run. Omitted from serialized output at its default.
+    proposals: tuple[dict[str, str], ...] = dc_field(
+        default=(), metadata={"omit_default": True}
+    )
 
 
 @dataclass(frozen=True, slots=True)
