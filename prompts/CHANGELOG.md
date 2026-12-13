@@ -7,6 +7,15 @@
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
 
+## 2026-12-13 (Iter53) 선택형 Pi 압축 기준선 `context_mode: "pi_compaction"`
+
+근거: Orca 작업 `task_57eff5d4e276`. `intent_lineage`와 비교할 A/B 기준선으로 Pi 코딩 에이전트(`badlogic/pi-mono` `packages/coding-agent/src/core/compaction/compaction.ts`·`utils.ts`)의 시간순 전문 누적과 LLM 압축을 옮겼다. 이 모드를 켠 실행만 새 문장을 읽는다. 스크립트 모델 시험(`tests/test_pi_compaction.py`)으로만 확인했고 실제 제공자 모델이 얼마나 좋은 요약을 쓰는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/pi_round_update.md` (신규) | 둘째 회차부터 플래너 대화에 붙는 사용자 메시지의 `how_to_read`: `round_results`에는 새로 생기거나 바뀐 항목만 있고, 이름이 없는 필드는 앞 메시지나 압축 요약의 값을 유지한다는 것, `host_adjusted_decisions`의 뜻, 현재값인 `round_index`·`remaining_budgets` | 모델이 누적 대화를 상태로 읽는 방법을 알아야 한다 |
+| `planner/pi_compaction.py`의 요약 프롬프트(코드 상수) | Pi의 `SUMMARIZATION_SYSTEM_PROMPT`·`SUMMARIZATION_PROMPT`·`UPDATE_SUMMARIZATION_PROMPT`·`TURN_PREFIX_SUMMARIZATION_PROMPT`를 글자 그대로 옮겼다. 압축 요약은 Pi의 `The conversation history before this point was compacted into the following summary:` 머리말과 `<summary>` 태그로 감싼 사용자 메시지로 보낸다 | A/B 기준선이 Pi의 전략과 같아야 비교가 성립한다 |
+
 ## 2026-12-13 (Iter52 Track A) 선택형 간결 플래너 프롬프트 `planner_prompt_mode: "compact_schema"`
 
 근거: Orca 작업 `task_8a3ab935534c`. 기존 플래너 system 프롬프트(`iterative_system.md` 13,483바이트, `iterative_system_lineage.md` 14,184바이트)는 실행에 없는 도구의 단락(브라우저 E2E, API 정책 검증, 표준 보고)과 JSON 스키마·코드가 이미 강제하는 규칙을 매 라운드 싣는다. `intent-lineage-core`의 `planner_protocol.md`(1.45KB)·`decision_schema`처럼 짧은 원칙과 구조화된 스키마로 나눴다. 기본값(`default`)은 바이트가 그대로이고, 켠 실행만 새 문장을 읽는다. 스크립트 모델 시험(`tests/test_iter52_compact_schema.py`)으로만 확인했고 실제 제공자 모델이 짧은 프롬프트로 같은 품질의 결정을 내리는지는 검증하지 않았다.

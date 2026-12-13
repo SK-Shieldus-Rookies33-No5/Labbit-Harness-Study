@@ -2,10 +2,11 @@
 
 Row INT-2 of section 10. Contract owners: `run_plan.py` (experiment JSON `budgets.context_mode`
 and `ExperimentConfig.to_dict`) and `server/api.py` (HTTP `constraints`). Accepted values are
-exactly the enum strings `"legacy"` and `"intent_lineage"` (`type(v) is str and v in
-CONTEXT_MODES`); anything else is rejected with a fixed message that never echoes the value. A
-default plan omits the key on export, so existing serializations are unchanged; a lineage plan
-exports it and round-trips. Expected values are written here from section 8.
+exactly the enum strings `"legacy"`, `"intent_lineage"` and (Iter53) `"pi_compaction"`
+(`type(v) is str and v in CONTEXT_MODES`); anything else is rejected with a fixed message that
+never echoes the value. A default plan omits the key on export, so existing serializations are
+unchanged; a lineage (or pi_compaction) plan exports it and round-trips. Expected values are
+written here from section 8.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from base_harness.types import (
 
 LINEAGE = CONTEXT_MODE_INTENT_LINEAGE
 SENTINEL = "modeSENTINEL4471"
-MESSAGE = "context_mode must be one of legacy, intent_lineage"
+MESSAGE = "context_mode must be one of legacy, intent_lineage, pi_compaction"
 INVALID = (None, 0, 1, 1.5, True, False, "unknown", SENTINEL, "", "LEGACY", " legacy",
            "intent_lineage\n", ["legacy"], {"mode": "legacy"})
 PLAN = {
@@ -44,7 +45,9 @@ PLAN = {
 
 
 def test_the_enum_is_the_two_modes_of_section_8():
-    assert CONTEXT_MODES == (CONTEXT_MODE_LEGACY, LINEAGE) == ("legacy", "intent_lineage")
+    # Iter53 added the opt-in pi_compaction baseline after the two modes of section 8.
+    assert CONTEXT_MODES == (CONTEXT_MODE_LEGACY, LINEAGE, "pi_compaction") == (
+        "legacy", "intent_lineage", "pi_compaction")
 
 
 # --------------------------------------------------------------------------- HTTP constraints
@@ -56,7 +59,7 @@ def test_http_constraints_accept_each_mode(value):
     assert parsed.context_mode == value and parsed.max_rounds == 2
     serialized = to_jsonable(parsed)
     # The default is omitted from serialized constraints; the opt-in value is published.
-    assert serialized.get("context_mode") == (LINEAGE if value == LINEAGE else None)
+    assert serialized.get("context_mode") == (None if value == CONTEXT_MODE_LEGACY else value)
 
 
 def test_http_constraints_default_is_legacy_and_unchanged():
@@ -147,8 +150,8 @@ def test_run_plan_accepts_each_mode_and_round_trips(tmp_path, value):
     cfg = load_experiment(_write(tmp_path, "mode.json", data))
     assert cfg.constraints.context_mode == value
     doc = cfg.to_dict()
-    if value == LINEAGE:
-        assert doc["budgets"]["context_mode"] == LINEAGE
+    if value != CONTEXT_MODE_LEGACY:
+        assert doc["budgets"]["context_mode"] == value
     else:
         # An explicit legacy value exports exactly like a plan that never named the key.
         assert "context_mode" not in doc["budgets"]
@@ -164,7 +167,7 @@ def test_run_plan_rejects_other_values_without_echo(tmp_path, value):
     path = _write(tmp_path, "bad.json", data)
     with pytest.raises(ExperimentError) as caught:
         load_experiment(path)
-    assert str(caught.value) == f"{path}: $.budgets.context_mode: must be one of legacy, intent_lineage"  # noqa: E501
+    assert str(caught.value) == f"{path}: $.budgets.context_mode: must be one of legacy, intent_lineage, pi_compaction"  # noqa: E501
     assert SENTINEL not in str(caught.value)
 
 
@@ -229,7 +232,8 @@ def test_programmatic_override_rejects_other_values_without_echo(tmp_path, value
         return
     with pytest.raises(ExperimentError) as caught:
         load_experiment(path, context_mode=value)
-    assert str(caught.value) == f"{path}: --context-mode: must be one of legacy, intent_lineage"
+    assert str(caught.value) == (
+        f"{path}: --context-mode: must be one of legacy, intent_lineage, pi_compaction")
     assert SENTINEL not in str(caught.value)
 
 

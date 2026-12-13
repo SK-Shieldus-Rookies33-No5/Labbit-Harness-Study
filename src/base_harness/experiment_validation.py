@@ -90,6 +90,7 @@ from base_harness.types import (
     LLM_ADMISSION_MODES,
     MAX_FINAL_REVIEW_SWEEP_ROUNDS,
     MAX_RETRY_CAP,
+    PI_COMPACTION_TOKENS_MAX,
     PLANNER_GUIDANCE_FAMILIES,
     PLANNER_GUIDANCE_PROFILE,
     PLANNER_PROMPT_MODE_DEFAULT,
@@ -97,6 +98,7 @@ from base_harness.types import (
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
+    PiCompactionConfig,
     RunConstraints,
 )
 from base_harness.worker_profiles import (
@@ -286,6 +288,7 @@ def _validate_experiment(
             "ledger_fold_threshold_bytes",
             "core_compat",
             "planner_prompt_mode",
+            "pi_compaction",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -305,6 +308,7 @@ def _validate_experiment(
     if type(planner_prompt_mode) is not str or planner_prompt_mode not in PLANNER_PROMPT_MODES:
         # Iter52 opt-in: the accepted values only, never the given one.
         raise r.fail("$.planner_prompt_mode", f"must be one of {list(PLANNER_PROMPT_MODES)}")
+    pi_compaction = _load_pi_compaction(r, top)
     if "scan_profiles" in top:
         # Legacy name written by earlier scan-launch jobs: the same list, read as worker_profiles.
         if "worker_profiles" in top:
@@ -659,7 +663,36 @@ def _validate_experiment(
         ledger_fold_threshold_bytes=ledger_fold_threshold_bytes,
         core_compat=core_compat,
         planner_prompt_mode=planner_prompt_mode,
+        pi_compaction=pi_compaction,
     )
+
+
+def _load_pi_compaction(r: _Reader, top: Mapping[str, Any]) -> PiCompactionConfig | None:
+    """Iter53 opt-in `$.pi_compaction`: `reserve_tokens`, `keep_recent_tokens` (Pi defaults
+    16384 / 20000) and `context_window` (null or absent: the planner model's configured
+    window, else a fixed fallback). Read only by a `context_mode: "pi_compaction"` run; an
+    absent block keeps the defaults and stays absent from `to_dict`."""
+    if "pi_compaction" not in top:
+        return None
+    block = r.obj(
+        top["pi_compaction"], "$.pi_compaction",
+        optional=("reserve_tokens", "keep_recent_tokens", "context_window"),
+    )
+    kwargs: dict[str, Any] = {}
+    for key in ("reserve_tokens", "keep_recent_tokens"):
+        if key in block:
+            kwargs[key] = r.integer(
+                block[key], f"$.pi_compaction.{key}", 1, PI_COMPACTION_TOKENS_MAX
+            )
+    if block.get("context_window") is not None:
+        kwargs["context_window"] = r.integer(
+            block["context_window"], "$.pi_compaction.context_window", 1,
+            PI_COMPACTION_TOKENS_MAX,
+        )
+    try:
+        return PiCompactionConfig(**kwargs)
+    except ValueError as exc:
+        raise r.fail("$.pi_compaction", str(exc)) from None
 
 
 def _load_ledger_options(r: _Reader, top: Mapping[str, Any]) -> tuple[str, int | None, bool]:

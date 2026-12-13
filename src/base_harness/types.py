@@ -1074,7 +1074,12 @@ class ScopeSpec:
 # Wave 3 enabling commit; the default keeps every legacy byte unchanged.
 CONTEXT_MODE_LEGACY = "legacy"
 CONTEXT_MODE_INTENT_LINEAGE = "intent_lineage"
-CONTEXT_MODES: tuple[str, ...] = (CONTEXT_MODE_LEGACY, CONTEXT_MODE_INTENT_LINEAGE)
+# Iter53 opt-in A/B baseline: the legacy decision schema with Pi coding agent's chronological
+# full-text stacking and LLM compaction of the planner conversation (`planner.pi_compaction`).
+CONTEXT_MODE_PI_COMPACTION = "pi_compaction"
+CONTEXT_MODES: tuple[str, ...] = (
+    CONTEXT_MODE_LEGACY, CONTEXT_MODE_INTENT_LINEAGE, CONTEXT_MODE_PI_COMPACTION,
+)
 # Upper bound of RunConstraints.max_retries_per_reason / max_retries_per_target.
 MAX_RETRY_CAP = 10
 # Upper bound of RunConstraints.max_final_review_sweep_rounds.
@@ -1156,7 +1161,7 @@ class RunConstraints:
 
     def __post_init__(self) -> None:
         if type(self.context_mode) is not str or self.context_mode not in CONTEXT_MODES:
-            raise ValueError("context_mode must be one of legacy, intent_lineage")
+            raise ValueError("context_mode must be one of " + ", ".join(CONTEXT_MODES))
         positive_ints = (
             "max_intents_per_round",
             "max_total_intents",
@@ -1417,6 +1422,60 @@ def check_planner_prompt_mode(planner_prompt_mode: Any) -> None:
         )
 
 
+# Iter53: Pi compaction defaults (`badlogic/pi-mono` DEFAULT_COMPACTION_SETTINGS).
+PI_COMPACTION_RESERVE_TOKENS_DEFAULT = 16384
+PI_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT = 20000
+# Upper bound of every Pi compaction token setting (a sanity cap, not a provider limit).
+PI_COMPACTION_TOKENS_MAX = 10_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class PiCompactionConfig:
+    """The optional `pi_compaction` block of an experiment (context_mode="pi_compaction").
+
+    `context_window` None derives the window from the planner model's configured
+    `context_window_tokens`, with a fixed fallback (`planner.pi_compaction`). Every field is
+    published only when it differs from its default.
+    """
+
+    reserve_tokens: int = dc_field(
+        default=PI_COMPACTION_RESERVE_TOKENS_DEFAULT, metadata={"omit_default": True}
+    )
+    keep_recent_tokens: int = dc_field(
+        default=PI_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT, metadata={"omit_default": True}
+    )
+    context_window: int | None = dc_field(default=None, metadata={"omit_default": True})
+
+    def __post_init__(self) -> None:
+        for key in ("reserve_tokens", "keep_recent_tokens"):
+            value = getattr(self, key)
+            if type(value) is not int or not 1 <= value <= PI_COMPACTION_TOKENS_MAX:
+                raise ValueError(
+                    f"pi_compaction.{key} must be an integer in 1..{PI_COMPACTION_TOKENS_MAX}"
+                )
+        window = self.context_window
+        if window is not None and (
+            type(window) is not int or not 1 <= window <= PI_COMPACTION_TOKENS_MAX
+        ):
+            raise ValueError(
+                "pi_compaction.context_window must be null or an integer in "
+                f"1..{PI_COMPACTION_TOKENS_MAX}"
+            )
+        if window is not None and self.reserve_tokens >= window:
+            raise ValueError("pi_compaction.reserve_tokens must be less than context_window")
+
+    def to_dict(self) -> dict[str, int]:
+        """The experiment JSON form: only the fields that differ from their defaults."""
+        out: dict[str, int] = {}
+        if self.reserve_tokens != PI_COMPACTION_RESERVE_TOKENS_DEFAULT:
+            out["reserve_tokens"] = self.reserve_tokens
+        if self.keep_recent_tokens != PI_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT:
+            out["keep_recent_tokens"] = self.keep_recent_tokens
+        if self.context_window is not None:
+            out["context_window"] = self.context_window
+        return out
+
+
 def check_ledger_options(
     ledger_projection: Any, ledger_fold_threshold_bytes: Any, core_compat: Any,
 ) -> None:
@@ -1465,6 +1524,11 @@ class ObjectiveSpec:
     # serialized output and the spec shape digest at its default.
     planner_prompt_mode: str = dc_field(
         default=PLANNER_PROMPT_MODE_DEFAULT, metadata={"omit_default": True}
+    )
+    # Iter53 opt-in: Pi compaction settings, read only when constraints.context_mode is
+    # pi_compaction. None (the default) uses the Pi defaults and is omitted from output.
+    pi_compaction: PiCompactionConfig | None = dc_field(
+        default=None, metadata={"omit_default": True}
     )
 
     def __post_init__(self) -> None:
@@ -1520,6 +1584,10 @@ class ObjectiveSpec:
             self.ledger_projection, self.ledger_fold_threshold_bytes, self.core_compat,
         )
         check_planner_prompt_mode(self.planner_prompt_mode)
+        if self.pi_compaction is not None and not isinstance(
+            self.pi_compaction, PiCompactionConfig
+        ):
+            raise ValueError("pi_compaction must be a PiCompactionConfig or None")
 
 
 @dataclass(frozen=True, slots=True)

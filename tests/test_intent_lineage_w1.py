@@ -1613,7 +1613,8 @@ API_ENABLING_HUNK = [
     "+            )",
     '+        kwargs["context_mode"] = raw["context_mode"]',
 ]
-CONTEXT_MODE_ERROR = "context_mode must be one of legacy, intent_lineage"
+# Iter53 added pi_compaction to the enum after the two modes of section 8.
+CONTEXT_MODE_ERROR = "context_mode must be one of legacy, intent_lineage, pi_compaction"
 REJECTED_MODES = (None, 0, 1, True, "unknown", "LEGACY", "intent_lineage ", ["legacy"])
 
 
@@ -1669,7 +1670,7 @@ def test_t1_15_run_plan_accepts_exactly_the_two_modes(tmp_path):
         path.write_text(json.dumps(data))
         with pytest.raises(ExperimentError) as caught:
             load_experiment(path)
-        assert str(caught.value) == f"{path}: $.budgets.context_mode: must be one of legacy, intent_lineage"  # noqa: E501
+        assert str(caught.value) == f"{path}: $.budgets.context_mode: must be one of legacy, intent_lineage, pi_compaction"  # noqa: E501
     data = copy.deepcopy(base)
     data["budgets"]["zz_unknown_key"] = "legacy"
     path = tmp_path / "unknown.json"

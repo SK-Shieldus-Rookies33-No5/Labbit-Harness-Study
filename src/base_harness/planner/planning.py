@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -62,6 +62,7 @@ from base_harness.protocols import (
 )
 from base_harness.scan_selection import decode_scan_profiles, is_category_scan_tool
 from base_harness.types import (
+    CONTEXT_MODE_PI_COMPACTION,
     LEDGER_PROJECTION_DEFAULT,
     EventType,
     ExplorationState,
@@ -119,6 +120,14 @@ from .iterative import (
     validate_decision_payload,
     wait_before_in_round_retry,
 )
+from .pi_compaction import EVENT_KIND as PI_COMPACTION_EVENT_KIND
+from .pi_compaction import (
+    PiCompactionError,
+    PiCompactionSettings,
+    PiRound,
+    PlannerPiTranscripts,
+    Withholding,
+)
 from .projection import LedgerProjector, SlidingWindowProjector
 
 if TYPE_CHECKING:  # core_compat_wiring imports core_compat, which imports this package.
@@ -149,6 +158,8 @@ class _CostTally:
         self._sink = sink
         self.steps = 0
         self.tool_calls = 0
+        # Usage of the latest response (pi_compaction keeps the accepted decision's usage).
+        self.last_usage: Any = None
 
     def emit(self, event: EventType, **data: Any) -> None:
         if self._sink is not None:
@@ -162,6 +173,7 @@ class _CostTally:
             record(steps=steps, tool_calls=tool_calls)
 
     def _record_planner_usage(self, usage: Any) -> None:
+        self.last_usage = usage
         record = getattr(self._sink, "_record_planner_usage", None)
         if record is not None:
             record(usage)
@@ -202,6 +214,19 @@ def _recorded_decision(
     """
     return (
         round_index, str(getattr(decision.action, "value", decision.action)), decision.summary,
+        tuple(item.id for item in decision.intents),
+    )
+
+
+def pi_withholding(state: ExplorationState) -> Withholding:
+    """What a pi_compaction request built from `state` must not show (rule D, Iter43)."""
+    return Withholding.from_state(state)
+
+
+def _decision_shape_of(decision: PlannerDecision) -> tuple[str | None, tuple[str, ...]]:
+    """`(action, intent IDs)` of a returned decision (pi_compaction fallback shape)."""
+    return (
+        str(getattr(decision.action, "value", decision.action)),
         tuple(item.id for item in decision.intents),
     )
 
@@ -595,6 +620,9 @@ class Planner:
             model, enabled=cross_round_session,
             max_delta_rounds=planner_delta_rounds(model),
         )
+        # Iter53: the chronological conversations of context_mode="pi_compaction" runs, per
+        # run (`planner.pi_compaction`). Untouched by every other mode.
+        self._pi_transcripts = PlannerPiTranscripts()
         # Intent-lineage seams (RFC v6 sections 9.2-9.3), used only when the spec's
         # context_mode is intent_lineage. None resolves slice B's production functions lazily.
         self._payload_builder = payload_builder
@@ -980,6 +1008,23 @@ class Planner:
         return intent_context, lineage_handoff
 
     @property
+    def pi_transcripts(self) -> PlannerPiTranscripts:
+        """The pi_compaction conversations of this planner (Iter53)."""
+        return self._pi_transcripts
+
+    def pi_transcript_reset(self, run_id: str) -> None:
+        """Drop any previous run's transcript, including pending decisions."""
+        self._pi_transcripts.reset(run_id)
+
+    def pi_transcript_export(self, run_id: str) -> dict[str, Any] | None:
+        """The run's pi_compaction conversation for a round checkpoint (None: none kept)."""
+        return self._pi_transcripts.export(run_id)
+
+    def pi_transcript_restore(self, run_id: str, data: Mapping[str, Any]) -> None:
+        """Restore a checkpointed pi_compaction conversation (ValueError when invalid)."""
+        self._pi_transcripts.restore(run_id, data)
+
+    @property
     def ledger_projector(self) -> LedgerProjector:
         """The projector the next lineage decision uses (Iteration 51 wiring checks)."""
         return self._ledger_projector
@@ -1080,6 +1125,10 @@ class Planner:
             remaining_tool_calls,
         )
         input_budget = input_token_budget(getattr(self._model, "model_config", None))
+        # Iter53: a pi_compaction round sends the whole payload only as its first message and
+        # bounds the conversation by Pi compaction, so the payload is built uncompacted.
+        pi_mode = normalized_spec.constraints.context_mode == CONTEXT_MODE_PI_COMPACTION
+        payload_budget = None if pi_mode else input_budget
         ledger_projector = self._spec_ledger_projector(
             normalized_spec, normalized_state.run_id,
         )
@@ -1105,7 +1154,7 @@ class Planner:
                 budgets,
                 snapshot=self.snapshot,
                 bola_discovery_registry=self._bola_discovery_registry,
-                input_budget=input_budget,
+                input_budget=payload_budget,
                 payload_out=original_payload,
                 checklist_status=self._checklist_status,
                 frontier_summary=frontier_summary,
@@ -1585,12 +1634,22 @@ class Planner:
                 f"remains REVIEW: {reason}. Continue another independent route if "
                 "available; a terminal decision must name this lead and blocker."
             ))
+        pi_round: PiRound | None = None
+        if pi_mode:
+            pi_round = self._pi_round(
+                normalized_spec, normalized_state, round_index, messages, original_payload,
+                briefs, event_sink,
+            )
+            messages = pi_round.messages
+            # Summary requests are planner steps of this round.
+            planner_steps += pi_round.summary_requests
         # For a model that resumes sessions or replays the transcript this may be the previous
         # round's conversation plus one state update instead of the two messages built above
-        # (see round_session); the round's briefs follow either form.
+        # (see round_session); the round's briefs follow either form. A pi_compaction round is
+        # never a round_session conversation: it is its own (`resumable=False`).
         messages = turn.start(
             messages, original_payload, round_index=round_index,
-            resumable=not normalized_spec.constraints.planner_tools,
+            resumable=not normalized_spec.constraints.planner_tools and not pi_mode,
             recorded=(
                 _recorded_decision(
                     normalized_state.decisions[-1], normalized_state.decisions[-1].round_index
@@ -1608,6 +1667,9 @@ class Planner:
             # model text that rule D matches is withheld instead of forcing a snapshot.
             needles=planner_needles(normalized_state),
         )
+        # pi_compaction trusts the provider usage of a decision only when its request was the
+        # round's own messages (no correction turn, nudge or projection was added).
+        sent_length = len(messages)
         context_recovery = PlannerContextRecovery(
             prompt_cache_key=turn.prompt_cache_key,
             rebase=turn.rebase if turn.continued else None,
@@ -1691,7 +1753,12 @@ class Planner:
                             event_sink=tally,
                             run_id=normalized_state.run_id,
                             error_cls=PlannerError,
-                            reproject_initial_user=reproject_initial_user,
+                            # A pi_compaction conversation keeps messages[1] as it is once it
+                            # holds more than the round's own first payload.
+                            reproject_initial_user=(
+                                reproject_initial_user
+                                if pi_round is None or pi_round.initial_only else None
+                            ),
                             context_recovery=context_recovery,
                             output_guard=self._output_guard,
                         )
@@ -2232,6 +2299,10 @@ class Planner:
                     # The private exchange of the source response is marked salvaged when the
                     # engine accepts this decision (its validation stays invalid).
                     await_salvaged_decision(self._model, decision, salvage_call)
+                    if pi_round is not None:
+                        pi_round.accept(
+                            content, usage=None, fallback_shape=_decision_shape_of(decision),
+                        )
                     return decision
                 if event_sink is None:
                     decision_outcome(self._model, "valid", "accepted")
@@ -2241,8 +2312,78 @@ class Planner:
                     content, sent_as_written=not context_recovery.projected,
                     decision=_recorded_decision(decision, round_index),
                 )
+                if pi_round is not None:
+                    pi_round.accept(
+                        content,
+                        usage=(
+                            tally.last_usage
+                            if len(messages) == sent_length and not context_recovery.projected
+                            else None
+                        ),
+                        fallback_shape=_decision_shape_of(decision),
+                    )
                 return decision
         raise PlannerError("planner step budget exhausted before a valid decision")
+
+    def _pi_round(
+        self,
+        spec: ObjectiveSpec,
+        state: ExplorationState,
+        round_index: int,
+        messages: list[Message],
+        payload: Mapping[str, Any],
+        briefs: list[Message],
+        event_sink: EventSink | None,
+    ) -> PiRound:
+        """The round's pi_compaction conversation (Iter53, `planner.pi_compaction`).
+
+        A compaction that cannot keep the request within the context window is a planner
+        error of the round; a failed compaction of a request that still fits is reported as a
+        `guard` event and the round continues uncompacted. Every summary request is a planner
+        step of the round (its cost and token usage reach the sink); summaries may use every
+        step but the one the decision needs. Compaction also runs when the client's own
+        preflight estimate is over the client's input budget, so it is never refused first.
+        """
+
+        def on_event(**data: Any) -> None:
+            if event_sink is not None:
+                event_sink.emit(
+                    EventType.GUARD, kind=PI_COMPACTION_EVENT_KIND, scope="planner", **data,
+                )
+
+        record_usage = getattr(event_sink, "_record_planner_usage", None)
+        record_cost = getattr(event_sink, "_record_planner_cost", None)
+        input_budget = input_token_budget(getattr(self._model, "model_config", None))
+        tool_names = spec.constraints.planner_tools
+        schemas = RestrictedCatalog(self._catalog, tool_names).schemas() if tool_names else []
+
+        def client_over(request: Sequence[Message]) -> bool:
+            return input_budget is not None and (
+                estimate_client_input_tokens(self._model, request, schemas) > input_budget
+            )
+
+        try:
+            return self._pi_transcripts.begin(
+                state.run_id,
+                decisions=state.decisions,
+                payload=payload,
+                round_index=round_index,
+                system_prompt=messages[0].content,
+                initial_content=messages[1].content,
+                withholding=pi_withholding(state),
+                model=self._model,
+                settings=PiCompactionSettings.from_config(spec.pi_compaction),
+                extra_messages=briefs,
+                on_event=on_event,
+                on_usage=record_usage,
+                on_step=(lambda: record_cost(steps=1)) if record_cost is not None else None,
+                max_summary_requests=max(
+                    0, spec.constraints.max_planner_steps_per_round - 1
+                ),
+                client_over=client_over,
+            )
+        except PiCompactionError as exc:
+            raise PlannerError(f"pi compaction failed: {exc}") from exc
 
     @staticmethod
     def _retry_with_minimal_context(

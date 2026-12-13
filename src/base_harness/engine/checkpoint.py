@@ -39,6 +39,7 @@ from base_harness.run_checkpoint import (
     sha256_hex,
 )
 from base_harness.types import (
+    CONTEXT_MODE_PI_COMPACTION,
     LEDGER_PROJECTION_DEFAULT,
     PLANNER_PROMPT_MODE_DEFAULT,
     EngineEventType,
@@ -61,6 +62,11 @@ LOOP = "loop"
 PAUSE = "pause"
 AUTH_BUDGET = "auth_budget"
 PARTICIPANT_VERSIONS: Mapping[str, int] = {ACCUMULATOR: 1, LOOP: 1, PAUSE: 1, AUTH_BUDGET: 1}
+# Iter53: participants only some runs export. `pi_transcript` is the planner conversation of a
+# context_mode="pi_compaction" run; a store without it (written before it existed, or before
+# the run's first planner round) restores the run with a fresh conversation.
+PI_TRANSCRIPT = "pi_transcript"
+OPTIONAL_PARTICIPANT_VERSIONS: Mapping[str, int] = {PI_TRANSCRIPT: 1}
 
 # Fixed detail of the IncompleteWork entries a recovery records (no value of the run).
 INTERRUPTED_DETAIL = (
@@ -212,6 +218,12 @@ LOOP_CLASSES: Mapping[str, str] = {
     "round_checkpoint": "-",
     # The scratch directory of a run without a settlement store (it returns before the loop).
     "directory": "-",
+    # Iter53: the planner's pi_compaction conversation is its own participant (`pi_transcript`);
+    # these are its export and restore callables.
+    "pi_export": "-",
+    "planner_reset": "-",
+    "planner_export": "-",
+    "planner_restore": "-",
 }
 
 # Loop scalars (class K) and loop collections (class A text) of the `loop` participant.
@@ -345,6 +357,32 @@ def export_auth_budget(login_floor: int) -> ParticipantState:
     return ParticipantState(PARTICIPANT_VERSIONS[AUTH_BUDGET], {"login_floor": int(login_floor)})
 
 
+def export_pi_transcript(data: Mapping[str, Any]) -> ParticipantState:
+    """A pi_compaction conversation (`PiTranscriptState.to_dict`): one item per message, so
+    no item nears the 1 MiB item cap, and the rest of the state as one item."""
+    entries = list(data.get("entries", ()))
+    rest = {key: value for key, value in data.items() if key != "entries"}
+    scalars = {
+        "compaction_count": int(data.get("compaction_count", 0)),
+        "entry_count": len(entries),
+    }
+    return ParticipantState(
+        OPTIONAL_PARTICIPANT_VERSIONS[PI_TRANSCRIPT], scalars,
+        {"entries": entries, "state": [rest]},
+    )
+
+
+def pi_transcript_data(stored: RestoredParticipant) -> dict[str, Any]:
+    """The `PiTranscriptState.to_dict` form of a restored `pi_transcript` participant."""
+    (rest,) = stored.collections.get("state", [None])
+    if not isinstance(rest, Mapping):
+        raise RecoveryRefused("checkpoint_corrupt", "pi_transcript")
+    entries = list(stored.collections.get("entries", []))
+    if len(entries) != stored.scalars.get("entry_count"):
+        raise RecoveryRefused("checkpoint_corrupt", "pi_transcript")
+    return {**rest, "entries": entries}
+
+
 def check_loop_quiescent(values: Mapping[str, Any]) -> None:
     """Class Z loop state at a commit: no settlement decision taken yet, no lineage."""
     from base_harness.types import EngineStopReason
@@ -375,7 +413,11 @@ class RoundCheckpoint:
         work_deadline: Deadline,
         work_budget_s: float | None,
         first_round: int,
+        pi_export: Callable[[], Mapping[str, Any] | None] | None = None,
     ) -> None:
+        # Iter53: the planner's pi_compaction conversation of this run (None for every other
+        # mode, which exports exactly the participants it did before).
+        self._pi_export = pi_export
         self._writer = writer
         self._support = support
         self._acc = acc
@@ -422,7 +464,7 @@ class RoundCheckpoint:
             "lineage_handoff": state.lineage_handoff,
         }
         check_loop_quiescent(values)
-        return {
+        participants = {
             ACCUMULATOR: export_accumulator(self._acc),
             LOOP: export_loop(values),
             PAUSE: export_pause(
@@ -432,6 +474,11 @@ class RoundCheckpoint:
                 self._support.login_floor() if self._support is not None else 0
             ),
         }
+        if self._pi_export is not None:
+            data = self._pi_export()
+            if data is not None:
+                participants[PI_TRANSCRIPT] = export_pi_transcript(data)
+        return participants
 
     def _boundary(self) -> None:
         """After a commit site or dispatch record, with no lock held (3.5, Locks rule 1)."""
@@ -596,6 +643,12 @@ def spec_shape_digest(spec: ObjectiveSpec) -> str:
             {"planner_prompt_mode": spec.planner_prompt_mode}
             if spec.planner_prompt_mode != PLANNER_PROMPT_MODE_DEFAULT else {}
         ),
+        # Iter53: a run with explicit Pi compaction settings resumes only under the same ones;
+        # a run without the block keeps its digest.
+        **(
+            {"pi_compaction": to_jsonable(spec.pi_compaction)}
+            if spec.pi_compaction is not None else {}
+        ),
         "metadata": {
             key: spec.metadata[key] for key in SPEC_SHAPE_METADATA_KEYS if key in spec.metadata
         },
@@ -608,9 +661,14 @@ def compat_document(
 ) -> bytes:
     """The closed-grammar compatibility document of 3.6."""
     policy = None if assurance_policy is None else getattr(assurance_policy, "policy_version", "")
+    participants = dict(PARTICIPANT_VERSIONS)
+    if context_mode == CONTEXT_MODE_PI_COMPACTION:
+        # Iter53: only a pi_compaction run names its optional participant; every other mode
+        # keeps the bytes it had.
+        participants.update(OPTIONAL_PARTICIPANT_VERSIONS)
     return canonical({
         "format_version": FORMAT_VERSION,
-        "participants": dict(PARTICIPANT_VERSIONS),
+        "participants": participants,
         "harness_version": harness_version,
         "settlement_evaluator_version": evaluator_version,
         "context_mode": context_mode,
@@ -765,11 +823,12 @@ def read_store(store: sqlite3.Connection, run_id: str) -> tuple[dict[str, Any], 
         heads = json.loads(rounds[-1].body)["participants"]
     except (ValueError, KeyError, TypeError) as exc:
         raise RecoveryRefused("checkpoint_corrupt", "round body") from exc
-    if set(heads) != set(PARTICIPANT_VERSIONS):
+    known = {**PARTICIPANT_VERSIONS, **OPTIONAL_PARTICIPANT_VERSIONS}
+    if not set(PARTICIPANT_VERSIONS) <= set(heads) <= set(known):
         raise RecoveryRefused("checkpoint_corrupt", "participants")
     states: dict[str, RestoredParticipant] = {}
     for name, head in heads.items():
-        if head.get("version") != PARTICIPANT_VERSIONS[name]:
+        if head.get("version") != known[name]:
             raise RecoveryRefused("checkpoint_compat_mismatch", f"participant {name}")
         try:
             scalars = {key: decode(value) for key, value in head["scalars"].items()}
@@ -975,7 +1034,9 @@ def apply_tail(acc: Any, plan: ResumePlan) -> None:
 __all__ = [
     "ACCUMULATOR_CLASSES",
     "LOOP_CLASSES",
+    "OPTIONAL_PARTICIPANT_VERSIONS",
     "PARTICIPANT_VERSIONS",
+    "PI_TRANSCRIPT",
     "TAIL_TABLE",
     "Binding",
     "RecoveryRefused",
@@ -989,6 +1050,8 @@ __all__ = [
     "export_auth_budget",
     "export_loop",
     "export_pause",
+    "export_pi_transcript",
+    "pi_transcript_data",
     "read_store",
     "restore_accumulator",
     "seeded_scope_matches",
