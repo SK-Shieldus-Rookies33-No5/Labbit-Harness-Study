@@ -623,7 +623,7 @@ def test_rule_d_withholds_a_sent_text_from_every_later_request(monkeypatch) -> N
 
 
 @pytest.mark.skipif(not private_files.platform_supported(), reason="private store")
-@pytest.mark.parametrize("transcript", ["valid", "missing", "invalid"])
+@pytest.mark.parametrize("transcript", ["valid", "missing", "invalid", "adjusted", "mismatch"])
 def test_checkpoint_saves_and_a_resume_restores_the_conversation(
     tmp_path: Path, transcript: str,
 ) -> None:
@@ -645,8 +645,20 @@ def test_checkpoint_saves_and_a_resume_restores_the_conversation(
         return answer
 
     objective = spec(max_rounds=4)
-    model = PiModel([go(1), go(2), snapshot_then(go(3)), go(4)])
-    planner = Planner(model, ToolRegistry())
+    second = go(2)
+    if transcript == "adjusted":
+        second = _decision_json("continue", "round 2", [
+            _intent_dict("i2", max_steps=1), _intent_dict("removed", max_steps=1),
+        ])
+
+    class AdjustedPlanner(Planner):
+        def decide(self, *args, **kwargs):
+            decision = super().decide(*args, **kwargs)
+            return replace(decision, intents=decision.intents[:1])
+
+    model = PiModel([go(1), second, snapshot_then(go(3)), go(4)])
+    planner_type = AdjustedPlanner if transcript == "adjusted" else Planner
+    planner = planner_type(model, ToolRegistry())
     try:
         ExplorationEngine(planner, FakeWorker()).run(objective, run_id="run", checkpoint=writer)
         assert writer.reason is CloseReason.LOOP_EXIT
@@ -668,6 +680,10 @@ def test_checkpoint_saves_and_a_resume_restores_the_conversation(
         del states[checkpoint.PI_TRANSCRIPT]
     elif transcript == "invalid":
         states[checkpoint.PI_TRANSCRIPT].collections["state"] = []
+    elif transcript == "mismatch":
+        decisions = states[checkpoint.ACCUMULATOR].collections["decisions"]
+        # The last decision has the same round, action, summary and intent IDs.
+        decisions[-1] = replace(decisions[-1], planner_steps=100)
     plan = checkpoint.ResumePlan("run", 2, 3, states)
     resumed_model = PiModel([go(3), go(4)])
     resumed_planner = Planner(resumed_model, ToolRegistry())
@@ -685,8 +701,13 @@ def test_checkpoint_saves_and_a_resume_restores_the_conversation(
         mark_resumed=lambda: store.mark_run_secret_coverage_incomplete("run", CoverageGap.RESUMED),
     )
     engine.run(objective, run_id="run", resume=plan)
-    if transcript == "valid":
+    if transcript in ("valid", "adjusted"):
         assert resumed_model.calls[0] == live_third
+        if transcript == "adjusted":
+            (note,) = json.loads(live_third[-1].content)["host_adjusted_decisions"]
+            assert note["returned_intent_ids"] == ["i2", "removed"]
+            assert note["recorded_intent_ids"] == ["i2"]
+            assert "host_adjusted_decisions" not in json.loads(resumed_model.calls[1][-1].content)
     else:
         assert len(resumed_model.calls[0]) == 2
         assert all("PRIVATE-PRIOR-RUN" not in m.content for m in resumed_model.calls[0])
@@ -1169,3 +1190,151 @@ def test_tool_result_truncation_counts_utf16_code_units() -> None:
     text = serialize_conversation([tool("a" + emoji * 1000)])
     assert text == "[Tool result]: a" + emoji * 999 + "\n\n[... 1 more characters truncated]"
     assert serialize_conversation([tool(emoji * 1000)]) == "[Tool result]: " + emoji * 1000
+
+
+@pytest.mark.parametrize("cause", ["nothing", "steps", "error", "larger"])
+def test_client_refusal_never_returns_original(cause):
+    registry = pc.PlannerPiTranscripts()
+    reply = ModelError("unavailable") if cause == "error" else summary_reply("x" * 5000)
+    model = PiModel([], [reply])
+    events, steps = [], []
+    options = dict(
+        system_prompt="s", withholding=(), model=model, payload={},
+        settings=PiCompactionSettings(keep_recent_tokens=1, context_window=100000),
+    )
+    decisions = ()
+    if cause != "nothing":
+        first = registry.begin(
+            "r", decisions=(), round_index=1, initial_content="x" * 1000, **options,
+        )
+        first.accept('{"action":"continue","summary":"s"}', usage=None)
+        decisions = (go_decision(),)
+    with pytest.raises(PiCompactionError):
+        registry.begin(
+            "r", decisions=decisions, round_index=len(decisions) + 1, initial_content="{}",
+            client_over=lambda _: True, max_summary_requests=0 if cause == "steps" else 1,
+            on_step=lambda: steps.append(1), on_event=lambda **data: events.append(data),
+            **options,
+        )
+    assert len(steps) == len(model.summary_calls) == int(cause in ("error", "larger"))
+    (event,) = events
+    assert event["client_preflight_over"] and event["tokens_before"] < event["context_window"]
+    assert event.get("reason") or event.get("error")
+    state = registry.state("r")
+    assert state.summary is None and state.compaction_count == 0
+    assert [e.content for e in state.entries] == (
+        [] if not decisions else ["x" * 1000, '{"action":"continue","summary":"s"}']
+    )
+
+
+def test_pi_mutable_values_replace_on_commit_and_retry():
+    state = PiTranscriptState()
+    decisions = []
+    current = {}
+    for n, items in enumerate((["a", "b"], ["b"], [], ["a"], ["a", "b", "a"], ["b", "a", "a"]), 1):
+        payload = {
+            "round_index": n, "items": items, "changing": ["a"] if n == 2 else "x",
+            "prior_summaries": list(range(n)),
+        }
+        if n != 2:
+            payload.update(frontier_summary={"open": 1}, requirement_progress=[1])
+        draft = state.draft(payload, n, json.dumps(payload))
+        if n == 1:
+            current = json.loads(draft.user_content)
+        else:
+            before = state.to_dict()
+            state.accept(draft, "{}", usage_tokens=None)
+            state.settle(decisions)
+            assert state.to_dict() == before
+            retry = state.draft(payload, n, json.dumps(payload))
+            assert retry.user_content == draft.user_content
+            update = json.loads(retry.user_content)
+            for key in update.get("withdrawn_fields", []):
+                del current[key]
+            for key in ("round_index", "frontier_summary", "requirement_progress"):
+                if key in update:
+                    current[key] = update[key]
+            additions = update["round_results"].pop("prior_summaries")
+            assert additions == [n - 1]
+            current["prior_summaries"].extend(additions)
+            current.update(update["round_results"])
+            assert current == payload
+        state.accept(draft, '{"action":"continue"}', usage_tokens=None)
+        decisions.append(replace(go_decision(), round_index=n))
+        state.settle(decisions)
+        state = PiTranscriptState.from_dict(json.loads(json.dumps(state.to_dict())))
+
+
+def _resume_round(registry, decisions, *, initial="fresh"):
+    return registry.begin(
+        "r", decisions=decisions, round_index=len(decisions) + 1,
+        initial_content=initial, payload={}, system_prompt="s", withholding=(),
+        model=PiModel([]), settings=PiCompactionSettings(),
+    )
+
+
+def test_pi_restored_history_is_checked_before_settling_pending():
+    registry = pc.PlannerPiTranscripts()
+    first = _resume_round(registry, (), initial="old input")
+    first.accept('{"action":"continue","summary":"s"}', usage=None)
+    decision = go_decision()
+    second = _resume_round(registry, (decision,))
+    second.accept('{"action":"continue","summary":"second"}', usage=None)
+    data = registry.export("r")
+    resumed = pc.PlannerPiTranscripts()
+    with pytest.raises(ValueError):
+        resumed.restore("other", data)
+    recorded = replace(decision, round_index=2, summary="second")
+    for history in (
+        (replace(decision, summary="another run"), recorded),
+        (decision, replace(recorded, summary="another run")),
+        (decision, recorded, recorded),
+    ):
+        resumed.restore("r", data)
+        assert _resume_round(resumed, history).messages == [Message("system", "s"), u("fresh")]
+    # Only the first round was recorded. A retry drops the pending assistant, not round one.
+    resumed.restore("r", data)
+    assert _resume_round(resumed, (decision,)).messages == second.messages
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "role", "orphan", "order"])
+def test_pi_restore_rejects_disconnected_transcripts(invalid):
+    registry = pc.PlannerPiTranscripts()
+    decision = go_decision()
+    for n in range(3):
+        history = tuple(replace(decision, round_index=i + 1) for i in range(n))
+        _resume_round(registry, history).accept('{"action":"continue","summary":"s"}', usage=None)
+    data = registry.export("r")
+    if invalid == "duplicate":
+        data["pending"]["draft"]["round_index"] = 2
+    elif invalid == "role":
+        data["entries"][1]["role"] = "user"
+    elif invalid == "order":
+        data["entries"][2]["round_index"] = data["entries"][3]["round_index"] = 1
+    else:
+        data.update(entries=[], summary="old", compaction_count=1, compacted_message_count=4,
+                    first_kept_round_index=None)
+    with pytest.raises(ValueError):
+        pc.PlannerPiTranscripts().restore("r", data)
+
+
+def test_split_turn_restore_keeps_leading_assistant_and_rejects_legacy_hashes():
+    registry = pc.PlannerPiTranscripts()
+    reply = '{"action":"continue","summary":"s"}'
+    _resume_round(registry, (), initial="head" * 1000).accept(reply, usage=None)
+    history = (go_decision(),)
+    compacted = registry.begin(
+        "r", decisions=history, round_index=2, initial_content="fresh", payload={},
+        system_prompt="s", withholding=(), model=PiModel([], [summary_reply("saved")]),
+        settings=PiCompactionSettings(keep_recent_tokens=1),
+        client_over=lambda request: len(request[1].content) > 3000,
+    )
+    assert compacted.messages[2] == a(reply)
+    data = registry.export("r")
+    assert data["compacted_message_count"] == 1 and data["entries"][0]["role"] == "assistant"
+    resumed = pc.PlannerPiTranscripts()
+    resumed.restore("r", data)
+    assert _resume_round(resumed, history).messages == compacted.messages
+    del data["policy_version"]
+    resumed.restore("r", data)
+    assert _resume_round(resumed, history).messages == [Message("system", "s"), u("fresh")]
