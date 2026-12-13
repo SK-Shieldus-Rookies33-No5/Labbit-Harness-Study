@@ -274,6 +274,9 @@ class ExperimentConfig:
     # Iter53 opt-in (`$.pi_compaction`), read only by a pi_compaction run; None keeps the Pi
     # defaults and is absent from `to_dict`.
     pi_compaction: PiCompactionConfig | None = dataclasses.field(default=None, kw_only=True)
+    # Iter54 opt-in (`$.run_notes`): shared advisory worker notes; absent from `to_dict` at
+    # its default (false).
+    run_notes: bool = dataclasses.field(default=False, kw_only=True)
 
     def objective_options(self) -> dict[str, Any]:
         """The `ObjectiveSpec` keyword arguments of the run-level opt-ins, shared by the CLI
@@ -286,6 +289,7 @@ class ExperimentConfig:
             "core_compat": self.core_compat,
             "planner_prompt_mode": self.planner_prompt_mode,
             "pi_compaction": self.pi_compaction,
+            "run_notes": self.run_notes,
         }
 
     @property
@@ -451,6 +455,7 @@ class ExperimentConfig:
                 {"pi_compaction": self.pi_compaction.to_dict()}
                 if self.pi_compaction is not None else {}
             ),
+            **({"run_notes": True} if self.run_notes else {}),
             "target": target,
             "budgets": c,
             "loop": lp,

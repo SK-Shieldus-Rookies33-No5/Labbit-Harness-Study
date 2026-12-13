@@ -67,6 +67,11 @@ PARTICIPANT_VERSIONS: Mapping[str, int] = {ACCUMULATOR: 1, LOOP: 1, PAUSE: 1, AU
 # the run's first planner round) restores the run with a fresh conversation.
 PI_TRANSCRIPT = "pi_transcript"
 OPTIONAL_PARTICIPANT_VERSIONS: Mapping[str, int] = {PI_TRANSCRIPT: 1}
+# Iter54: the shared worker notes of a `run_notes: true` run (`base_harness.run_notes`). Kept
+# apart from OPTIONAL_PARTICIPANT_VERSIONS so a pi_compaction run's compatibility document
+# keeps its bytes; only a run_notes run names it.
+RUN_NOTES = "run_notes"
+RUN_NOTES_PARTICIPANT_VERSIONS: Mapping[str, int] = {RUN_NOTES: 1}
 
 # Fixed detail of the IncompleteWork entries a recovery records (no value of the run).
 INTERRUPTED_DETAIL = (
@@ -224,6 +229,10 @@ LOOP_CLASSES: Mapping[str, str] = {
     "planner_reset": "-",
     "planner_export": "-",
     "planner_restore": "-",
+    # Iter54: the worker's run notes store is its own participant (`run_notes`); these are the
+    # store and its export callable.
+    "notes_store": "-",
+    "notes_export": "-",
 }
 
 # Loop scalars (class K) and loop collections (class A text) of the `loop` participant.
@@ -383,6 +392,24 @@ def pi_transcript_data(stored: RestoredParticipant) -> dict[str, Any]:
     return {**rest, "entries": entries}
 
 
+def export_run_notes(data: Mapping[str, Any]) -> ParticipantState:
+    """A run notes store (`RunNotesStore.to_dict`): one item per note."""
+    notes = list(data.get("notes", ()))
+    return ParticipantState(
+        RUN_NOTES_PARTICIPANT_VERSIONS[RUN_NOTES],
+        {"note_count": len(notes), "store_version": int(data.get("version", 0))},
+        {"notes": notes},
+    )
+
+
+def run_notes_data(stored: RestoredParticipant) -> dict[str, Any]:
+    """The `RunNotesStore.to_dict` form of a restored `run_notes` participant."""
+    notes = list(stored.collections.get("notes", []))
+    if len(notes) != stored.scalars.get("note_count"):
+        raise RecoveryRefused("checkpoint_corrupt", "run_notes")
+    return {"version": stored.scalars.get("store_version"), "notes": notes}
+
+
 def check_loop_quiescent(values: Mapping[str, Any]) -> None:
     """Class Z loop state at a commit: no settlement decision taken yet, no lineage."""
     from base_harness.types import EngineStopReason
@@ -414,7 +441,10 @@ class RoundCheckpoint:
         work_budget_s: float | None,
         first_round: int,
         pi_export: Callable[[], Mapping[str, Any] | None] | None = None,
+        notes_export: Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
+        # Iter54: the run notes store of a run_notes run (None otherwise: no participant).
+        self._notes_export = notes_export
         # Iter53: the planner's pi_compaction conversation of this run (None for every other
         # mode, which exports exactly the participants it did before).
         self._pi_export = pi_export
@@ -478,6 +508,8 @@ class RoundCheckpoint:
             data = self._pi_export()
             if data is not None:
                 participants[PI_TRANSCRIPT] = export_pi_transcript(data)
+        if self._notes_export is not None:
+            participants[RUN_NOTES] = export_run_notes(self._notes_export())
         return participants
 
     def _boundary(self) -> None:
@@ -649,6 +681,8 @@ def spec_shape_digest(spec: ObjectiveSpec) -> str:
             {"pi_compaction": to_jsonable(spec.pi_compaction)}
             if spec.pi_compaction is not None else {}
         ),
+        # Iter54: a run_notes run resumes only as one; a run without it keeps its digest.
+        **({"run_notes": True} if spec.run_notes else {}),
         "metadata": {
             key: spec.metadata[key] for key in SPEC_SHAPE_METADATA_KEYS if key in spec.metadata
         },
@@ -658,6 +692,7 @@ def spec_shape_digest(spec: ObjectiveSpec) -> str:
 
 def compat_document(
     *, context_mode: str, assurance_policy: Any, harness_version: str, evaluator_version: str,
+    run_notes: bool = False,
 ) -> bytes:
     """The closed-grammar compatibility document of 3.6."""
     policy = None if assurance_policy is None else getattr(assurance_policy, "policy_version", "")
@@ -666,6 +701,9 @@ def compat_document(
         # Iter53: only a pi_compaction run names its optional participant; every other mode
         # keeps the bytes it had.
         participants.update(OPTIONAL_PARTICIPANT_VERSIONS)
+    if run_notes:
+        # Iter54: only a run_notes run names its participant; every other run keeps its bytes.
+        participants.update(RUN_NOTES_PARTICIPANT_VERSIONS)
     return canonical({
         "format_version": FORMAT_VERSION,
         "participants": participants,
@@ -823,7 +861,9 @@ def read_store(store: sqlite3.Connection, run_id: str) -> tuple[dict[str, Any], 
         heads = json.loads(rounds[-1].body)["participants"]
     except (ValueError, KeyError, TypeError) as exc:
         raise RecoveryRefused("checkpoint_corrupt", "round body") from exc
-    known = {**PARTICIPANT_VERSIONS, **OPTIONAL_PARTICIPANT_VERSIONS}
+    known = {
+        **PARTICIPANT_VERSIONS, **OPTIONAL_PARTICIPANT_VERSIONS, **RUN_NOTES_PARTICIPANT_VERSIONS,
+    }
     if not set(PARTICIPANT_VERSIONS) <= set(heads) <= set(known):
         raise RecoveryRefused("checkpoint_corrupt", "participants")
     states: dict[str, RestoredParticipant] = {}

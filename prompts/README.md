@@ -50,6 +50,8 @@
 | `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |
 | `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |
+| `worker/run_notes.md` | `run_notes.py` `render_worker_notes_block` (`run_notes: true` 실행에서 비공개가 아닌 워커의 첫 user 메시지 끝, `## Shared Run Notes …` 제목 아래 공유 메모 앞에 넣는 권고 전용 안내. system 프롬프트에는 넣지 않는다) | 없음 |
+| `tools/record_run_note/description.md` | `run_notes.py` `record_run_note_spec` (`run_notes: true` 실행에서 도구 호출 예산이 있는 비공개가 아닌 워커에게만 카탈로그 끝에 추가) | 없음 |
 | `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `required_work_terminal`, `required_work_decision`, `domain_procedures`, `permission_tools`, `planner_instruction`, `schema` |
 | `planner/required_work_terminal.md` / `required_work_decision.md` | 위 (`spec.required_work` 가 있는 실행에만 `## Terminal reporting`·`## Decision format` 자리에 정적으로 넣음) | 없음 |
 | `planner/domain_bola.md` / `domain_file_download.md` / `domain_xss.md` / `domain_sqli.md` | 위 (실행 스냅숏이 그 도메인의 전문 프로필을 배정할 수 있고, `spec`의 `planner_guidance`·`scan_profiles`·구조 설정(커버리지 규칙, 검증 기준, `goal_kind`·`xss_browser`·`file_download` 표지)이 요청한 도메인만 `## Domain procedures` 자리에 실행 고정으로 넣음. 목표 문구는 읽지 않는다. 선언 없는 실행에서는 생략되고 해당 도메인 후보·작업 발생 후 `*_guidance`로 전달) | 없음 |

@@ -728,6 +728,11 @@ class EventType(StrEnum):
     GUARD = "guard"  # 루프 가드 개입(반복 호출, 한도 도달, 잘린 응답, 인젝션 의심)
     RUN_END = "run_end"
     FINDING_SUPERSEDED = "finding_superseded"
+    # Iter54 run notes (only in a `run_notes: true` run): a note stored, refused, and the notes
+    # a worker received at start, so write, delivery and use can be measured apart (H30).
+    RUN_NOTE_WRITTEN = "run_note_written"
+    RUN_NOTE_REJECTED = "run_note_rejected"
+    RUN_NOTE_DELIVERED = "run_note_delivered"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1530,6 +1535,9 @@ class ObjectiveSpec:
     pi_compaction: PiCompactionConfig | None = dc_field(
         default=None, metadata={"omit_default": True}
     )
+    # Iter54 opt-in: shared, screened, advisory worker run notes (`base_harness.run_notes`).
+    # False (the default) is omitted from output and changes no prompt, tool list or payload.
+    run_notes: bool = dc_field(default=False, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -1588,6 +1596,8 @@ class ObjectiveSpec:
             self.pi_compaction, PiCompactionConfig
         ):
             raise ValueError("pi_compaction must be a PiCompactionConfig or None")
+        if type(self.run_notes) is not bool:
+            raise ValueError("run_notes must be a bool")
 
 
 @dataclass(frozen=True, slots=True)

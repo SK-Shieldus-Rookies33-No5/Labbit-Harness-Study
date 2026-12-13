@@ -289,6 +289,7 @@ def _validate_experiment(
             "core_compat",
             "planner_prompt_mode",
             "pi_compaction",
+            "run_notes",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -309,6 +310,8 @@ def _validate_experiment(
         # Iter52 opt-in: the accepted values only, never the given one.
         raise r.fail("$.planner_prompt_mode", f"must be one of {list(PLANNER_PROMPT_MODES)}")
     pi_compaction = _load_pi_compaction(r, top)
+    # Iter54 opt-in: shared advisory worker run notes (boolean, default false).
+    run_notes = r.boolean(top["run_notes"], "$.run_notes") if "run_notes" in top else False
     if "scan_profiles" in top:
         # Legacy name written by earlier scan-launch jobs: the same list, read as worker_profiles.
         if "worker_profiles" in top:
@@ -664,6 +667,7 @@ def _validate_experiment(
         core_compat=core_compat,
         planner_prompt_mode=planner_prompt_mode,
         pi_compaction=pi_compaction,
+        run_notes=run_notes,
     )
 
 

@@ -35,6 +35,13 @@ from base_harness.protocols import (
 from base_harness.redaction import fence_untrusted, harvest_record_secrets, mask_known_secrets
 from base_harness.report.reporter import url_in_scope
 from base_harness.retry_requests import masked_retry_hint
+from base_harness.run_notes import (
+    RunNoteCatalog,
+    RunNoteExecutor,
+    RunNotesStore,
+    record_run_note_spec,
+    render_worker_notes_block,
+)
 from base_harness.safety import PatternOutputGuard
 from base_harness.text_tools import PrivateTextCatalog
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
@@ -50,6 +57,7 @@ from base_harness.tools.builtin.sqli import SqliVerifierBinding
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import (
     AssurancePolicy,
+    EventType,
     IntentTask,
     Message,
     ModelResponse,
@@ -548,11 +556,15 @@ class _LoopIntentWorker:
         auth_store: AuthContextStore | None = None,
         browser_sessions: BrowserSessions | None = None,
         discovery_ledger: DiscoveryLedger | None = None,
+        run_notes_store: RunNotesStore | None = None,
     ) -> None:
         if sqli_binding is not None and sqli_binding.store is not store:
             raise ValueError("sqli_binding was built for a different transaction store")
         # Iter43 3.3: the run's admitted discoveries; a worker's summary takes them from here.
         self._discovery_ledger = discovery_ledger
+        # Iter54: the run's shared notes store, only in a `run_notes: true` run. None (the
+        # default) leaves every prompt, tool list and event of a worker unchanged.
+        self._run_notes_store = run_notes_store
         # `system_prompt` keeps its historical name; it is an override of the static layers.
         self._snapshot = snapshot
         self._scope = scope
@@ -605,6 +617,11 @@ class _LoopIntentWorker:
         self._bola_family_registry = bola_family_registry
         self._bola_discovery_registry = bola_discovery_registry
         self._bola_read_gate = bola_read_gate
+
+    @property
+    def run_notes_store(self) -> RunNotesStore | None:
+        """The run's shared notes store (the engine checkpoints and restores it), or None."""
+        return self._run_notes_store
 
     def _login_account_ref(self, arguments: Mapping[str, Any]) -> str | None:
         """Opaque account identity of one browser_login call, or None outside the target.
@@ -795,6 +812,26 @@ class _LoopIntentWorker:
                     self._provider_keys,
                     extra_secrets=self._extra_secrets,
                 )
+                # Iter54 run notes: a private-visibility worker (pinned private documents or a
+                # private text-tool profile) neither receives nor writes shared notes. Any other
+                # worker gets the screened notes at the end of its user message, never in the
+                # system prompt, so the profile's cached system prefix is unchanged.
+                notes_store = (
+                    self._run_notes_store
+                    if not (intent.inputs or definition.private_tools) else None
+                )
+                notes_delivery: dict[str, Any] | None = None
+                if notes_store is not None:
+                    delivered, withheld = notes_store.deliverable(known_secrets())
+                    block = render_worker_notes_block(delivered, boundary=worker_boundary)
+                    if block:
+                        user_task = f"{user_task}\n\n{block}"
+                    notes_delivery = {
+                        "count": len(delivered),
+                        "withheld": withheld,
+                        "bytes": len(block.encode("utf-8")),
+                        "note_ids": [note.note_id for note in delivered],
+                    }
                 sink = _ForwardingEventSink(
                     raw_sink,
                     worker_run_id,
@@ -803,6 +840,21 @@ class _LoopIntentWorker:
                     public_task=intent.task if user_task != intent.task else None,
                     login_account_ref=self._login_account_ref,
                 )
+                if notes_store is not None and notes_delivery is not None:
+                    sink.emit(EventType.RUN_NOTE_DELIVERED, **notes_delivery)
+                    if intent.max_tool_calls > 0:
+                        catalog = RunNoteCatalog(catalog, record_run_note_spec())
+                        executor = RunNoteExecutor(
+                            executor,
+                            notes_store,
+                            round_index=round_index,
+                            producer_intent_id=intent.id,
+                            private=False,
+                            extra_secret_values=known_secrets,
+                            on_event=lambda name, data, sink=sink: sink.emit(
+                                EventType(name), **data
+                            ),
+                        )
                 loop = AgentLoop(
                     _CancellableModelClient(profile.model, cancel_check),
                     catalog,

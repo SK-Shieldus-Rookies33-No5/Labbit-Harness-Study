@@ -218,6 +218,7 @@ from .checkpoint import (
     LOOP,
     PAUSE,
     PI_TRANSCRIPT,
+    RUN_NOTES,
     RecoveryRefused,
     ResumePlan,
     RoundCheckpoint,
@@ -225,6 +226,7 @@ from .checkpoint import (
     pi_transcript_data,
     restore_accumulator,
     restore_round_loop,
+    run_notes_data,
 )
 from .lineage import (
     LINEAGE_OPS,
@@ -923,6 +925,19 @@ class ExplorationEngine:
                     planner_restore(
                         effective_run_id, pi_transcript_data(resume.states[PI_TRANSCRIPT])
                     )
+        # Iter54: the worker's shared run notes store, in a run_notes run only. A fresh run
+        # starts empty; a recovered run gets its checkpointed notes back, each re-screened by
+        # the store (a note that fails, or a store that cannot be read, is dropped).
+        notes_export = None
+        notes_store = (
+            getattr(self._worker, "run_notes_store", None) if objective_spec.run_notes else None
+        )
+        if notes_store is not None:
+            notes_store.reset()
+            notes_export = notes_store.to_dict
+            if resume is not None and RUN_NOTES in resume.states:
+                with suppress(ValueError, TypeError, RecoveryRefused):
+                    notes_store.restore(run_notes_data(resume.states[RUN_NOTES]))
 
         pause = RoundPause(pause_control, token, work_deadline, emit)
         round_checkpoint = (
@@ -938,6 +953,7 @@ class ExplorationEngine:
                 work_budget_s=work_budget_s,
                 first_round=first_round,
                 pi_export=pi_export,
+                notes_export=notes_export,
             )
         )
         _DISPATCH_RECORDER.set(

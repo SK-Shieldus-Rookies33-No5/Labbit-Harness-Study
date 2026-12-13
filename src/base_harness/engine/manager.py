@@ -957,6 +957,7 @@ class RunManager:
                 assurance_policy=getattr(engine, "assurance_policy", None),
                 harness_version=__version__,
                 evaluator_version=SETTLEMENT_VERSION,
+                run_notes=entry.objective.run_notes,
             ),
         }
         try:

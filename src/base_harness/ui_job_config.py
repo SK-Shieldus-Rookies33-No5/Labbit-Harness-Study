@@ -465,7 +465,7 @@ _EXPERIMENT_TOP_FIELDS = frozenset({
     "worker_profiles",
     "scan_profiles", "planner_guidance", "required_work", "requirements",
     "ledger_projection", "ledger_fold_threshold_bytes", "core_compat",
-    "planner_prompt_mode", "pi_compaction",
+    "planner_prompt_mode", "pi_compaction", "run_notes",
 })
 _INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
 _UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"
@@ -802,6 +802,8 @@ def _save_job_locked(
         "planner_prompt_mode",
         # Iter53: the file-only Pi compaction settings, kept by an unrelated save.
         "pi_compaction",
+        # Iter54: the file-only shared worker run notes opt-in, kept by an unrelated save.
+        "run_notes",
     ):
         if not create_only and key in stored:
             doc[key] = copy.deepcopy(stored[key])

@@ -10,6 +10,7 @@ from base_harness.audit import JsonlEventLog
 from base_harness.discovery_release import display_discovery_arguments, display_discovery_result
 from base_harness.redaction import mask_known_secrets
 from base_harness.report.xss_document_link_leads import project_document_link_input_leads
+from base_harness.run_notes import NOTE_TOPICS
 from base_harness.types import (
     E2EObservation,
     EventType,
@@ -215,6 +216,21 @@ class _ForwardingEventSink:
             # itself and shows nothing else (Iter43 3.3, display records).
             raw_data = redact_event_data(
                 {**raw_data, "arguments": display_discovery_arguments(raw_data.get("arguments"))},
+                max_str_chars=240,
+            )
+        elif (
+            event is EventType.TOOL_CALL and isinstance(raw_data, dict)
+            and raw_data.get("name") == "record_run_note"
+        ):
+            # Iter54: emitted before the note is screened, so the public record names the topic
+            # (a closed enum, else nothing) and never the fact, origin or limitations.
+            arguments = raw_data.get("arguments")
+            topic = arguments.get("topic") if isinstance(arguments, dict) else None
+            raw_data = redact_event_data(
+                {
+                    **raw_data,
+                    "arguments": {"topic": topic} if topic in NOTE_TOPICS else {},
+                },
                 max_str_chars=240,
             )
         else:

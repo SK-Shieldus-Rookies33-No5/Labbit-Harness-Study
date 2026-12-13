@@ -13,7 +13,7 @@ import os
 import re
 import sqlite3
 from collections import deque as deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing, suppress
 from contextlib import contextmanager as contextmanager
 from contextlib import nullcontext as nullcontext
@@ -282,6 +282,7 @@ from base_harness.run_db import (
 from base_harness.run_db import (
     review_object as review_object,
 )
+from base_harness.run_notes import RunNotesStore
 from base_harness.safety import PatternOutputGuard
 from base_harness.scan_selection import decode_scan_profiles, scoped_snapshot
 from base_harness.settlement import VERSION as SETTLEMENT_VERSION
@@ -1213,6 +1214,7 @@ class Harness:
             assurance_policy=policy,
             harness_version=HARNESS_VERSION,
             evaluator_version=SETTLEMENT_VERSION,
+            run_notes=spec.run_notes,
         )
         return compat, snapshot.digest, error
 
@@ -2846,6 +2848,12 @@ class Harness:
                 extra_secrets=self._literal_secrets,
                 worker_profile_models=bound_profile_models,
                 discovery_ledger=custom_release.ledger,
+                run_notes_store=_run_notes_store(
+                    spec, run_store, run_dir.name,
+                    known_secrets=lambda: (
+                        *self._event_secrets(), *(capture.keys if capture is not None else ()),
+                    ),
+                ),
             )
             engine = _ResourceScopedEngine(
                 planner=planner,
@@ -3460,6 +3468,13 @@ class Harness:
             ),
             document_hashes=spec.document_hashes,
             discovery_ledger=release_policy.ledger,
+            run_notes_store=_run_notes_store(
+                spec, run_store, run_dir.name,
+                known_secrets=lambda: (
+                    *self._event_secrets(), *(capture.keys if capture is not None else ()),
+                ),
+                context_ids=run_auth_store.ever_registered_context_ids,
+            ),
             provider_keys=capture.keys if capture is not None else (),
             extra_secrets=self._literal_secrets,
             worker_profile_models=bound_profile_models,
@@ -3596,6 +3611,37 @@ class Harness:
             run_store, run_dir.name, auth_store=run_auth_store, capture=capture
         )
         return engine
+
+
+def _run_notes_store(
+    spec: ObjectiveSpec,
+    store: TransactionStore,
+    run_id: str,
+    *,
+    known_secrets: Callable[[], Sequence[str]],
+    context_ids: Callable[[], Iterable[str]] | None = None,
+) -> RunNotesStore | None:
+    """Iter54: the run's shared notes store, or None unless `spec.run_notes`.
+
+    Screening is bound to the run: its known secrets, its run-secret index (an unanswered probe
+    refuses), its auth context IDs and the fixed host handles, and an origin must be in the
+    run's scope."""
+    if not spec.run_notes:
+        return None
+    scope = spec.scope
+
+    def handles() -> tuple[str, ...]:
+        return (
+            *(context_ids() if context_ids is not None else ()),
+            OPERATOR_PHP_AUTH_CONTEXT_ID, "experiment_auth",
+        )
+
+    return RunNotesStore(
+        secret_values=known_secrets,
+        run_secret_check=lambda text: store.run_text_contains_secret(run_id, text),
+        context_ids=handles,
+        origin_check=lambda origin: url_in_scope(origin + "/", scope)[0],
+    )
 
 
 def _xss_stored_flow_authorize(
