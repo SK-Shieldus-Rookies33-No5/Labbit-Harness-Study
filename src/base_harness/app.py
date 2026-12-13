@@ -552,7 +552,9 @@ def _selection_tooling(
     if scope_to_profiles and all(p.allowed_tools is not None for p in profiles.values()):
         allowed = {name for p in profiles.values() for name in p.allowed_tools or ()}
         names = [name for name in names if name in allowed]
-    gates = verifier_requirements(profiles)
+    # Only verifiers this catalog actually exposes gate a family (a direct run without the host
+    # GET binding registers no file_download_verify_flow, whatever general.json lists).
+    gates = verifier_requirements(profiles, names)
     combined = ToolRegistry(allow_run_archive=True)
     for name in names:
         spec = catalog.get(name)
@@ -2750,6 +2752,11 @@ class Harness:
             if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
             else snapshot.profiles
         )
+        # Computed from the profiles alone (no registry exists yet): the engine registry below
+        # always wires the host GET binding and no operator download case, so it registers every
+        # gate verifier general lists (file_download_verify_flow); a custom-tools harness runs
+        # an unrestricted general, which keeps every gate on.
+        # tests/test_general_profile_verifiers.py pins that these gates equal the registry's.
         # Frozen with the run and published with its report (verdict tiers, assurance-1).
         # Computed before the assembly branches: every engine this method builds, including the
         # custom-tool one, admits findings under it.

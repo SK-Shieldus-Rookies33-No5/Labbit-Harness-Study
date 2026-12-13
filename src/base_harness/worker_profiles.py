@@ -438,7 +438,8 @@ XSS_STORED_FLOW_TOOL = "xss_verify_stored_flow"
 # Coverage Unlock (docs/engineering/coverage-unlock-rfc.md, D1): two host verifier bindings and
 # no VERIFIER_GATES family. Tool names and check strings are report contracts. ENH-10: one
 # host-sent read graded by the host, served to `general`. ENH-09: host-side credential
-# tampering, served only to `auth_tamper`.
+# tampering, bound to `auth_tamper` and also served to `general` (Iter52 Track B: a safe
+# one-call host verifier, graded by the host whatever profile dispatched it).
 PASSIVE_HTTP_VERIFY_TOOL = "passive_http_verify"
 PASSIVE_HTTP_CHECKS = frozenset({
     "missing_hsts",
@@ -466,8 +467,17 @@ class HostVerifierBinding:
     """One host verifier tool whose PASS/FAIL the loop may attest (HostVerifierAttestation)."""
 
     tool: str
-    profile_id: str  # the only profile this tool is registered for
+    # The owning profile (planner guidance and experiment validation name it).
+    profile_id: str
     checks: frozenset[str]  # the Finding.check values it may decide (exact match)
+    # Other profiles the host also serves this tool to. Only a one-call verifier whose verdict
+    # the host grades on its own (no model-built proof chain) may be shared; the attestation
+    # (AgentLoop._attest_host_verifier) and settlement never read the dispatching profile.
+    shared_profiles: frozenset[str] = frozenset()
+
+    def serves(self, profile_id: str) -> bool:
+        """Whether a worker of `profile_id` may receive this tool."""
+        return profile_id == self.profile_id or profile_id in self.shared_profiles
 
 
 # Tool name -> binding. The tool names and check strings are recorded in reports. A new oracle
@@ -487,11 +497,12 @@ HOST_VERIFIER_TOOLS: Mapping[str, HostVerifierBinding] = MappingProxyType({
         PASSIVE_HTTP_VERIFY_TOOL, "general", PASSIVE_HTTP_CHECKS
     ),
     AUTH_TOKEN_TAMPER_TOOL: HostVerifierBinding(
-        AUTH_TOKEN_TAMPER_TOOL, AUTH_TAMPER_PROFILE_ID, AUTH_TOKEN_TAMPER_CHECKS
+        AUTH_TOKEN_TAMPER_TOOL, AUTH_TAMPER_PROFILE_ID, AUTH_TOKEN_TAMPER_CHECKS,
+        shared_profiles=frozenset({"general"}),
     ),
 })
-# The Coverage Unlock bindings above: served only to their bound profile (app.py
-# `_task_tooling`), whatever a profile or task lists.
+# The Coverage Unlock bindings above: served only to the profiles their binding serves
+# (`HostVerifierBinding.serves`, app_worker `_task_tooling`), whatever a profile or task lists.
 COVERAGE_VERIFIER_TOOLS = frozenset({PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL})
 
 
@@ -510,19 +521,26 @@ class VerifierRequirements:
 
 def verifier_requirements(
     profiles: Mapping[str, WorkerProfileDefinition] | None,
+    registered: Iterable[str] | None = None,
 ) -> VerifierRequirements:
     """Require a deterministic verifier only when this run can dispatch one.
 
     `profiles` is the run's effective profile set; None (no selection) keeps every flag
     True. A family is gated when its specialist profile is active, or when any active profile
-    is unrestricted or lists one of the family's verifier tools.
+    is unrestricted or lists one of the family's verifier tools. `registered` is the run's
+    tool registry: when given, a listed verifier tool counts only if the run registered it, so
+    a profile that merely declares a verifier the run lacks (general's
+    file_download_verify_flow without the host GET binding) gates nothing. None counts every
+    listed tool (a caller whose registry registers every verifier its profiles list).
     """
     if profiles is None:
         return VerifierRequirements()
+    available = None if registered is None else frozenset(registered)
 
     def active(profile_id: str, tools: frozenset[str]) -> bool:
+        exposed = tools if available is None else tools & available
         return profile_id in profiles or any(
-            p.allowed_tools is None or tools.intersection(p.allowed_tools)
+            p.allowed_tools is None or exposed.intersection(p.allowed_tools)
             for p in profiles.values()
         )
 

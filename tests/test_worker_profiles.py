@@ -511,8 +511,10 @@ def test_worker_resolves_tools_from_profile_intersected_with_catalog(with_login)
          / "general.json").read_text(encoding="utf-8")
     )["allowed_tools"]
     # verifier_baseline (prompts/CHANGELOG.md 2026-12-12 Iter42), passive_http_verify
-    # (Coverage Unlock ENH-10; served only when the run enables it).
-    assert len(general_json) == 32
+    # (Coverage Unlock ENH-10; served only when the run enables it), and Iter52 Track B's
+    # one-call host verifiers file_download_verify_flow (with file_download_find_candidates,
+    # which its attestation requires) and auth_token_tamper_verify.
+    assert len(general_json) == 35
     assert sorted(general) == sorted(name for name in general_json if name in registry.names())
     assert ("browser_login" in general) is with_login
     assert not [n for n in general if n.startswith(("sqli_", "blind_sqli_", "bola_"))]

@@ -18,6 +18,17 @@
 | 검토 반영(`gpt-6.2-astra` P1·P2) 경계 두 문장 | `_guidance` 지시 권한을 상태 입력의 최상위 키로 한정하고 `intent_ledger`·`active_intent_contexts`·발견·플래너 도구 출력(`UNTRUSTED_TOOL_OUTPUT`)·모든 중첩 필드는 자료라고 적었다. 비밀값 문장에 PIN과 보고서를 되살렸다 | 첫 판이 중첩 `_guidance` 이름의 권한을 열어 두고 기존 프롬프트의 PIN·보고서 범위를 줄였다 |
 | 표준 보고(WSTG·ASVS·ISO) 단락 | 간결 모드에 대응 조각이 없다 | 이 저장소에 등록되는 표준 보고 도구가 없다 |
 
+## 2026-12-13 (Iter52 Track B) `general` 선택 카드와 한 번 호출 호스트 검증기
+
+근거: Orca 작업 `task_916e7b3f0fbe`. `general`의 `not_for`가 파일 다운로드 최종 판정을 막아, 한 번 호출로 끝나는 `file_download_verify_flow`·`auth_token_tamper_verify` 작업도 플래너가 전문 프로필로 다시 보내야 했다(`wrong_profile` 재시도). 실행 기록 근거는 없고 스크립트 시험(`tests/test_general_profile_verifiers.py`, `tests/test_profile_gated_verifiers.py`)으로만 확인했다. 실제 제공자 플래너가 새 카드를 따르는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `profiles/workers/general.json` `allowed_tools` | `file_download_find_candidates`, `file_download_verify_flow`, `auth_token_tamper_verify` 추가(32→35). 도구는 실행이 등록할 때만 워커와 카드 `tools`에 보인다 | 판정을 호스트가 내리는 한 번 호출 검증기를 `general`이 직접 쓴다. 후보 탐색은 다운로드 증명의 전제 조건이다 |
+| `profiles/workers/general.json` 선택 카드 | 목적·산출물·전제 조건에 한 번 호출 검증(관찰된 다운로드, 변조한 테스트 자격 증명)과 각 입력을 적고, `not_for`를 "전문 프로필이 있는 BOLA/IDOR·XSS·SQLi·호스트 오라클의 다단계 증명"으로 바꿨다. 카드에는 프로필 ID와 도구 이름을 쓰지 않는다(선택하지 않은 프로필 이름이 플래너에 새지 않게) | 카드가 파일 다운로드 판정을 금지해 재시도를 부르던 문장을 없앤다 |
+| 시험 고정값 | `tests/test_worker_profiles.py`의 general 도구 수(32→35), `tests/test_intent_lineage_integration.py`의 조립 압축 시험 창 19,860→20,060(19,920은 `planner_error`, 19,925~20,040·20,100·20,150은 요청 동일성 실패) | 카드와 도구 목록이 플래너 시스템 프롬프트를 늘렸다 |
+| `report_finding` 설명(코드, 프로필 선택 실행) | `general`이 다운로드 검증기를 가지므로 그 검증기를 등록한 `general` 포함 실행(반복 엔진)에 " For file download, this tool accepts REVIEW only."가 붙는다. 검토 반영(`gpt-6.2-astra` P1): 등록하지 않은 직접·프록시 실행에는 붙지 않는다 | 모델에 보이는 검증기가 있으면 `report_finding`은 그 계열 판정을 검증기에 맡긴다 |
+
 ## 2026-12-13 (Iter48 BUG-32) 저장형 POST 체인의 쓰기 도구와 `xss_send_planned_post` 구분
 
 근거: 실행 `bank-full-checklist-basalt-qwen4-c1-coverage-0acb0156`과 Orca 작업 `task_fef8f47739ca`. 15라운드 플래너가 `stored_post` 의도에 `xss_send_planned_post` POST 승인을 매핑해 `permission request 5 (xss_send_planned_post) is outside the tools of xss_chain stored_post`로 거부됐고, 20라운드 플래너는 체인 없이 `xss_send_planned_post`로 저장형 쓰기를 시키려 했다. 플래너 추론에는 "stored_post 체인 도구: ... xss_send_planned_post ..."라는 추측이 남아 있다. `xss_send_planned_post`는 마커를 반사한 같은 워커의 text/html POST 응답이 있어야 하는 반사형 전용 도구라 저장형 쓰기를 보낼 수 없다. 스크립트 시험(`tests/test_xss_stored_post_chain.py`)으로만 확인했고 실제 제공자 모델이 새 문장을 따르는지는 검증하지 않았다.

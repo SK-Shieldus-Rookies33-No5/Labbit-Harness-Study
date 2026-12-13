@@ -899,17 +899,23 @@ def test_coverage_verifiers_are_served_only_to_their_bound_profile(tmp_path):
     snapshot = load_snapshot()
     general = snapshot.profiles["general"]
     both = (PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL)
-    # A profile listing both gets only the one bound to it, whatever the task asks for.
-    # general.json lists passive_http_verify itself (Slice 1); add each name once.
-    listing = replace(general, allowed_tools=(
-        *(name for name in general.allowed_tools if name not in both), *both))
+    # general.json lists both itself (passive in Slice 1, tamper in Iter52 Track B) and its
+    # binding serves it both.
+    assert set(both) <= set(general.allowed_tools)
     for derive in (True, False):
         catalog_, _ = _task_tooling(
-            snapshot, listing, () if derive else both, 5, registry, executor,
+            snapshot, general, () if derive else both, 5, registry, executor,
             derive_from_profile=derive,
         )
-        names = set(catalog_.names())
-        assert PASSIVE_HTTP_VERIFY_TOOL in names and AUTH_TOKEN_TAMPER_TOOL not in names
+        assert set(both) <= set(catalog_.names())
+    # Any other profile listing both gets neither, whatever the task asks for.
+    other = replace(general, id="bola_idor", allowed_tools=("http_request", *both))
+    for derive in (True, False):
+        catalog_, _ = _task_tooling(
+            snapshot, other, () if derive else both, 5, registry, executor,
+            derive_from_profile=derive,
+        )
+        assert not set(both) & set(catalog_.names())
     tamper_profile = replace(general, id=AUTH_TAMPER_PROFILE_ID, allowed_tools=both)
     catalog_, _ = _task_tooling(
         snapshot, tamper_profile, (), 5, registry, executor, derive_from_profile=True,
@@ -924,6 +930,7 @@ def test_bindings_are_verifier_producers_of_their_one_profile():
     passive, tamper = HOST_VERIFIER_TOOLS[PASSIVE_HTTP_VERIFY_TOOL], (
         HOST_VERIFIER_TOOLS[AUTH_TOKEN_TAMPER_TOOL])
     assert (passive.profile_id, tamper.profile_id) == ("general", AUTH_TAMPER_PROFILE_ID)
+    assert (passive.shared_profiles, tamper.shared_profiles) == (frozenset(), {"general"})
     assert {PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL} <= VERIFIER_TOOLS
     assert len(passive.checks) == 10 and "open_redirect" not in passive.checks
     assert tamper.checks == {

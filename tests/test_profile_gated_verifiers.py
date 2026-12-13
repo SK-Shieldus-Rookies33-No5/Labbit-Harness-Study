@@ -4,6 +4,12 @@ Contract: a general-only run must not refuse evidence-backed PASS/FAIL for a fam
 deterministic verifier profile is not active, and must not advertise specialist "REVIEW only"
 rules in the report_finding description. An unrestricted run (no worker_profiles) keeps every
 legacy gate, so frozen full-run fixtures stay byte-identical.
+
+Iter52 Track B: general lists the one-call file-download verifier (file_download_verify_flow).
+A run that registers it (the iterative engine always does) gates the file_download family for
+every selection that includes general: report_finding defers to that verifier instead of
+accepting a self-graded download verdict. A run that does not register it (direct and proxy
+runs have no host GET binding) gates nothing for that listing.
 """
 
 from __future__ import annotations
@@ -44,6 +50,8 @@ REVIEW_ONLY = (
 )
 ALL_ON = VerifierRequirements(sqli=True, bola=True, xss=True, file_download=True)
 ALL_OFF = VerifierRequirements(sqli=False, bola=False, xss=False, file_download=False)
+# What the shipped general profile gates on its own (file_download_verify_flow).
+GENERAL = VerifierRequirements(sqli=False, bola=False, xss=False, file_download=True)
 
 
 def _gates(profile_ids: tuple[str, ...] | None) -> VerifierRequirements:
@@ -72,14 +80,11 @@ def _args(family: str, verdict: str) -> dict:
     "profile_ids, expected",
     [
         (None, ALL_ON),
-        (("general",), ALL_OFF),
-        (("general", "xss_proof"), VerifierRequirements(False, False, True, False)),
-        (("general", "sqli_proof"), VerifierRequirements(True, False, False, False)),
-        (("general", "bola_idor"), VerifierRequirements(False, True, False, False)),
-        (
-            ("general", "file_download_proof"),
-            VerifierRequirements(False, False, False, True),
-        ),
+        (("general",), GENERAL),
+        (("general", "xss_proof"), VerifierRequirements(False, False, True, True)),
+        (("general", "sqli_proof"), VerifierRequirements(True, False, False, True)),
+        (("general", "bola_idor"), VerifierRequirements(False, True, False, True)),
+        (("general", "file_download_proof"), GENERAL),
         (
             ("general", "sqli_proof", "bola_idor", "xss_proof", "file_download_proof"),
             ALL_ON,
@@ -98,7 +103,7 @@ def test_unrestricted_profile_or_listed_verifier_tool_also_gates():
         skill_paths=(), source=general.source,
     )
     assert verifier_requirements({"general": general, "custom": custom}) == (
-        VerifierRequirements(False, False, True, False)
+        VerifierRequirements(False, False, True, True)
     )
     open_general = general.__class__(
         id="general", allowed_tools=None, skill_paths=(), source=general.source
@@ -115,15 +120,21 @@ def test_scan_only_selection_gates_only_selected_families():
 
 @pytest.mark.parametrize("family", sorted(CHECKS))
 @pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
-def test_general_only_accepts_evidence_backed_verdicts(family, verdict):
+def test_general_only_accepts_evidence_backed_verdicts_without_its_verifier(family, verdict):
     output = _report(_gates(("general",))).handler(_args(family, verdict), CONTEXT)
+    if family == "file_download":
+        # general holds file_download_verify_flow, so the self-graded verdict is refused.
+        assert output.is_error and not output.findings
+        assert "file_download_verify_flow" in output.content
+        return
     assert not output.is_error, output.content
     assert output.findings[0].verdict.value == verdict
 
 
 def test_general_only_description_omits_specialist_review_rules():
     description = _report(_gates(("general",))).description
-    for sentence in REVIEW_ONLY:
+    assert " For file download, this tool accepts REVIEW only." in description
+    for sentence in REVIEW_ONLY[:2]:
         assert sentence not in description
     assert "BOLA" not in description and "XSS" not in description
 
@@ -133,14 +144,14 @@ def test_general_only_description_omits_specialist_review_rules():
 def test_xss_selection_refuses_only_xss_definitive_verdicts(family, verdict):
     report = _report(_gates(("general", "xss_proof")))
     output = report.handler(_args(family, verdict), CONTEXT)
-    refused = family == "xss" and verdict != "REVIEW"
+    refused = family in ("xss", "file_download") and verdict != "REVIEW"
     assert output.is_error == refused, output.content
     assert bool(output.findings) == (not refused)
-    if refused:
+    if refused and family == "xss":
         assert "XSS PASS/FAIL must use a deterministic XSS verifier" in output.content
     assert (" For XSS, this tool accepts REVIEW only." in report.description)
     assert " For BOLA/IDOR, this tool accepts REVIEW only." not in report.description
-    assert " For file download, this tool accepts REVIEW only." not in report.description
+    assert " For file download, this tool accepts REVIEW only." in report.description
 
 
 @pytest.mark.parametrize("gates", [None, ALL_ON])
@@ -173,9 +184,16 @@ VERIFIERS = {
     "bola": {"bola_verify_case"},
     "xss": {"xss_verify_reflected", "xss_verify_dom", "xss_verify_stored",
             "xss_verify_stored_generic"},
-    "file_download": {"file_download_verify"},
+    "file_download": {"file_download_verify", "file_download_verify_flow"},
 }
 SELECTIONS = [
+    (None, ALL_ON),
+    (("general",), GENERAL),
+    (("general", "xss_proof"), VerifierRequirements(False, False, True, True)),
+]
+# A direct or proxy run registers no host GET binding, so no file_download_verify_flow: the
+# general listing alone gates nothing there (the gate follows the registered tools).
+DIRECT_SELECTIONS = [
     (None, ALL_ON),
     (("general",), ALL_OFF),
     (("general", "xss_proof"), VerifierRequirements(False, False, True, False)),
@@ -229,7 +247,7 @@ class _StubProxy:
         pass
 
 
-@pytest.mark.parametrize("profile_ids, expected", SELECTIONS)
+@pytest.mark.parametrize("profile_ids, expected", DIRECT_SELECTIONS)
 def test_direct_run_catalog_and_reporting_policy_agree(
     tmp_path, monkeypatch, profile_ids, expected
 ):
@@ -245,7 +263,7 @@ def test_direct_run_catalog_and_reporting_policy_agree(
         assert catalog is harness._registry  # legacy unrestricted run is untouched
 
 
-@pytest.mark.parametrize("profile_ids, expected", SELECTIONS)
+@pytest.mark.parametrize("profile_ids, expected", DIRECT_SELECTIONS)
 def test_proxy_run_catalog_and_reporting_policy_agree(tmp_path, monkeypatch, profile_ids, expected):
     monkeypatch.setattr(app_module, "HttpForwardProxy", _StubProxy)
     harness = _harness(tmp_path, profile_ids, use_http_proxy=True)
@@ -301,6 +319,20 @@ def test_one_shot_plan_reporting_follows_the_run_snapshot(tmp_path, monkeypatch)
     harness = _harness(tmp_path, ("general",))
     captured = _capture_run(monkeypatch, harness)
     tools = ("http_request", "file_download_verify", "report_finding")
+    original = load_snapshot()
+    general = original.profiles["general"]
+    # A general without any file-download verifier gates nothing.
+    stripped = replace(
+        original,
+        profiles=MappingProxyType({
+            **original.profiles,
+            "general": replace(general, allowed_tools=tuple(
+                name for name in general.allowed_tools
+                if name not in VERIFIERS["file_download"]
+            )),
+        }),
+    )
+    monkeypatch.setattr(worker_profiles_module, "load_snapshot", lambda **_: stripped)
 
     harness.run_plan(_one_shot_plan(("http_request", "report_finding")), out_dir=tmp_path / "a")
     before = captured.pop()
@@ -308,8 +340,6 @@ def test_one_shot_plan_reporting_follows_the_run_snapshot(tmp_path, monkeypatch)
     _assert_policy_agrees(before["catalog"], before["executor"], ALL_OFF)
 
     # Profiles refreshed after construction: general now lists the file-download verifier.
-    original = load_snapshot()
-    general = original.profiles["general"]
     refreshed = replace(
         original,
         profiles=MappingProxyType({
@@ -323,9 +353,7 @@ def test_one_shot_plan_reporting_follows_the_run_snapshot(tmp_path, monkeypatch)
     harness.run_plan(_one_shot_plan(tools), out_dir=tmp_path / "b")
     after = captured.pop()
     assert "file_download_verify" in after["catalog"].names()
-    _assert_policy_agrees(
-        after["catalog"], after["executor"], VerifierRequirements(False, False, False, True)
-    )
+    _assert_policy_agrees(after["catalog"], after["executor"], GENERAL)
 
 
 def _remove_profile(monkeypatch, profile_id: str) -> None:
