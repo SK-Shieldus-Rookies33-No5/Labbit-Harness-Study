@@ -1,6 +1,8 @@
 """Local HTTP and SQLite acceptance for private UI run attachments."""
 
 import json
+import multiprocessing
+import shutil
 import sqlite3
 import stat
 import threading
@@ -8,12 +10,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from hashlib import sha256
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from test_ui_existing_jobs import _publish_v2_revision, _write_cli_job
 
-from base_harness import ui_attachments, ui_jobs
+from base_harness import ui_attachments, ui_jobs, ui_start_store
 from base_harness.run_db import NAME, RunDB
 from base_harness.run_plan import EFFECTIVE_CONFIG_NAME
 from base_harness.settlement import Criteria, SettlementStore
@@ -59,6 +62,11 @@ def local(tmp_path, monkeypatch):
     class FakeHarness:
         calls = []
         cancellations = []
+        closed = []
+
+        def close(self):
+            self.closed.append("harness")
+
         on_start = staticmethod(lambda *_: None)
 
         def __init__(self, config, **kwargs):
@@ -85,7 +93,7 @@ def local(tmp_path, monkeypatch):
                     FakeHarness.cancellations.append((run_id, reason))
 
                 def shutdown(self, *, wait=False):
-                    pass
+                    FakeHarness.closed.append(("manager", wait))
 
             return FakeManager()
 
@@ -317,6 +325,260 @@ def test_wire_validation_before_reservation(local):
         assert detail.json()["attachments"] == fields(twenty)
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_close_drains_start_and_recovery(local, monkeypatch, recover):
+    out, _, fake, service = local
+    entered, release = threading.Event(), threading.Event()
+
+    def pause(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+
+    with service() as (svc, client), ThreadPoolExecutor() as pool:
+        if recover:
+            run = "fixture-recover"
+            svc._store.reserve_start("alice", REQ, "fixture", run)
+            svc._store.mark_started("alice", REQ, "fixture", run, out / run, "fixture")
+            harness = fake(None)
+            manager = harness.create_manager(out_dir=out)
+            manager.recover_run = pause
+            prepared = SimpleNamespace(
+                harness=harness, model=None, spec=None, effective_sha256="", judge_model=None
+            )
+            monkeypatch.setattr(svc, "_rebuild_for_recovery", lambda *a, **kw: (prepared, None))
+            monkeypatch.setattr(svc, "_create_run_manager", lambda *_: manager)
+            monkeypatch.setattr(svc, "_get_run_snapshot", lambda _: {"run_id": run})
+            future = pool.submit(svc.recover_run, "alice", run)
+        else:
+            monkeypatch.setattr(fake, "on_start", staticmethod(pause))
+            future = pool.submit(start, client, None)
+        try:
+            assert entered.wait(4)
+            closing_future = pool.submit(svc.close)
+            deadline = time.monotonic() + 2
+            while not svc._closed and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert svc._closed and not closing_future.done()
+            assert start(client, None, req="req-during-close").status_code == 503
+            assert not svc._store.get_start("alice", "req-during-close")
+        finally:
+            release.set()
+        if recover:
+            assert future.result(5)["run_id"] == run
+        else:
+            assert future.result(5).status_code == 201 and len(fake.calls) == 1
+        closing_future.result(5)
+        assert not svc._managers and not svc._harnesses
+        assert fake.closed == [("manager", True), "harness"]
+        assert start(client, None, req="req-after-close").status_code == 503
+        with pytest.raises(ui_jobs.UiJobApiError) as closed:
+            svc.recover_run("alice", "fixture-recover")
+        assert closed.value.status == 503
+
+
+@pytest.mark.parametrize("fault", ["audit", "owner", "after_commit"])
+def test_registration_rollback_retries_once_and_replays(local, monkeypatch, fault):
+    _, _, fake, service = local
+    audit = ui_start_store._insert_audit
+    failed = False
+
+    def fail_once(conn, row):
+        nonlocal failed
+        if fault == "audit" and row[4] == "started" and not failed:
+            failed = True
+            raise sqlite3.OperationalError("audit unavailable")
+        audit(conn, row)
+
+    monkeypatch.setattr(ui_start_store, "_insert_audit", fail_once)
+    with service() as (svc, client):
+        connect = svc._store._connect
+
+        def owner_insert():
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise sqlite3.OperationalError("owner unavailable")
+            return 1
+
+        @contextmanager
+        def inject(*, write=False):
+            nonlocal failed
+            with connect(write=write) as conn:
+                if write and fault == "owner":
+                    conn.create_function("check_insert", 0, owner_insert)
+                    conn.execute(
+                        "CREATE TEMP TRIGGER fail_owner BEFORE INSERT ON run_owners "
+                        "BEGIN SELECT check_insert(); END"
+                    )
+                yield conn
+                committed = write and conn.execute("SELECT 1 FROM run_owners").fetchone()
+            if committed and fault == "after_commit" and not failed:
+                failed = True
+                raise sqlite3.OperationalError("ambiguous commit")
+
+        monkeypatch.setattr(svc._store, "_connect", inject)
+        first = start(client, None)
+        assert failed and first.status_code == 201
+        run = first.json()["run_id"]
+        assert svc._store.get_run_owner(run)["start_request_id"] == REQ
+        assert [(a["outcome"], a["run_id"]) for a in svc.audit_rows()] == [("started", run)]
+        assert client.get(f"/starts/{REQ}", headers=OWNER_A).json()["run_id"] == run
+        assert start(client, None).status_code == 200
+        assert len(fake.calls) == 1 and not fake.cancellations
+    assert not svc._managers and not svc._harnesses
+
+
+def test_failed_cancellation_still_joins_and_retries_on_lookup(local, monkeypatch):
+    _, _, fake, service = local
+    with service() as (svc, client):
+        create = svc._create_run_manager
+
+        def fail(*a, **kw):
+            raise sqlite3.OperationalError("temporary")
+
+        def manager(*args):
+            result = create(*args)
+            result.cancel_run = fail
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(svc, "_create_run_manager", manager)
+            patch.setattr(svc._store, "mark_started", fail)
+            assert start(client).json()["error"]["code"] == "start_record_failed"
+        assert fake.closed == [("manager", True), "harness"]
+        assert not svc._managers and not svc._harnesses
+        run, _ = fake.calls[0]
+        assert client.get(f"/starts/{REQ}", headers=OWNER_A).json()["run_id"] == run
+        assert start(client).status_code == 200 and len(fake.calls) == 1
+        assert svc._store.get_run_owner(run)["start_request_id"] == REQ
+
+
+def _writer_process(root, role, pipe):
+    service = UiJobService(experiments_dir=root / "jobs", out_dir=root / "out")
+    try:
+        if role == "writer":
+            service._store.reserve_start("alice", REQ, "fixture", "fixture-live")
+            pipe.send("reserved")
+            pipe.recv()
+        elif role == "reader":
+            try:
+                service.start_job("alice", "fixture", "req-nonwriter")
+            except ui_jobs.UiJobApiError as exc:
+                pipe.send((
+                    exc.status, service._store.get_start("alice", "req-nonwriter"),
+                    service.lookup_start("alice", REQ)[1]["status"],
+                ))
+            pipe.recv()
+            pipe.send(service._store.get_start("alice", REQ)["status"])
+        else:
+            pipe.send([a["outcome"] for a in service.audit_rows()])
+    finally:
+        service.close()
+
+
+def test_only_lock_owner_reserves_or_reconciles(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    children = []
+
+    def launch(role):
+        parent, child = ctx.Pipe()
+        process = ctx.Process(target=_writer_process, args=(tmp_path, role, child))
+        process.start()
+        children.append(process)
+        assert parent.poll(15)
+        return parent, process
+
+    try:
+        writer, first = launch("writer")
+        assert writer.recv() == "reserved"
+        reader, second = launch("reader")
+        assert reader.recv() == (503, None, "pending")
+        writer.send("stop")
+        first.join(5)
+        assert first.exitcode == 0
+        recovery, third = launch("recovery")
+        assert recovery.recv() == ["reconciled_failed"]
+        reader.send("check")
+        assert reader.poll(5) and reader.recv() == "failed_before_start"
+        for child in (second, third):
+            child.join(5)
+            assert child.exitcode == 0
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.terminate()
+            child.join(5)
+
+
+def test_plain_reconciliation_checks_archive_and_owner_before_audit(local, tmp_path):
+    out, _, _, service = local
+    with service() as (svc, _):
+        for name in ("valid", "empty", "wrong", "busy", "conflict", "absent"):
+            svc._store.reserve_start("alice", "request-" + name, "fixture", name)
+            run_dir = out / name
+            run_dir.mkdir()
+            if name == "absent":
+                continue
+            source = tmp_path / ("original-" + name)
+            source.mkdir()
+            db = source / NAME
+            if name == "empty":
+                db.touch()
+            else:
+                RunDB(db).initialize("other" if name == "wrong" else name)
+            if name == "valid":
+                SettlementStore(db).start(name, Criteria())
+                reference = {
+                    "run_id": "valid", "snapshot_id": "snap-001", "transaction_id": "tx-009",
+                    "worker_run_id": "worker-7", "intent_id": "intent-table",
+                }
+                expected = _publish_v2_revision(
+                    db, run_id=name, revision=0, evidence=(reference,),
+                )
+            shutil.copyfile(db, run_dir / NAME)
+        svc._store.reserve_start(
+            "alice", "request-wrong-dir", "fixture", "moved", run_dir=tmp_path / "other" / "moved"
+        )
+        (out / "moved").mkdir()
+        RunDB(out / "moved" / NAME).initialize("moved")
+        svc._store.reserve_start("bob", "request-other", "other", "conflict")
+        svc._store.mark_started("bob", "request-other", "other", "conflict", out / "conflict", "")
+    with closing(sqlite3.connect(out / "busy" / NAME)) as lock:
+        lock.execute("PRAGMA journal_mode=DELETE")
+        lock.execute("BEGIN EXCLUSIVE")
+        with service() as (svc, _):
+            store = svc._store
+            assert [
+                a["run_id"] for a in svc.audit_rows() if a["outcome"] == "reconciled_started"
+            ] == ["valid"]
+            for name in ("wrong", "busy", "conflict"):
+                assert store.get_start("alice", "request-" + name)["status"] == "pending"
+            assert store.get_start("alice", "request-absent")["status"] == "failed_before_start"
+            assert not store.get_run_owner("empty")
+            for name, reason in (
+                ("wrong", "archive_unverified"), ("busy", "archive_busy"),
+                ("wrong-dir", "archive_unverified"),
+                ("conflict", "start_state_changed"), ("empty", "archive_unverified"),
+            ):
+                lookup = svc.lookup_start("alice", "request-" + name)[1]
+                assert lookup["status"] == "pending" and lookup["reason_code"] == reason
+            assert store.get_run_owner("conflict")["owner"] == "bob"
+            for fmt, data in zip(("json", "markdown"), expected, strict=True):
+                assert svc.get_published_report("alice", "valid", 0, fmt)[0] == data
+            restored = json.loads(svc.get_published_report("alice", "valid", 0, "json")[0])
+            assert restored["evidence_snapshots"] == [reference]
+            before = svc.audit_rows()
+            store.mark_denied("alice", "request-valid", "fixture", "late", "valid")
+            store.mark_failed_before_start("alice", "request-valid", "fixture", "late", "valid")
+            store.mark_denied("alice", "request-wrong", "fixture", "late", "other")
+            assert svc.audit_rows() == before
+            assert store.get_start("alice", "request-valid")["status"] == "started"
+            lock.rollback()
+            assert svc.lookup_start("alice", "request-busy")[1]["run_id"] == "busy"
+            assert svc.lookup_start("alice", "request-busy")[1]["run_id"] == "busy"
+            assert sum(a["run_id"] == "busy" for a in svc.audit_rows()) == 1
+
+
 def test_flock_lifetime_duplicate_and_shutdown_admission(local, monkeypatch):
     out, _, fake, service = local
     started, release = threading.Event(), threading.Event()
@@ -472,7 +734,7 @@ def test_pending_actual_run_is_recovered_without_restarting_it(local, monkeypatc
             monkeypatch.setattr(fake, "on_start", staticmethod(fail_after_db))
         else:
 
-            def fail_registration(*_):
+            def fail_registration(*_, **kwargs):
                 raise sqlite3.OperationalError("injected registration failure")
 
             monkeypatch.setattr(svc._store, "mark_started", fail_registration)
@@ -481,8 +743,13 @@ def test_pending_actual_run_is_recovered_without_restarting_it(local, monkeypatc
         assert response.json()["error"]["code"] == (
             "start_failed" if mode == "initialized-error" else "start_record_failed"
         )
-        assert client.get(f"/starts/{REQ}", headers=OWNER_A).json()["status"] == "pending"
-        assert start(client).json()["error"]["code"] == "start_in_progress"
+        lookup = client.get(f"/starts/{REQ}", headers=OWNER_A).json()
+        if mode == "initialized-error":
+            assert lookup["status"] == "created"
+            assert start(client).status_code == 200
+        else:
+            assert lookup["status"] == "pending"
+            assert start(client).json()["error"]["code"] == "start_in_progress"
         row = svc._store.get_start("alice", REQ)
         run_id = row["run_id"]
         assert fake.cancellations == (

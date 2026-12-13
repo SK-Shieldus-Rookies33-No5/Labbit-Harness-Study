@@ -11,7 +11,6 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
-from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.ui_attachments import NO_ATTACHMENTS, Attachments
 from base_harness.ui_config_files import UiJobApiError
 
@@ -124,6 +123,7 @@ class _StartStore:
                     ("attachment_run_id", "TEXT"),
                     ("attachment_nonce", "TEXT"),
                     ("attachment_cleanup", "TEXT"),
+                    ("expected_run_dir", "TEXT"),
                 ):
                     if name not in cols:
                         conn.execute(f"ALTER TABLE start_requests ADD COLUMN {name} {declaration}")
@@ -137,6 +137,8 @@ class _StartStore:
         job_id: str,
         run_id: str,
         attachments: Attachments | None = None,
+        *,
+        run_dir: Path | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Atomically reserve `(owner, start_request_id)` as `pending` before side effects."""
         now = _now_iso()
@@ -154,8 +156,8 @@ class _StartStore:
                 INSERT INTO start_requests(
                     owner, start_request_id, job_id, status, run_id,
                     reason_code, public_objective, created_at,
-                    attachment_fingerprint, attachment_run_id, attachment_nonce
-                ) VALUES (?, ?, ?, 'pending', ?, NULL, '', ?, ?, ?, ?)
+                    attachment_fingerprint, attachment_run_id, attachment_nonce, expected_run_dir
+                ) VALUES (?, ?, ?, 'pending', ?, NULL, '', ?, ?, ?, ?, ?)
                 """,
                 (
                     owner,
@@ -166,6 +168,7 @@ class _StartStore:
                     fingerprint,
                     run_id if nonce is not None else None,
                     nonce,
+                    str(run_dir) if run_dir is not None else None,
                 ),
             )
             created = conn.execute(
@@ -191,9 +194,10 @@ class _StartStore:
                 """
                 UPDATE start_requests
                    SET status='started', run_id=?, reason_code=NULL, public_objective=?
-                 WHERE owner=? AND start_request_id=? AND status='pending' AND run_id=?
+                 WHERE owner=? AND start_request_id=? AND status='pending' AND run_id=? AND job_id=?
+                   AND (expected_run_dir IS NULL OR expected_run_dir=?)
                 """,
-                (run_id, public_objective, owner, start_request_id, run_id),
+                (run_id, public_objective, owner, start_request_id, run_id, job_id, str(run_dir)),
             )
             if cur.rowcount != 1:
                 raise UiJobApiError(
@@ -201,67 +205,70 @@ class _StartStore:
                     "start_state_changed",
                     "start reservation state changed",
                 )
-            conn.execute(
-                """
-                INSERT INTO run_owners(
-                    run_id, owner, job_id, start_request_id, run_dir,
-                    public_objective, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (run_id, owner, job_id, start_request_id, str(run_dir), public_objective, now),
-            )
+            existing = conn.execute(
+                "SELECT owner, job_id, start_request_id, run_dir, public_objective "
+                "FROM run_owners WHERE run_id=?", (run_id,),
+            ).fetchone()
+            expected = (owner, job_id, start_request_id, str(run_dir), public_objective)
+            if existing is not None and (not reconciled or tuple(existing) != expected):
+                raise UiJobApiError(409, "start_state_changed", "run ownership conflict")
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO run_owners(
+                        run_id, owner, job_id, start_request_id, run_dir,
+                        public_objective, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (run_id, *expected, now),
+                )
             outcome = "reconciled_started" if reconciled else "started"
             _insert_audit(conn, (now, owner, job_id, start_request_id, outcome, run_id, None))
 
-    def mark_denied(self, owner: str, start_request_id: str, job_id: str, reason_code: str) -> None:
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO start_requests(
-                    owner, start_request_id, job_id, status, run_id,
-                    reason_code, public_objective, created_at
-                ) VALUES (?, ?, ?, 'denied', NULL, ?, '', ?)
-                ON CONFLICT(owner, start_request_id) DO UPDATE
-                    SET status='denied', run_id=NULL, reason_code=excluded.reason_code
-                """,
-                (owner, start_request_id, job_id, reason_code, now),
-            )
-            _insert_audit(conn, (now, owner, job_id, start_request_id, "denied", None, reason_code))
+    def mark_denied(
+        self, owner: str, start_request_id: str, job_id: str, reason_code: str, run_id: str,
+    ) -> bool:
+        return self._finish_pending(
+            owner, start_request_id, job_id, reason_code, run_id, "denied", "denied",
+        )
 
     def mark_failed_before_start(
-        self,
-        owner: str,
-        start_request_id: str,
-        job_id: str,
-        reason_code: str,
-        *,
-        cleanup: bool = False,
-        reconciled: bool = False,
-    ) -> None:
-        now = _now_iso()
+        self, owner: str, start_request_id: str, job_id: str, reason_code: str, run_id: str,
+        *, cleanup: bool = False, reconciled: bool = False,
+    ) -> bool:
+        return self._finish_pending(
+            owner, start_request_id, job_id, reason_code, run_id, "failed_before_start",
+            "reconciled_failed" if reconciled else "failed", cleanup=cleanup,
+        )
+
+    def _finish_pending(
+        self, owner: str, start_request_id: str, job_id: str, reason_code: str, run_id: str,
+        status: str, outcome: str, *, cleanup: bool = False,
+    ) -> bool:
         with self._lock, self._connect(write=True) as conn:
-            conn.execute(
+            changed = conn.execute(
                 """
-                INSERT INTO start_requests(
-                    owner, start_request_id, job_id, status, run_id,
-                    reason_code, public_objective, created_at, attachment_cleanup
-                ) VALUES (?, ?, ?, 'failed_before_start', NULL, ?, '', ?, ?)
-                ON CONFLICT(owner, start_request_id) DO UPDATE
-                    SET status='failed_before_start', run_id=NULL, reason_code=excluded.reason_code,
-                        attachment_cleanup=excluded.attachment_cleanup
+                UPDATE start_requests
+                   SET status=?, run_id=NULL, reason_code=?, attachment_cleanup=?
+                 WHERE owner=? AND start_request_id=? AND job_id=? AND status='pending'
+                   AND run_id=? AND NOT EXISTS (SELECT 1 FROM run_owners WHERE run_id=?)
                 """,
-                (owner, start_request_id, job_id, reason_code, now, "pending" if cleanup else None),
+                (status, reason_code, "pending" if cleanup else None, owner, start_request_id,
+                 job_id, run_id, run_id),
             )
-            outcome = "reconciled_failed" if reconciled else "failed"
-            _insert_audit(conn, (now, owner, job_id, start_request_id, outcome, None, reason_code))
+            if changed.rowcount != 1:
+                return False
+            _insert_audit(
+                conn, (_now_iso(), owner, job_id, start_request_id, outcome, None, reason_code)
+            )
+            return True
 
     def set_pending_objective(self, row: dict[str, Any], objective: str) -> None:
         with self._lock, self._connect(write=True) as conn:
             conn.execute(
                 "UPDATE start_requests SET public_objective=? "
-                "WHERE owner=? AND start_request_id=? AND status='pending'",
-                (objective, row["owner"], row["start_request_id"]),
+                "WHERE owner=? AND start_request_id=? AND status='pending' AND run_id=?",
+                (objective, row["owner"], row["start_request_id"], row["run_id"]),
             )
 
     def clear_attachment_cleanup(self, row: dict[str, Any]) -> None:
@@ -280,14 +287,13 @@ class _StartStore:
             ).fetchone()
             return dict(row) if row is not None else None
 
-    def interrupted_attachments(self) -> list[dict[str, Any]]:
+    def interrupted_starts(self) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             return [
                 dict(row)
                 for row in conn.execute(
                     "SELECT * FROM start_requests WHERE attachment_cleanup='pending' "
-                    "OR (status='pending' AND attachment_fingerprint<>?)",
-                    (NO_ATTACHMENTS,),
+                    "OR status='pending'",
                 )
             ]
 
@@ -315,75 +321,6 @@ class _StartStore:
                 (now, owner, "", start_request_id, "abandoned", None, "lookup_confirmed_absent"),
             )
             return None
-
-    def reconcile_pending(self, out_dir: Path) -> None:
-        """Promote or fail any `pending` rows left by an interrupted process."""
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            pending_rows = conn.execute(
-                "SELECT * FROM start_requests WHERE status='pending' AND attachment_fingerprint=?",
-                (NO_ATTACHMENTS,),
-            ).fetchall()
-            for row in pending_rows:
-                run_id = row["run_id"]
-                run_dir = (out_dir / run_id) if run_id else None
-                if run_id and run_dir is not None and (run_dir / RUN_DB_NAME).is_file():
-                    conn.execute(
-                        "UPDATE start_requests SET status='started' "
-                        "WHERE owner=? AND start_request_id=?",
-                        (row["owner"], row["start_request_id"]),
-                    )
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO run_owners(
-                            run_id, owner, job_id, start_request_id, run_dir,
-                            public_objective, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            run_id,
-                            row["owner"],
-                            row["job_id"],
-                            row["start_request_id"],
-                            str(run_dir),
-                            row["public_objective"],
-                            now,
-                        ),
-                    )
-                    _insert_audit(
-                        conn,
-                        (
-                            now,
-                            row["owner"],
-                            row["job_id"],
-                            row["start_request_id"],
-                            "reconciled_started",
-                            run_id,
-                            None,
-                        ),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE start_requests
-                           SET status='failed_before_start', run_id=NULL,
-                               reason_code='interrupted_before_start'
-                         WHERE owner=? AND start_request_id=?
-                        """,
-                        (row["owner"], row["start_request_id"]),
-                    )
-                    _insert_audit(
-                        conn,
-                        (
-                            now,
-                            row["owner"],
-                            row["job_id"],
-                            row["start_request_id"],
-                            "reconciled_failed",
-                            None,
-                            "interrupted_before_start",
-                        ),
-                    )
 
     def record_audit(
         self,
