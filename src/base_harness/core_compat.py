@@ -461,11 +461,17 @@ class ResourceAccess:
 
 
 class AccessLedger:
-    """Assigned resources of one task and the ones its worker actually read."""
+    """One assignment's reads. Ownerless ledgers support standalone document inspection."""
 
     def __init__(
         self, assigned: Mapping[str, str], *, reader_tools: Collection[str] | None = None,
+        run_id: str | None = None, intent_id: str | None = None,
     ) -> None:
+        if run_id is not None or intent_id is not None:
+            _ident(run_id, "run_id", _RESOURCE_ID)
+            _ident(intent_id, "intent_id")
+        self._run_id = run_id
+        self._intent_id = intent_id
         _require(isinstance(assigned, Mapping), "assigned must map resource IDs to text")
         copied: dict[str, str] = {}
         for key, value in assigned.items():
@@ -477,6 +483,21 @@ class AccessLedger:
         self._reader_tools = None if reader_tools is None else frozenset(reader_tools)
         self._accessed: dict[str, str] = {}
         self._log: list[ResourceAccess] = []
+
+    @property
+    def run_id(self) -> str | None:
+        return self._run_id
+
+    @property
+    def intent_id(self) -> str | None:
+        return self._intent_id
+
+    def verify_answer(self, answer: QuestionAnswer, *, run_id: str | None) -> None:
+        _require(
+            run_id is not None and self.run_id == run_id and self.intent_id == answer.intent_id,
+            "access ledger owner does not match the answering run and intent",
+        )
+        self.verify_evidence_access(answer.evidence)
 
     @property
     def assigned(self) -> Mapping[str, str]:
@@ -687,10 +708,21 @@ class QuestionLedger:
     SQLite pair rebuild the same state.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, run_id: str | None = None) -> None:
+        self._run_id = None if run_id is None else _ident(run_id, "run_id", _RESOURCE_ID)
+        self._access_verified = True
         self._questions: dict[str, InvestigationQuestion] = {}
         self._status: dict[str, dict[str, str]] = {}
         self._answers: dict[tuple[str, str], QuestionAnswer] = {}
+
+    @property
+    def run_id(self) -> str | None:
+        return self._run_id
+
+    @property
+    def access_verified(self) -> bool:
+        """False for a structural restore without the answering tasks' read ledgers."""
+        return self._access_verified
 
     # -------------------------------------------------------------- questions
 
@@ -736,7 +768,7 @@ class QuestionLedger:
         )
         key = (answer.question_id, answer.intent_id)
         _require(key not in self._answers, "duplicate answer of one task to one question")
-        access.verify_evidence_access(answer.evidence)
+        access.verify_answer(answer, run_id=self.run_id)
         self._require_consistent_evidence(answer.evidence)
         self._answers[key] = answer
 
@@ -930,6 +962,7 @@ class QuestionLedger:
     @classmethod
     def from_records(
         cls, records: Mapping[str, Any], *, access: Mapping[str, AccessLedger] | None = None,
+        run_id: str | None = None,
     ) -> QuestionLedger:
         """Rebuild a ledger, re-validating every record as if it were new.
 
@@ -939,7 +972,8 @@ class QuestionLedger:
         the ledger itself could have produced (an excluded question has origins, a resolved
         one cites an eligible answer, only resolved cites `by`). When `access` (intent ID ->
         that task's `AccessLedger`) is given, every answer's evidence is verified against it
-        again. Any violation raises `CoreCompatError`.
+        again. Supply the trusted run ID separately because v1 records do not contain it.
+        Any violation raises `CoreCompatError`.
         """
         _require(isinstance(records, Mapping), "records must be a mapping")
         _require(records.get("version") == _RECORD_VERSION, "unknown question record version")
@@ -957,7 +991,8 @@ class QuestionLedger:
             _require(isinstance(value, Mapping) and set(value) == fields, f"invalid {name} record")
             return value
 
-        ledger = cls()
+        ledger = cls(run_id=run_id)
+        ledger._access_verified = access is not None
         try:
             for raw in listed(records["questions"], "questions"):
                 row = row_of(raw, {"id", "ask", "criterion", "origins", "checks"}, "question")
@@ -981,14 +1016,14 @@ class QuestionLedger:
                 key = (answer.question_id, answer.intent_id)
                 _require(key not in ledger._answers, "duplicate answer record")
                 ledger._require_consistent_evidence(evidence)
-                if access is not None and evidence:
+                if access is not None:
                     task_access = access.get(answer.intent_id)
                     _require(
                         isinstance(task_access, AccessLedger),
-                        "no access ledger for a restored answer with evidence",
+                        "no access ledger for a restored answer",
                     )
                     assert task_access is not None
-                    task_access.verify_evidence_access(evidence)
+                    task_access.verify_answer(answer, run_id=ledger.run_id)
                 ledger._answers[key] = answer
             status = records["status"]
             _require(
@@ -1046,11 +1081,18 @@ class QuestionLedger:
                 f"INSERT INTO {_META}(key, value) VALUES (?, ?)",
                 [("version", str(_RECORD_VERSION)), ("records_sha256", digest)],
             )
+            if self.run_id is not None:
+                # Keep v1 answer records and their public digest byte-for-byte compatible.
+                db.executemany(
+                    f"INSERT INTO {_META}(key, value) VALUES (?, ?)",
+                    [("run_id", self.run_id), ("run_sha256", _digest([self.run_id, digest]))],
+                )
         return digest
 
     @classmethod
     def load_sqlite(
         cls, path: str | Path, *, access: Mapping[str, AccessLedger] | None = None,
+        run_id: str | None = None,
     ) -> QuestionLedger:
         """Open `path` read-only and rebuild the ledger through `from_records`, failing closed
         on a digest mismatch. The digest is unkeyed (it detects corruption, not a forger who
@@ -1069,7 +1111,16 @@ class QuestionLedger:
         except ValueError as exc:
             raise CoreCompatError("question records are not JSON") from exc
         _require(meta.get("records_sha256") == _digest(records), "question records digest mismatch")
-        return cls.from_records(records, access=access)
+        if "run_id" in meta or "run_sha256" in meta:
+            saved_run = meta.get("run_id")
+            _require(
+                saved_run is not None
+                and meta.get("run_sha256") == _digest([saved_run, meta["records_sha256"]]),
+                "question ledger run digest mismatch",
+            )
+            _require(run_id is None or run_id == saved_run, "question ledger owner mismatch")
+            run_id = saved_run
+        return cls.from_records(records, access=access, run_id=run_id)
 
 
 # --------------------------------------------------------------------------- axis 5: projection
