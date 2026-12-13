@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import io
@@ -11,6 +12,8 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from functools import partial
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -564,6 +567,11 @@ def contract_traffic_rows(db, run: str, high_water: int) -> list[dict]:
 
 
 def contract_facts(db, run: str, cutoff: int, criteria) -> dict | None:
+    """Public verification uses only the persisted receipts."""
+    return _contract_facts(db, run, cutoff, criteria, proposed=())
+
+
+def _contract_facts(db, run: str, cutoff: int, criteria, *, proposed) -> dict | None:
     """Reconstruct a contract run's closure from host evidence at the settlement cutoff.
 
     Reads the pinned catalog, the single receipt of each contract artifact at or before
@@ -605,12 +613,18 @@ def contract_facts(db, run: str, cutoff: int, criteria) -> dict | None:
     for artifact in CONTRACT_ARTIFACTS:
         # A receipt counts only as settlement would select it: this run's own completed
         # submission at or before the cutoff whose bytes hash to the digest it claims.
+        existing = db.execute(
+            "SELECT seq,origin,claimed,completed,data FROM main.receipts "
+            "WHERE run=? AND seq<=? AND artifact=? AND attempt=?",
+            (run, cutoff, artifact, attempt),
+        )
+        preview = (
+            (seq, origin, claimed, completed, blob)
+            for seq, name, origin, owner, key, claimed, completed, blob in proposed
+            if name == artifact and key == attempt and owner == run and seq <= cutoff
+        )
         valid = [
-            (seq, bytes(blob)) for seq, origin, claimed, completed, blob in db.execute(
-                "SELECT seq,origin,claimed,completed,data FROM main.receipts "
-                "WHERE run=? AND seq<=? AND artifact=? AND attempt=?",
-                (run, cutoff, artifact, attempt),
-            )
+            (seq, bytes(blob)) for seq, origin, claimed, completed, blob in chain(existing, preview)
             if origin == run and completed == 1 and isinstance(blob, bytes) and blob
             and type(claimed) is str and digest(blob) == claimed
         ]
@@ -641,6 +655,9 @@ def contract_facts(db, run: str, cutoff: int, criteria) -> dict | None:
     pinned = dict(db.execute(
         "SELECT seq,traffic_hwm FROM main.contract_snapshots WHERE run=?", (run,)
     ).fetchall())
+    if proposed:
+        mark = contract_traffic_high_water(db, run)
+        pinned.update((row[0], mark) for row in proposed)
     for artifact in CONTRACT_ARTIFACTS:
         # Only receipts whose own pinned mark is the ledger's mark support the closure; an
         # identical retry received after more traffic (a later mark) is not that snapshot.
@@ -1901,6 +1918,73 @@ def settled_objective_outcome(status, assessment, stop_reason):
     )
 
 
+def _decision_chain(db, run):
+    """Validate every edge from the current decision to the one pinned base."""
+    row = db.execute(
+        "SELECT criteria,criteria_hash,version,cutoff,current FROM runs WHERE run=?", (run,)
+    ).fetchone()
+    if row is None:
+        return {}
+    frozen, criteria_hash, version, cutoff, current = row
+    if (version != VERSION or not isinstance(frozen, str)
+            or digest(frozen.encode()) != criteria_hash):
+        raise IntegrityError("invalid pinned settlement criteria or evaluator")
+    chain = {}
+    key = current
+    try:
+        while key is not None:
+            if not key or key in chain or type(cutoff) is not int or cutoff < 0:
+                raise IntegrityError("invalid settlement pointer")
+            record = db.execute(
+                "SELECT parent,body FROM decisions WHERE run=? AND id=?", (run, key)
+            ).fetchone()
+            if record is None:
+                raise IntegrityError("missing settlement decision")
+            parent, raw = record
+            body = json.loads(raw, object_pairs_hook=_unique_fields)
+            if (
+                body["id"] != key or body["run"] != run or body["version"] != version
+                or body["criteria_hash"] != criteria_hash or type(body["cutoff"]) is not int
+                or body["cutoff"] != cutoff or body.get("parent", "") != parent
+                or body["objective_outcome"] != settled_objective_outcome(
+                    body["status"], body["assessment"], body["stop_reason"]
+                )
+            ):
+                raise IntegrityError("settlement body does not match pinned run")
+            expected = (
+                identity([run, parent, version, body["reason"], body["assessment"]])
+                if parent else identity([run, criteria_hash, cutoff, version])
+            )
+            if key != expected:
+                raise IntegrityError("invalid settlement decision id")
+            if chain:
+                child = chain[next(reversed(chain))]
+                inherited = {**body, **{k: child[k] for k in (
+                    "parent", "id", "reason", "assessment", "objective_outcome",
+                )}}
+                if canonical(inherited) != canonical(child):
+                    raise IntegrityError("correction changed inherited settlement facts")
+            chain[key] = body
+            key = parent or None
+        count, = db.execute("SELECT count(*) FROM decisions WHERE run=?", (run,)).fetchone()
+        if len(chain) != count or (current is None) != (cutoff is None):
+            raise IntegrityError("disconnected settlement chain")
+        if _has_table(db, "archive"):
+            report = db.execute(
+                "SELECT head,json FROM archive LEFT JOIN public_reports ON revision=head "
+                "WHERE run=? AND head IS NOT NULL", (run,),
+            ).fetchone()
+            if report:
+                doc = json.loads(report[1], object_pairs_hook=_unique_fields)
+                if not current or doc["run_id"] != run or doc["settlement"]["id"] != current:
+                    raise IntegrityError("report and settlement heads disagree")
+    except IntegrityError:
+        raise
+    except (TypeError, ValueError, KeyError, RecursionError) as exc:
+        raise IntegrityError("invalid settlement chain") from exc
+    return chain
+
+
 class SettlementStore:
     """One SQLite transaction serializes receipt, cutoff, publication and pointer changes."""
 
@@ -1967,6 +2051,12 @@ class SettlementStore:
                     raise IntegrityError("run contract catalog differs")
 
     def receive(self, run, artifact, *, origin, attempt, sha256, completed, data: bytes):
+        """External deliveries always retain their own audit row, including late retries."""
+        return self._receive(run, artifact, origin=origin, attempt=attempt, sha256=sha256,
+                             completed=completed, data=data, engine=False)
+
+    def _receive(self, run, artifact, *, origin, attempt, sha256, completed, data,
+                 engine=True, proposed=None, reserved_seq=None):
         if type(data) is not bytes or type(completed) is not bool:
             raise ValueError("receipt needs immutable bytes and explicit completion")
         if not all(isinstance(s, str) for s in (artifact, origin, attempt, sha256)):
@@ -1977,6 +2067,28 @@ class SettlementStore:
             row = db.execute("SELECT cutoff,criteria FROM runs WHERE run=?", (run,)).fetchone()
             if row is None:
                 raise KeyError(run)
+            if engine:
+                prior = db.execute(
+                    "SELECT seq,claimed,data FROM receipts WHERE run=? AND artifact=? "
+                    "AND attempt=? AND origin=? AND completed=1 AND disposition='accepted'",
+                    (run, artifact, attempt, run),
+                ).fetchall()
+                if prior:
+                    if any(h != sha256 or (blob and blob != data) for _, h, blob in prior):
+                        raise IntegrityError("divergent engine receipt")
+                    return prior[0][0], "accepted"
+                if row[0] is not None:
+                    raise IntegrityError("new engine receipt after settlement")
+            pending_cutoff = 0
+            if _has_table(db, "pending_finalization"):
+                pending = db.execute(
+                    "SELECT cutoff FROM pending_finalization WHERE run=?", (run,),
+                ).fetchone()
+                if pending:
+                    if engine:
+                        raise IntegrityError("finalization already prepared")
+                    pending_cutoff = pending[0]
+                    row = (pending_cutoff, row[1])
             disposition = "accepted" if row[0] is None else "late_receipt"
             # The shared file is public. Keep audit metadata but never archive arbitrary
             # rejected bytes, wrong-run inputs, transcripts or a credential-bearing CSV.
@@ -2038,8 +2150,16 @@ class SettlementStore:
             (seq,) = db.execute(
                 "SELECT coalesce(max(seq),0)+1 FROM receipts WHERE run=?", (run,)
             ).fetchone()
+            if proposed is not None:
+                seq += len(proposed)
+            if reserved_seq is not None:
+                seq = reserved_seq
+            seq = max(seq, pending_cutoff + 1)
             if seq > 4096:
                 raise ValueError("run receipt limit reached")
+            if proposed is not None:
+                proposed.append((seq, artifact, origin, run, attempt, sha256, completed, data))
+                return seq, disposition
             db.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?)",
                 (seq, run, artifact, origin, attempt, sha256, completed, data, disposition),
@@ -2054,7 +2174,7 @@ class SettlementStore:
 
     def collect_outputs(
         self, run, criteria, workers, snapshots, coverage=None, contract=None,
-        evidence_membership=None,
+        evidence_membership=None, *, proposed=None,
     ):
         """Only explicitly declared public producers; never read a worker path or model log.
 
@@ -2065,6 +2185,21 @@ class SettlementStore:
         `coverage` maps a coverage artifact to `(scope_hash, rows)` as computed by the engine.
         A coverage_ledger rule without an entry gets no receipt. `contract` maps a contract
         artifact to `(catalog_sha256, rows)` from the host evaluator, with the same rule."""
+        from base_harness.run_db import publication
+
+        with publication(self.path), self._tx() as db:
+            _decision_chain(db, run)
+            frozen = db.execute("SELECT criteria FROM runs WHERE run=?", (run,)).fetchone()
+            if frozen != (canonical(asdict(criteria)),):
+                raise IntegrityError("engine criteria mismatch")
+            self._collect(
+                run, criteria, workers, snapshots, coverage, contract, evidence_membership,
+                partial(self._receive, proposed=proposed),
+            )
+
+    @staticmethod
+    def _collect(run, criteria, workers, snapshots, coverage, contract, evidence_membership,
+                 receive):
         coverage = dict(coverage or {})
         declared = {r.artifact for r in criteria.rules if r.producer == COVERAGE_PRODUCER}
         if not set(coverage) <= declared:
@@ -2081,7 +2216,7 @@ class SettlementStore:
                     if art is None or art.result.stop_reason.value != "completed":
                         continue
                     data = art.result.final_text.encode()
-                    self.receive(
+                    receive(
                         run,
                         rule.artifact,
                         origin=run,
@@ -2101,7 +2236,7 @@ class SettlementStore:
                 for sid in sorted(members):
                     writer.writerow([sid])
                 data = out.getvalue().encode()
-                self.receive(
+                receive(
                     run,
                     rule.artifact,
                     origin=run,
@@ -2116,7 +2251,7 @@ class SettlementStore:
                 writer.writerow(rule.columns)
                 writer.writerows(verified_xss_rows(run, workers, snapshots))
                 data = out.getvalue().encode()
-                self.receive(
+                receive(
                     run,
                     rule.artifact,
                     origin=run,
@@ -2131,7 +2266,7 @@ class SettlementStore:
                 writer.writerow(rule.columns)
                 writer.writerows(verified_file_download_rows(run, workers, snapshots))
                 data = out.getvalue().encode()
-                self.receive(
+                receive(
                     run, rule.artifact, origin=run, attempt="verifier", sha256=digest(data),
                     completed=True, data=data,
                 )
@@ -2144,7 +2279,7 @@ class SettlementStore:
                 data = out.getvalue().encode()
                 # The attempt names the scope the engine applied; a ledger computed for another
                 # scope than the pinned one is refused by the rule's declared attempt.
-                self.receive(
+                receive(
                     run, rule.artifact, origin=run, attempt=f"scope:{scope_hash}",
                     sha256=digest(data), completed=True, data=data,
                 )
@@ -2157,11 +2292,141 @@ class SettlementStore:
                 data = out.getvalue().encode()
                 # The attempt names the catalog the evaluator graded; another catalog's ledger
                 # is refused by the rule's declared attempt.
-                self.receive(
+                receive(
                     run, rule.artifact, origin=run,
                     attempt=contract_catalog_attempt(catalog_hash),
                     sha256=digest(data), completed=True, data=data,
                 )
+
+    @contextmanager
+    def prepare_finalization(self, run, inputs):
+        """Render once, then freeze only the already public projection for crash replay.
+
+        Receipt filtering and evaluation run against proposed rows in memory. Render the
+        public report inside a savepoint to retain the hook's exact bytes without advancing
+        the head. The short-lived table disappears atomically with publication.
+        """
+        from base_harness.run_db import RunDB, publication
+
+        with publication(self.path), self._tx() as db:
+            if _decision_chain(db, run) or _has_table(db, "pending_finalization"):
+                raise IntegrityError("finalization already started")
+            archive = _has_table(db, "archive")
+            if archive:
+                RunDB.identity(db, run)
+            previous, = db.execute(
+                "SELECT coalesce(max(seq),0) FROM receipts WHERE run=?", (run,),
+            ).fetchone()
+            pending = {
+                "run": run, "inputs": inputs, "previous": previous, "proposed": [],
+                "traffic": contract_traffic_high_water(db, run),
+            }
+            db.execute("SAVEPOINT preview")
+            yield pending
+            receipts = [
+                [seq, artifact, attempt, claimed, base64.b64encode(data).decode()]
+                for seq, artifact, _, _, attempt, claimed, _, data in pending.pop("proposed")
+            ]
+            report = None
+            if archive:
+                report = db.execute(
+                    "SELECT meta,json,markdown FROM public_reports JOIN archive "
+                    "ON revision=head WHERE run=?", (run,),
+                ).fetchone()
+                pending["event_seq"], = db.execute(
+                    "SELECT coalesce(max(seq),0) FROM public_events"
+                ).fetchone()
+            db.execute("ROLLBACK TO preview")
+            db.execute("RELEASE preview")
+            pending["receipts"] = receipts
+            if report:
+                doc = json.loads(report[1], object_pairs_hook=_unique_fields)
+                if (doc.get("run_id") != run
+                        or (doc.get("settlement") or {}).get("id") != pending["decision"]["id"]):
+                    raise IntegrityError("prepared report does not match settlement")
+                pending["report"] = [report[0], digest(report[1]), digest(report[2])]
+            cutoff = pending["decision"]["cutoff"]
+            if cutoff != previous + len(receipts):
+                raise IntegrityError("unexpected finalization cutoff")
+            db.execute(
+                "CREATE TABLE pending_finalization(run TEXT PRIMARY KEY, id TEXT, cutoff INTEGER,"
+                " body TEXT, doc BLOB, markdown BLOB)"
+            )
+            db.execute(
+                "INSERT INTO pending_finalization VALUES(?,?,?,?,?,?)",
+                (run, identity(pending), cutoff, canonical(pending),
+                 report[1] if report else None, report[2] if report else None),
+            )
+
+    def resume_finalization(self, run, *, emit=None):
+        """Finish an interrupted prepared batch without a planner, workers or report hook."""
+        from base_harness.run_db import RunDB, publication
+
+        with publication(self.path), self._tx() as db:
+            chain = _decision_chain(db, run)
+            if not _has_table(db, "pending_finalization"):
+                if chain:
+                    return next(iter(chain.values()))
+                raise IntegrityError("no prepared finalization")
+            row = db.execute(
+                "SELECT id,cutoff,body,doc,markdown FROM pending_finalization WHERE run=?", (run,),
+            ).fetchone()
+            if chain or row is None:
+                raise IntegrityError("unexpected finalization owner")
+            key, cutoff, raw, doc, markdown = row
+            try:
+                batch = json.loads(raw, object_pairs_hook=_unique_fields)
+                if (identity(batch) != key or batch["run"] != run
+                        or batch["decision"]["cutoff"] != cutoff
+                        or batch["traffic"] != contract_traffic_high_water(db, run)):
+                    raise IntegrityError("finalization input mismatch")
+                if "report" in batch:
+                    meta, doc_hash, md_hash = batch["report"]
+                    if digest(doc) != doc_hash or digest(markdown) != md_hash:
+                        raise IntegrityError("finalization report mismatch")
+            except (TypeError, ValueError, KeyError, RecursionError) as exc:
+                raise IntegrityError("invalid prepared finalization") from exc
+            archive = RunDB(self.path)
+            if "event_seq" in batch:
+                archive.identity(db, run)
+                last, = db.execute("SELECT coalesce(max(seq),0) FROM public_events").fetchone()
+                if batch["event_seq"] != last:
+                    raise IntegrityError("finalization event mismatch")
+            # No other writer can see the table disappear until the terminal event commits.
+            db.execute("DROP TABLE pending_finalization")
+            events = batch["events"]
+
+            def deliver(event):
+                if emit is not None:
+                    emit(event)
+                elif "event_seq" in batch:
+                    archive.append_events([event])
+
+            for event in events[:-1]:
+                deliver(event)
+            for expected, receipt in enumerate(batch["receipts"], start=batch["previous"] + 1):
+                seq, artifact, attempt, claimed, encoded = receipt
+                if seq != expected or seq > cutoff:
+                    raise IntegrityError("invalid prepared receipt sequence")
+                data = base64.b64decode(encoded, validate=True)
+                if db.execute(
+                    "SELECT 1 FROM receipts WHERE run=? AND seq=?", (run, seq),
+                ).fetchone():
+                    raise IntegrityError("occupied engine receipt slot")
+                actual, _ = self._receive(
+                    run, artifact, origin=run, attempt=attempt, sha256=claimed,
+                    completed=True, data=data, reserved_seq=seq,
+                )
+                if actual != seq:
+                    raise IntegrityError("unexpected receipt sequence")
+            decision = self.settle(run, **batch["inputs"])
+            if canonical(decision) != canonical(batch["decision"]):
+                raise IntegrityError("prepared settlement differs")
+            if "report" in batch:
+                metadata = json.loads(meta)
+                archive.publish(run, metadata["revision"], metadata, doc, markdown, previous=None)
+            deliver(events[-1])
+            return decision
 
     def settle(
         self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=(),
@@ -2191,11 +2456,27 @@ class SettlementStore:
         does not apply it, only when the assessment is complete. `contract_unfinished`,
         `contract_planner_claim` and `contract_counts` are the engine's values, checked against
         that reconstruction (a mismatch raises); they never replace it."""
+        return self._settle(
+            run, status, stop_reason, unfinished=unfinished, planner_outcome=planner_outcome,
+            coverage_unfinished=coverage_unfinished, coverage_counts=coverage_counts,
+            file_download_unfinished=file_download_unfinished,
+            contract_unfinished=contract_unfinished, contract_planner_claim=contract_planner_claim,
+            contract_counts=contract_counts, _proposed=None,
+        )
+
+    def _settle(
+        self, run, status, stop_reason, *, _proposed, unfinished=(), coverage_unfinished=(),
+        file_download_unfinished=(), planner_outcome=None, coverage_counts=None,
+        contract_unfinished=None, contract_planner_claim=None, contract_counts=None,
+    ):
         if planner_outcome not in (None, "achieved", "incomplete"):
             raise ValueError("planner_outcome must be achieved, incomplete or None")
         if status not in ("completed", "cancelled", "failed"):
             raise ValueError("terminal status required")
         with self._tx() as db:
+            chain = _decision_chain(db, run)
+            if _has_table(db, "pending_finalization"):
+                raise IntegrityError("resume prepared finalization first")
             frozen, criteria_hash, version, cutoff = db.execute(
                 "SELECT criteria,criteria_hash,version,cutoff FROM runs WHERE run=?", (run,)
             ).fetchone()
@@ -2203,10 +2484,13 @@ class SettlementStore:
                 raise IntegrityError("unsupported pinned evaluator")
             if cutoff is None:
                 cutoff = db.execute(
-                    "SELECT coalesce(max(seq),0) FROM receipts WHERE run=?", (run,)
+                    "SELECT coalesce(max(seq),0) FROM receipts WHERE run=? "
+                    "AND disposition='accepted'", (run,)
                 ).fetchone()[0]
             if digest(frozen.encode()) != criteria_hash:
                 raise IntegrityError("pinned criteria hash mismatch")
+            if _proposed is not None:
+                cutoff += len(_proposed)
             key = identity([run, criteria_hash, cutoff, version])
             rows = db.execute(
                 "SELECT seq,artifact,origin,run,attempt,claimed,completed,data FROM receipts "
@@ -2214,7 +2498,7 @@ class SettlementStore:
                 (run, cutoff),
             )
             criteria = Criteria.parse(json.loads(frozen))
-            body = evaluate(criteria, rows)
+            body = evaluate(criteria, rows if not _proposed else [*rows, *_proposed])
             ledger = [r for r in criteria.rules if r.producer == COVERAGE_PRODUCER]
             if coverage_counts is not None and not ledger:
                 raise ValueError("coverage_counts requires a coverage_ledger criterion")
@@ -2243,7 +2527,7 @@ class SettlementStore:
                 raise ValueError("contract_planner_claim must be binding or advisory")
             planner_claim = "binding"
             if contract:
-                facts = contract_facts(db, run, cutoff, criteria)
+                facts = _contract_facts(db, run, cutoff, criteria, proposed=_proposed or ())
                 if facts["planner_claim"] is not None:
                     planner_claim = facts["planner_claim"]
                     if contract_planner_claim not in (None, planner_claim):
@@ -2313,19 +2597,19 @@ class SettlementStore:
                 stop_reason=stop_reason,
                 objective_outcome=outcome,
             )
+            if _proposed is not None:
+                return body
             encoded = canonical(body)
             old = db.execute("SELECT body FROM decisions WHERE id=?", (key,)).fetchone()
             if old is None:
                 db.execute("INSERT INTO decisions VALUES(?,?,?,?)", (key, run, "", encoded))
                 db.execute("UPDATE runs SET cutoff=?,current=? WHERE run=?", (cutoff, key, run))
+            elif key not in chain:
+                raise IntegrityError("settlement id belongs to another run")
             elif old[0] != encoded:
                 db.execute("INSERT INTO alerts VALUES(?,?,?)", (run, key, "divergent settlement"))
             else:
-                current = db.execute(
-                    "SELECT body FROM decisions WHERE id=(SELECT current FROM runs WHERE run=?)",
-                    (run,),
-                ).fetchone()
-                return json.loads(current[0])
+                return next(iter(chain.values()))
         if old:
             raise IntegrityError("divergent settlement; original preserved")
         return body
@@ -2337,12 +2621,10 @@ class SettlementStore:
         from base_harness.run_db import RunDB
 
         with RunDB(self.path).connect() as db:
-            row = db.execute(
-                "SELECT body FROM decisions WHERE run=? AND id=coalesce(?,"
-                "(SELECT current FROM runs WHERE run=?))",
-                (run, decision, run),
-            ).fetchone()
-            return json.loads(row[0]) if row else None
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            chain = _decision_chain(db, run)
+            return chain.get(decision) if decision is not None else next(iter(chain.values()), None)
 
     def open_receipt(self, run, seq):
         with self._reader() as db:
@@ -2384,17 +2666,13 @@ class SettlementStore:
             raise ValueError("correction reason exceeds limit")
         key = identity([run, parent, VERSION, reason, assessment])
         with self._tx() as db:
-            (current,) = db.execute("SELECT current FROM runs WHERE run=?", (run,)).fetchone()
-            prior = db.execute(
-                "SELECT body FROM decisions WHERE run=? AND id=?", (run, key)
-            ).fetchone()
-            if prior:
-                return {"decision": json.loads(prior[0]), "current": current, "conflict": False}
+            chain = _decision_chain(db, run)
+            current = next(iter(chain), None)
+            if key in chain:
+                return {"decision": chain[key], "current": current, "conflict": False}
             if current != parent or not parent:
                 return {"decision": None, "current": current, "conflict": True}
-            body = json.loads(
-                db.execute("SELECT body FROM decisions WHERE id=?", (parent,)).fetchone()[0]
-            )
+            body = chain[parent]
             if assessment == "complete" and body.get("unfinished"):
                 raise ValueError("cannot mark unfinished mandatory work complete")
             if assessment == "complete" and unverified_guarded_rules(

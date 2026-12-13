@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from base_harness.private_files import PathUntrusted, PinnedRunDir, copy_from, file_signature
-from base_harness.run_checkpoint import JOURNAL_NAME, STORE_NAME
+from base_harness.run_checkpoint import JOURNAL_NAME, PROOF_NAME, PROOF_RECORD, STORE_NAME
 from base_harness.run_db import NAME as ARCHIVE_NAME
 from base_harness.types import ObjectiveSpec
 
 from .checkpoint import (
+    RUN_NOTES,
     Binding,
     RecoveryRefused,
     RestoredParticipant,
@@ -33,7 +34,7 @@ from .checkpoint import (
 ARCHIVE_SIDECARS = (f"{ARCHIVE_NAME}-wal", f"{ARCHIVE_NAME}-shm")
 ARCHIVE_JOURNAL = f"{ARCHIVE_NAME}-journal"
 RUN_FILES = (ARCHIVE_NAME, *ARCHIVE_SIDECARS, ARCHIVE_JOURNAL)
-PRIVATE_FILES = (STORE_NAME, JOURNAL_NAME)
+PRIVATE_FILES = (STORE_NAME, JOURNAL_NAME, PROOF_NAME)
 
 # Test seam (AT-29): every sqlite3.connect this module makes, as (target, uri) pairs.
 connections: list[tuple[str, bool]] = []
@@ -74,7 +75,7 @@ def _connect(target: str, *, uri: bool = False) -> sqlite3.Connection:
 def binding_check(binding: Binding) -> Any:
     """Rows 15 to 17 against what the entry point rebuilt."""
 
-    def check(meta: Mapping[str, Any], _states: Mapping[str, RestoredParticipant]) -> None:
+    def check(meta: Mapping[str, Any], states: Mapping[str, RestoredParticipant]) -> None:
         if not binding.effective_sha256:
             # The entry point could not rebuild the run (rows 15 and 16 cannot be evaluated).
             raise RecoveryRefused("recovery_config_unavailable", binding.config_error)
@@ -91,6 +92,8 @@ def binding_check(binding: Binding) -> Any:
             or meta["capability_digest"] != binding.capability_digest
         ):
             raise RecoveryRefused("checkpoint_compat_mismatch")
+        if binding.spec.run_notes != (RUN_NOTES in states):
+            raise RecoveryRefused("checkpoint_corrupt", "run notes")
         if binding.config_error:
             raise RecoveryRefused("recovery_config_unavailable", binding.config_error)
 
@@ -107,9 +110,14 @@ def preflight(pinned: PinnedRunDir, run_id: str, binding: Binding) -> tuple[Resu
     with ExitStack() as stack:
         scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="bh-recovery-")))
         store_db: sqlite3.Connection | None = None
+        proof = None
         if pinned.private_fd >= 0 and before.private[STORE_NAME] is not None:
             try:
-                for name in PRIVATE_FILES:
+                if before.private[PROOF_NAME] is not None:
+                    if pinned.check_file(PROOF_NAME).st_size != PROOF_RECORD.size:
+                        raise RecoveryRefused("checkpoint_closed", "late_secret")
+                    proof = pinned.read_bytes(PROOF_NAME)
+                for name in (STORE_NAME, JOURNAL_NAME):
                     if before.private[name] is not None:
                         copy_from(pinned.private_fd, name, scratch / name)
             except (PathUntrusted, OSError) as exc:
@@ -125,9 +133,10 @@ def preflight(pinned: PinnedRunDir, run_id: str, binding: Binding) -> tuple[Resu
         try:
             plan = validate_recovery(
                 run_id=run_id, archive=archive, store=store_db,
-                binding_check=binding_check(binding),
+                binding_check=binding_check(binding), proof=proof,
             )
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError, OverflowError,
+                AttributeError, RecursionError) as exc:
             raise RecoveryRefused("checkpoint_corrupt", "snapshot") from exc
     return plan, before
 
