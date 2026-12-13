@@ -248,13 +248,29 @@ def bola_case_tools(
             finding = evaluate_case(records, args, auth_store)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
             return ToolOutput("Invalid stored case evidence", is_error=True)
+        # BUG-30: in attested read mode two login contexts whose identity the host published as
+        # two different principals are known to be two users (the basis `_attested_read`
+        # uses). Only the operator roster stays missing, so the REVIEW must not tell the planner
+        # to establish distinct users again (run 8edbb858 retried one route for nine rounds).
+        host_distinct = (
+            relation == "unverified" and read_attestation and args["operation"] == "read"
+            and _host_principals_distinct(
+                auth_store, args["owner_context_id"], args["requester_context_id"]
+            )
+        )
         if relation == "unverified" and finding.reason_code == "AUTHORIZATION_UNKNOWN":
             finding = replace(
                 finding,
                 reason_code="AUTHENTICATION_UNVERIFIED",
-                rationale="서로 다른 등록 자격 증명이 실제로 서로 다른 사용자인지 확인할 수 없음",
+                rationale=(
+                    HOST_DISTINCT_RATIONALE if host_distinct
+                    else "서로 다른 등록 자격 증명이 실제로 서로 다른 사용자인지 확인할 수 없음"
+                ),
                 missing_evidence=(
-                    "두 등록 인증 문맥의 신뢰된 사용자 식별 근거",
+                    (
+                        "운영자 계정 명부와 대조한 두 인증 문맥의 사용자 식별 근거"
+                        if host_distinct else "두 등록 인증 문맥의 신뢰된 사용자 식별 근거"
+                    ),
                     *finding.missing_evidence,
                 ),
             )
@@ -368,7 +384,10 @@ def bola_case_tools(
                 )
         if args["operation"] == "read" and finding.verdict is Verdict.REVIEW:
             hints = tuple(
-                hint for hint in _read_case_hints(records, args)
+                hint for hint in (
+                    *_read_case_hints(records, args),
+                    *_retry_hints(finding, records, host_distinct=host_distinct),
+                )
                 if hint not in finding.next_checks
             )
             if hints:
@@ -806,6 +825,81 @@ _ATTESTATION_NEXT_CHECKS = {
         "문맥으로 세 요청을 새로 보낸다"
     ),
 }
+# BUG-30: `not_attested` reasons the target's own answers decided. Sending the same three
+# requests again under the same two accounts, logging in again or re-verifying the same
+# transactions cannot change them, so the REVIEW says so instead of inviting a retry loop.
+# Every other reason names something the worker can still supply (a control, a publication,
+# fresh requests under the current credential, other arguments). SUSPECTED_UNCONFIRMED is
+# terminal only for a 2xx cross answer without the owner's object: a 401 may be an expired
+# requester token and another status a transient failure, which fresh requests can change.
+TERMINAL_ATTESTATION_REASONS = frozenset({
+    "AUTHORIZED_ACCESS",
+    "CHAIN_DISAGREES",
+    "CONFLICTING",
+    "OWNER_VIEW_NOT_CORROBORATED",
+    "PUBLIC_OR_SHARED_RESOURCE",
+    "SUSPECTED_UNCONFIRMED",
+})
+HOST_DISTINCT_RATIONALE = (
+    "두 인증 문맥은 호스트가 게시한 신원으로 서로 다른 사용자임이 확인됐지만 운영자 계정 "
+    "명부와 대조되지 않아 공개 판정은 검토로 둠"
+)
+HOST_DISTINCT_HINT = (
+    "두 인증 문맥이 서로 다른 사용자라는 것은 호스트가 게시한 신원으로 이미 확인됐다. 다시 "
+    "로그인하거나 신원을 다시 게시해도 이 검토 사유는 바뀌지 않으므로 그렇게 하지 말고, "
+    "read_attestation 사유가 요구하는 것만 보완한다"
+)
+TERMINAL_RETRY_HINT = (
+    "read_attestation 사유 {reason}는 대상의 응답 자체가 정한 결론이다. 같은 두 계정으로 "
+    "같은 요청을 다시 보내거나, 다시 로그인·게시하거나, 같은 거래로 다시 검증해도 결과는 "
+    "같으므로 이 경로를 재시도하지 말고 이 사유의 REVIEW로 보고한 뒤 다른 후보로 넘어간다"
+)
+
+
+def _host_principals_distinct(auth_store: AuthContextStore, left: str, right: str) -> bool:
+    """Whether both contexts carry a host-published principal and the two differ."""
+    try:
+        principals = (
+            auth_store.host_verified_principal(left), auth_store.host_verified_principal(right),
+        )
+    except AuthContextError:
+        return False
+    return all(principals) and principals[0] != principals[1]
+
+
+def _cross_status(records: list[dict]) -> int | None:
+    try:
+        status = records[2]["response"]["status"]
+    except (IndexError, KeyError, TypeError):
+        return None
+    return status if type(status) is int else None
+
+
+def _retry_hints(
+    finding: Finding, records: list[dict], *, host_distinct: bool,
+) -> tuple[str, ...]:
+    """BUG-30 next checks of a read REVIEW: whether a retry can change it at all.
+
+    Hints only: never a verdict, reason code or attestation change. The reason is a host
+    enum value, never model text."""
+    hints: list[str] = []
+    attestation = (finding.collection or {}).get(READ_ATTESTATION_KEY)
+    reason = attestation.get("reason") if isinstance(attestation, dict) else None
+    if host_distinct and reason != "PRINCIPAL_UNVERIFIED":
+        hints.append(HOST_DISTINCT_HINT)
+    status = _cross_status(records)
+    if (
+        isinstance(attestation, dict) and attestation.get("status") == "not_attested"
+        and reason in TERMINAL_ATTESTATION_REASONS
+        and (
+            reason != "SUSPECTED_UNCONFIRMED"
+            or (status is not None and 200 <= status < 300)
+        )
+    ):
+        hints.append(TERMINAL_RETRY_HINT.format(reason=reason))
+    return tuple(hints)
+
+
 OWNERSHIP_INVENTORY = "operator_inventory"
 OWNERSHIP_BASELINES = "disjoint_authenticated_baselines"
 
