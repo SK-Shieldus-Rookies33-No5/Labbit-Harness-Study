@@ -35,11 +35,7 @@ from base_harness.tools.builtin.common.auth_handoff import (
     ensure_account_context,
 )
 from base_harness.tools.builtin.oracle.adapter import artifact_directory
-from base_harness.tools.transactions import (
-    REFERENCE_SOURCE,
-    RunInputHistory,
-    TransactionStore,
-)
+from base_harness.tools.transactions import RunInputHistory, TransactionStore
 from base_harness.types import (
     CompactionPolicy,
     EvidenceRef,
@@ -226,47 +222,30 @@ def _in_worker_scope(store: TransactionStore, worker_run_id: str, url: str) -> b
     return allowed is True
 
 
+_ORIGIN_KEY = _secrets.token_bytes(32)
+
+
+def _origin_token(origin: str) -> str:
+    # Even a canonical hostname may contain a credential in a subdomain.
+    return hashlib.blake2b(origin.encode(), key=_ORIGIN_KEY, digest_size=32).hexdigest()
+
+
 def summarize_retired_request(request: Any, captured: bool) -> tuple[str, RetiredInput]:
     """The `TransactionStore` retired-input summarizer of this tool (M3): the request's
-    canonical origin ("" when it has none, which matches every origin) and its
+    keyed canonical-origin token ("" when unknown, which matches every origin) and its
     `RetiredInput`. Registered by `passive_http_verify_tool`."""
-    if not isinstance(request, Mapping):
+    origin = _input_origin(request)
+    if not origin:
         return "", RetiredInput(False)
-    url = request.get("url")
+    return _origin_token(origin), retired_input(request, captured=captured)
+
+
+def _input_origin(request: Any) -> str:
+    url = request.get("url") if isinstance(request, Mapping) else None
     try:
-        origin = canonical_http_origin(url) if isinstance(url, str) else ""
+        return canonical_http_origin(url) if isinstance(url, str) else ""
     except ValueError:
-        origin = ""
-    return origin, retired_input(request, captured=captured)
-
-
-def _sink_accounted(store: TransactionStore, history: RunInputHistory) -> bool:
-    """Whether every durable capture row of the run belongs to a live worker of the run or to
-    a worker whose inputs `discard` kept (M3). A row of any other worker has an unknown
-    origin, so the whole run is incomplete. Without a countable sink only a run with a single
-    capturing worker can be shown complete (the rows cannot be reconciled)."""
-    sink = store.durable_sink
-    if sink is None:
-        return True
-    count = getattr(sink, "count", None)
-    if not callable(count):
-        return not history.multiple and not history.retired
-    parent = history.parent_run_id
-    if any(retired.rows is None for retired in history.retired.values()):
-        return False
-
-    def captures(**scope: Any) -> int:
-        return count(run_id=parent, **scope) - count(
-            run_id=parent, source=REFERENCE_SOURCE, **scope,
-        )
-
-    try:
-        total = captures()
-        covered = sum(captures(worker_run_id=worker) for worker in history.workers)
-    except Exception:  # any sink failure only makes the history incomplete (fail closed)
-        return False
-    covered += sum(retired.rows or 0 for retired in history.retired.values())
-    return type(total) is int and total == covered
+        return ""
 
 
 def run_requests(
@@ -286,25 +265,23 @@ def run_requests(
     complete = (
         not history.untracked
         and all(retired.summaries is not None for retired in history.retired.values())
-        and _sink_accounted(store, history)
+        and history.sink_accounted
     )
     requests = []
     for record in history.records:
         request = record.get("request") if isinstance(record, Mapping) else None
-        url = request.get("url") if isinstance(request, Mapping) else None
-        try:
-            same = isinstance(url, str) and canonical_http_origin(url) == origin
-        except ValueError:
-            same = False
-        if same:
+        request_origin = _input_origin(request)
+        if not request_origin:
+            complete = False
+        elif request_origin == origin:
             requests.append(request)
-    retired: list[RetiredInput] = []
-    for worker in history.retired.values():
-        for request_origin, summary in worker.summaries or ():
-            if request_origin in (origin, ""):
-                retired.append(
-                    summary if isinstance(summary, RetiredInput) else RetiredInput(False)
-                )
+    origin_token = _origin_token(origin)
+    summaries = (worker.summaries or () for worker in history.retired.values())
+    retired = [
+        item if isinstance(item, RetiredInput) else RetiredInput(False)
+        for group in (history.partial, *summaries)
+        for token, item in group if token in (origin_token, "")
+    ]
     return requests, complete, retired
 
 

@@ -31,6 +31,7 @@ from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -840,7 +841,7 @@ SPRING_400 = {"status": 400, "error": "Bad Request", "trace": [JAVA_TRACE]}
 
 def _store_request(
     kit: Kit, call_id: str, url: str, text: str, *, truncated: bool = False,
-    content_type: str = "application/json", worker: str = WRITER,
+    content_type: str = "application/json", worker: str = WRITER, provenance="raw",
 ) -> None:
     """A raw POST a worker of the run captured; `truncated` keeps only a prefix."""
     kit.bind(worker)
@@ -855,7 +856,7 @@ def _store_request(
         "response": {"status": 200, "headers": [], "body": {
             "state": "captured", "text": "{}", "truncated": False}},
         "execution": {"error": None, "timeout": False, "redirects": []},
-    })
+    }, secret_capture_provenance=provenance)
 
 
 def _finish(kit: Kit, worker: str = WRITER) -> None:
@@ -948,12 +949,88 @@ def test_a_truncated_same_origin_input_of_a_finished_worker_fails_closed(make_ki
         assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
 
 
+@pytest.mark.parametrize("carrier", ["json", "query", "form"])
+def test_retired_trace_witness_is_matchable_without_retaining_secrets(make_kit, carrier):
+    kit = make_kit()
+    # The credential is both inside a witness and adjacent to it. M3 tests a substring,
+    # even when the input prefixes "at" with a word character.
+    secret = "PrivateClass7731"
+    trace = f"at {secret}.read(Api.java:88)"
+    value = "prefix" + trace
+    encoded = "q=" + quote(value, safe="") + "&password=" + PASSWORD
+    url = ORIGIN + "/memo"
+    body = json.dumps({"memo": value, "password": PASSWORD}).replace(".java:", r"\u002ejava\u003a")
+    media = "application/json"
+    if carrier == "query":
+        url, body = url + "?" + encoded, ""
+    elif carrier == "form":
+        body, media = encoded, "application/x-www-form-urlencoded"
+    _store_request(kit, "w-1", url, body, content_type=media)
+    kit.bind(WORKER)
+    _finish(kit)
+    history = kit.traffic.run_input_history(WORKER)
+    summary = repr(asdict(history.retired[WRITER]))
+    assert secret not in summary and PASSWORD not in summary
+    _respond(kit, "/boom", 500, json={"trace": trace})
+    result = _verify(kit, check="debug_stack_trace_disclosure", url=ORIGIN + "/boom")
+    assert [(f.verdict, f.reason_code) for f in result.findings] == [
+        (Verdict.REVIEW, "REFLECTED_RUN_INPUT")]
+    _respond(kit, "/api/memo", json={"memo": PASSWORD})
+    credential = _verify(kit, "pv-2", check="credential_value_disclosure", url=ORIGIN + "/api/memo")
+    assert [(f.verdict, f.reason_code) for f in credential.findings] == [
+        (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+    assert _trace_outcome(kit, "pv-3") == [(Verdict.FAIL, "STACK_TRACE_DISCLOSED")]
+
+
+def test_retirement_releases_a_secret_in_the_request_authority(make_kit):
+    kit = make_kit()
+    _store_request(kit, "w-1", "https://private-tenant-7731.test/path", "")
+    kit.bind(WORKER)
+    _finish(kit)
+    summary = kit.traffic.run_input_history(WORKER).retired[WRITER]
+    assert "private-tenant-7731" not in repr(asdict(summary))
+    assert _trace_outcome(kit) == [(Verdict.FAIL, "STACK_TRACE_DISCLOSED")]
+
+
+def test_retired_python_trace_preserves_line_number_prefix_matching(make_kit):
+    kit = make_kit()
+    _store_request(kit, "w-1", ORIGIN, json.dumps({"text": PY_TRACE.replace("42", "421")}))
+    kit.bind(WORKER)
+    _finish(kit)
+    _respond(kit, "/boom", 500, json={"trace": PY_TRACE})
+    result = _verify(kit, check="debug_stack_trace_disclosure", url=ORIGIN + "/boom")
+    assert [(f.verdict, f.reason_code) for f in result.findings] == [
+        (Verdict.REVIEW, "REFLECTED_RUN_INPUT")]
+
+
+@pytest.mark.parametrize("finished", [True, False])
+@pytest.mark.parametrize("provenance", ["sanitized", "pre_attested"])
+def test_sanitized_capture_is_an_incomplete_input(make_kit, provenance, finished):
+    kit = make_kit()
+    _store_request(kit, "w-1", ORIGIN + "/memo", "{}", provenance=provenance)
+    kit.bind(WORKER)
+    if finished:
+        _finish(kit)
+    assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_capture_with_a_missing_url_cannot_rule_out_reflection(make_kit, finished):
+    kit = make_kit()
+    _store_request(kit, "w-1", "", "{}")
+    kit.bind(WORKER)
+    if finished:
+        _finish(kit)
+    assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+
+
 @pytest.mark.parametrize(("origin", "expected"), [
     (OTHER_ORIGIN, (Verdict.FAIL, "STACK_TRACE_DISCLOSED")),
     (ORIGIN, (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")),
 ])
-def test_proxy_only_rows_of_a_finished_worker_fail_closed_only_for_their_origin(
-    make_kit, tmp_path, origin, expected,
+@pytest.mark.parametrize("finished", [True, False])
+def test_proxy_only_rows_fail_closed_only_for_their_origin(
+    make_kit, tmp_path, origin, expected, finished,
 ):
     """Browser traffic through the proxy is in the durable sink only, masked: the inputs of
     such a row are unknown, so its own origin is incomplete; another origin is not."""
@@ -964,7 +1041,8 @@ def test_proxy_only_rows_of_a_finished_worker_fail_closed_only_for_their_origin(
     browser["transaction_id"] = "browser-1"
     sink.append(run_id=RUN, worker_run_id=WRITER, record=browser, source="proxy")
     kit.bind(WORKER)
-    _finish(kit)
+    if finished:
+        _finish(kit)
     assert _trace_outcome(kit) == [expected]
 
 
@@ -975,6 +1053,64 @@ def test_durable_rows_of_an_unknown_worker_leave_every_origin_incomplete(make_ki
     stray = record(url=OTHER_ORIGIN + "/x")
     stray["transaction_id"] = "stray-1"
     sink.append(run_id=RUN, worker_run_id="vanished-worker", record=stray, source="proxy")
+    assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+
+
+def test_proxy_origin_reconciliation_obeys_the_sinks_page_size(make_kit, tmp_path):
+    kit = make_kit()
+    sink = TrafficStore(tmp_path / "paged.sqlite3", max_search_limit=1)
+    kit.traffic.set_durable_sink(sink)
+    kit.bind(WRITER)
+    for tx in ("browser-1", "browser-2"):
+        browser = record(url=OTHER_ORIGIN)
+        browser["transaction_id"] = tx
+        sink.append(run_id=RUN, worker_run_id=WRITER, record=browser, source="proxy")
+    kit.bind(WORKER)
+    _finish(kit)
+    assert _trace_outcome(kit) == [(Verdict.FAIL, "STACK_TRACE_DISCLOSED")]
+
+
+def test_later_live_row_cannot_cancel_an_unknown_row_during_reconciliation(
+    make_kit, tmp_path, monkeypatch,
+):
+    kit = make_kit()
+    sink = _attach_sink(kit, tmp_path / "concurrent")
+    kit.bind(WRITER)
+    sink.append(run_id=RUN, worker_run_id="unknown", record=record(url=ORIGIN), source="proxy")
+    count = sink.count
+    appended = False
+
+    def interleaved_count(**scope):
+        nonlocal appended
+        rows = count(**scope)
+        if not appended and "worker_run_id" not in scope and "source" not in scope:
+            appended = True
+            sink.append(run_id=RUN, worker_run_id=WRITER, record=record(url=OTHER_ORIGIN),
+                        source="proxy")
+        return rows
+
+    monkeypatch.setattr(sink, "count", interleaved_count)
+    assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+    assert appended
+
+
+def test_proxy_row_is_still_missing_when_sink_attached_after_a_raw_capture(make_kit, tmp_path):
+    kit = make_kit()
+    _store_request(kit, "w-1", OTHER_ORIGIN, "{}")
+    sink = _attach_sink(kit, tmp_path / "late-sink")
+    sink.append(run_id=RUN, worker_run_id=WRITER, record=record(url=ORIGIN), source="proxy")
+    kit.bind(WORKER)
+    _finish(kit)
+    assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+
+
+def test_rebinding_a_worker_id_cannot_restore_its_lost_inputs(make_kit):
+    kit = make_kit()
+    _store_request(kit, "w-1", ORIGIN, json.dumps({"memo": JAVA_TRACE}))
+    kit.traffic.unbind_worker(WRITER)
+    _finish(kit)
+    kit.traffic.bind_worker(WRITER, RUN)
+    _store_request(kit, "w-2", ORIGIN, "{}")
     assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
 
 

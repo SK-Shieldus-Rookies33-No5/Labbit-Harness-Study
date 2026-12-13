@@ -12,8 +12,10 @@ a cookie value or a matched secret.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import secrets
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -111,10 +113,9 @@ _HASH_FORMATS = (
 # The stack trace pattern of `contracts._passive_grade` (marker stack_trace). Copied, not
 # imported: contracts.py keeps it inline and Slice 1 may not edit that file. The parity test
 # in tests/test_passive_http_verify.py fails when the two drift (RFC F10, improvement 8).
-TRACE_PATTERN = re.compile(
-    r'Traceback \(most recent call last\):\s+File "[^"\n]+", line \d+'
-    r"|\bat [\w.$]+\([\w.$]+\.java:\d+\)"
-)
+_PYTHON_FRAME = r'Traceback \(most recent call last\):\s+File "[^"\n]+", line '
+_JAVA_FRAME = r"at [\w.$]+\([\w.$]+\.java:\d+\)"
+TRACE_PATTERN = re.compile(rf"{_PYTHON_FRAME}\d+|\b{_JAVA_FRAME}")
 # A secret shorter than this, or all digits, is "short" (M2).
 SHORT_SECRET_LENGTH = 8
 
@@ -288,6 +289,29 @@ def _collapse(text: str) -> str:
 # one of these, so a retired input without either can never explain a witness. The parity
 # test in tests/test_passive_http_verify.py fails when TRACE_PATTERN and these drift.
 TRACE_INPUT_MARKERS = ("Traceback (most recent call last):", ".java:")
+# The response witness is a substring of a whitespace-collapsed input. Lookaheads also
+# catch an embedded frame, such as a Java frame inside a Python filename.
+_INPUT_PYTHON = re.compile(rf"(?=({_PYTHON_FRAME})(\d+))")
+_INPUT_JAVA = re.compile(rf"(?=({_JAVA_FRAME}))")
+_TRACE_KEY = secrets.token_bytes(32)
+
+
+def _trace_hash(text: str) -> hashlib.blake2b:
+    return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), key=_TRACE_KEY, digest_size=32)
+
+
+def _trace_fingerprints(text: str) -> Iterator[bytes]:
+    text = _collapse(text)
+    if TRACE_INPUT_MARKERS[0] in text:
+        for match in _INPUT_PYTHON.finditer(text):
+            digest = _trace_hash(match[1])
+            # A response ending in "line 4" is also a substring of input ending in "line 42".
+            for digit in match[2]:
+                digest.update(digit.encode())
+                yield digest.digest()
+    if TRACE_INPUT_MARKERS[1] in text:
+        for match in _INPUT_JAVA.finditer(text):
+            yield _trace_hash(match[1]).digest()
 
 
 def _request_texts(request: Mapping[str, Any]) -> tuple[list[str], list[str], bool]:
@@ -328,36 +352,34 @@ def _request_texts(request: Mapping[str, Any]) -> tuple[list[str], list[str], bo
 @dataclass(frozen=True, slots=True)
 class RetiredInput:
     """What survives of one request whose raw record was discarded at worker teardown
-    (`TransactionStore.discard`): whether its inputs were completely captured, and only the
-    input texts that could hold a stack-trace witness (`TRACE_INPUT_MARKERS`). Nothing else
-    of the request is retained, so a retired request can rule out a stack-trace reflection
-    but never a credential reflection."""
+    (`TransactionStore.discard`): capture completeness and keyed fingerprints of possible
+    trace witnesses. Even the filename or class name within a witness may contain a secret."""
 
     complete: bool
-    trace_texts: tuple[str, ...] = ()
+    trace_fingerprints: frozenset[bytes] = frozenset()
 
 
 def retired_input(request: Mapping[str, Any], *, captured: bool = True) -> RetiredInput:
     """The `RetiredInput` of a raw request; `captured=False` for a copy that is not the raw
     capture (a masked durable row), which is never complete."""
+    if not captured:
+        return RetiredInput(False)
     texts, _exempt, complete = _request_texts(request)
-    trace_texts = tuple(dict.fromkeys(
-        text for text in texts
-        if any(marker in _collapse(text) for marker in TRACE_INPUT_MARKERS)
+    return RetiredInput(complete, frozenset(
+        digest for text in set(texts) for digest in _trace_fingerprints(text)
     ))
-    return RetiredInput(complete and captured, trace_texts)
 
 
 @dataclass(frozen=True, slots=True)
 class RunInputs:
     """What this run itself sent to the graded origin (M3): URLs, queries and request bodies,
     read raw from every worker of the run. `complete=False` means the host could not read
-    them all, so no content row may FAIL.
+    them all, so the credential row must withhold FAIL.
 
     `trace_complete` (None: same as `complete`) is the narrower claim the stack-trace row
-    needs: every same-origin input that could hold a trace witness is in `texts`. It differs
+    needs: every same-origin input can be checked for trace reflection. It differs
     from `complete` only when same-origin requests were retired (`RetiredInput`): their
-    trace-relevant texts are kept, their secrets are not."""
+    trace fingerprints are kept."""
 
     # Every text the run sent: raw URL, decoded URL, raw body, every decoded body value.
     texts: tuple[str, ...] = ()
@@ -365,6 +387,7 @@ class RunInputs:
     exempt_texts: tuple[str, ...] = ()
     complete: bool = True
     trace_complete: bool | None = None
+    trace_fingerprints: frozenset[bytes] = frozenset()
 
     @property
     def trace_inputs_complete(self) -> bool:
@@ -388,15 +411,17 @@ class RunInputs:
         retired = tuple(retired)
         if not retired:
             return cls(tuple(texts), tuple(exempt), inputs_complete)
-        for item in retired:
-            texts.extend(item.trace_texts)
+        fingerprints = frozenset(digest for item in retired for digest in item.trace_fingerprints)
         trace_complete = inputs_complete and all(item.complete for item in retired)
         # A retired request kept no secret-bearing text: no credential row can be complete.
-        return cls(tuple(texts), tuple(exempt), False, trace_complete)
+        return cls(tuple(texts), tuple(exempt), False, trace_complete, fingerprints)
 
     def contains_text(self, text: str) -> bool:
         needle = _collapse(text)
-        return bool(needle) and any(needle in _collapse(item) for item in self.texts)
+        return bool(needle) and (
+            _trace_hash(needle).digest() in self.trace_fingerprints
+            or any(needle in _collapse(item) for item in self.texts)
+        )
 
     def contains_secret(self, secret: str) -> bool:
         """Whole-token occurrence outside credential-named request fields."""

@@ -112,7 +112,7 @@ _MAX_CANDIDATES = 20
 _MAX_RETIRED_PROXY_ROWS = 10_000
 
 RetiredInputSummarizer = Callable[[Any, bool], tuple[str, Any]]
-"""(request mapping, raw capture?) -> (canonical origin or "" when unknown, opaque summary)."""
+"""(request mapping, raw capture?) -> (origin token or "" when unknown, opaque summary)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,16 +133,17 @@ class RunInputHistory:
     """One consistent snapshot of a planner run's request inputs (`run_input_history`)."""
 
     parent_run_id: str
-    # Bound workers of the run, the asking worker and the parent run itself.
     workers: frozenset[str]
-    # Raw records of every worker in `workers` that still holds captures.
+    # Raw records of every live worker of the run.
     records: tuple[Record, ...] = field(repr=False)
     retired: Mapping[str, RetiredWorkerInputs] = field(repr=False)
     # Workers that captured but are neither live nor retired through a bound `discard`
     # (unbound first, then discarded): their inputs and origins are unknown.
     untracked: frozenset[str]
-    # The run has had more than one capturing worker (`_run_capture_workers`).
     multiple: bool
+    # Non-raw inputs of live workers, including durable proxy-only rows.
+    partial: tuple[tuple[str, Any], ...] = field(default=(), repr=False)
+    sink_accounted: bool = False
 
 
 class PointerError(LookupError):
@@ -209,6 +210,8 @@ class TransactionStore:
         # Passive M3: every worker that captured per planner run, and what `discard` kept of
         # a finished bound worker's inputs (see `RetiredWorkerInputs`).
         self._run_capture_ids: dict[str, set[str]] = {}
+        self._nonraw_input_ids: dict[str, set[str]] = {}
+        self._durable_input_ids: dict[str, set[str]] = {}
         self._retired_inputs: dict[str, dict[str, RetiredWorkerInputs]] = {}
         self._retired_input_summarizer: RetiredInputSummarizer | None = None
         self._run_secret_indices: dict[str, _RunSecretIndex] = {}
@@ -248,6 +251,11 @@ class TransactionStore:
     def set_durable_sink(self, sink: Any | None) -> None:
         """영구 트래픽 저장소 싱크를 설정하거나 해제한다."""
         with self._lock:
+            if sink is not self._durable_sink:
+                self._durable_input_ids.clear()
+                for workers in self._retired_inputs.values():
+                    for worker, history in workers.items():
+                        workers[worker] = replace(history, rows=None)
             self._durable_sink = sink
 
     def bind_worker(
@@ -368,72 +376,65 @@ class TransactionStore:
         # Caller holds self._lock; the worker is still bound and its records still resident.
         records = self._runs.get(worker_run_id, {})
         summarizer = self._retired_input_summarizer
-        summaries: list[tuple[str, Any]] | None = []
+        nonraw = self._nonraw_input_ids.get(worker_run_id, set())
+        summaries: list[tuple[str, Any]] = []
+        rows = None
         try:
-            for record in records.values():
-                request = record.get("request") if isinstance(record, dict) else None
+            for tx, record in records.items():
                 if summarizer is None:
-                    summaries = None
-                    break
-                summaries.append(summarizer(request if isinstance(request, dict) else {}, True))
-        except Exception:  # an unsummarizable request leaves the run incomplete
-            summaries = None
-        rows: int | None = None
-        sink = self._durable_sink
-        count = getattr(sink, "count", None)
-        if callable(count):
-            try:
-                rows = count(run_id=parent_run_id, worker_run_id=worker_run_id) - count(
-                    run_id=parent_run_id, worker_run_id=worker_run_id, source=REFERENCE_SOURCE,
-                )
-            except Exception:
-                rows, summaries = None, None
-        if summaries is not None and rows is not None and rows != len(records):
-            # Durable rows this worker has beyond its own captures (browser traffic through
-            # the proxy): their inputs are only masked copies, so each one leaves its origin
-            # incomplete; rows whose origin cannot be read leave the run incomplete.
-            summaries = self._retired_proxy_rows(
-                sink, parent_run_id, worker_run_id, set(records), rows - len(records),
-                summaries,
+                    raise ValueError("missing input summarizer")
+                summaries.append(summarizer(record.get("request"), tx not in nonraw))
+            if self._durable_sink is not None:
+                cutoff = self._durable_sink.last_seq(parent_run_id)
+                rows = self._worker_input_rows(parent_run_id, worker_run_id, cutoff, summaries)
+            workers = self._retired_inputs.setdefault(parent_run_id, {})
+            if worker_run_id in workers:
+                # A reused ID can no longer distinguish rows from the two worker lifetimes.
+                raise ValueError("reused retired worker id")
+            workers[worker_run_id] = RetiredWorkerInputs(tuple(summaries), rows)
+        except Exception:
+            self._retired_inputs.setdefault(parent_run_id, {})[worker_run_id] = (
+                RetiredWorkerInputs(None, rows)
             )
-        self._retired_inputs.setdefault(parent_run_id, {})[worker_run_id] = (
-            RetiredWorkerInputs(None if summaries is None else tuple(summaries), rows)
-        )
 
-    def _retired_proxy_rows(
-        self, sink: Any, parent_run_id: str, worker_run_id: str, captured: set[str],
-        extra: int, summaries: list[tuple[str, Any]],
-    ) -> list[tuple[str, Any]] | None:
-        search = getattr(sink, "search", None)
+    def _input_count(self, scope: dict[str, Any]) -> int:
+        count = self._durable_sink.count
+        if type(scope["as_of_seq"]) is not int or scope["as_of_seq"] < 0:
+            raise ValueError("missing durable input snapshot")
+        total = count(**scope)
+        references = count(**scope, source=REFERENCE_SOURCE)
+        if type(total) is not int or type(references) is not int or not 0 <= references <= total:
+            raise ValueError("invalid durable input counts")
+        return total - references
+
+    def _worker_input_rows(
+        self, parent: str, worker: str, cutoff: int, summaries: list[tuple[str, Any]],
+    ) -> int:
+        """Account for one worker's non-reference rows through a fixed SQLite sequence.
+        IDs recorded by add() cover only rows written to or observed in this sink."""
+        scope = dict(run_id=parent, worker_run_id=worker, as_of_seq=cutoff)
+        rows = self._input_count(scope)
+        captured = self._durable_input_ids.get(worker, set())
+        extra = rows - len(captured)
+        if extra == 0:
+            return rows
         summarizer = self._retired_input_summarizer
-        if extra < 0 or not callable(search) or summarizer is None:
-            return None
+        if extra < 0 or summarizer is None:
+            raise ValueError("unaccounted capture rows")
         found = 0
         offset = 0
-        try:
-            while offset < _MAX_RETIRED_PROXY_ROWS:
-                page = search(
-                    run_id=parent_run_id, worker_run_id=worker_run_id, source="proxy",
-                    limit=100, offset=offset,
-                )
-                for entry in page:
-                    if getattr(entry, "transaction_id", None) in captured:
-                        continue
-                    record = getattr(entry, "record", None)
-                    request = record.get("request") if isinstance(record, Mapping) else None
-                    summaries.append(
-                        summarizer(request if isinstance(request, Mapping) else {}, False)
-                    )
+        while offset < _MAX_RETIRED_PROXY_ROWS:
+            page = self._durable_sink.search(**scope, source="proxy", offset=offset)
+            if not page:
+                break
+            for entry in page:
+                if entry.transaction_id not in captured:
+                    summaries.append(summarizer(entry.record.get("request"), False))
                     found += 1
-                if len(page) < 100:
-                    break
-                offset += 100
-            else:
-                return None
-        except Exception:
-            return None
-        # Every extra row must be a proxy row just attributed; anything else is unknown.
-        return summaries if found == extra else None
+            if found == extra:
+                return rows
+            offset += len(page)
+        raise ValueError("unaccounted capture rows")
 
     def run_input_history(self, worker_run_id: str) -> RunInputHistory:
         """Every request input of `worker_run_id`'s planner run this store can account for:
@@ -446,18 +447,45 @@ class TransactionStore:
                 if binding[0] == parent
             }
             workers.update({worker_run_id, parent})
-            records = tuple(
-                record for worker in workers
-                for record in self._runs.get(worker, {}).values()
-            )
+            records = []
+            partial = []
             retired = dict(self._retired_inputs.get(parent, {}))
             capture_ids = self._run_capture_ids.get(parent, set())
             resident = {worker for worker in workers if self._runs.get(worker)}
-            untracked = frozenset(capture_ids - resident - set(retired))
-            first_worker, multiple = self._run_capture_workers.get(parent, ("", False))
+            summarized = {worker for worker, item in retired.items() if item.summaries is not None}
+            untracked = frozenset(capture_ids - resident - summarized)
+            first, multiple = self._run_capture_workers.get(parent, ("", False))
+            accounted = True
+            try:
+                for worker in workers:
+                    nonraw = self._nonraw_input_ids.get(worker, set())
+                    for tx, record in self._runs.get(worker, {}).items():
+                        if tx in nonraw:
+                            if self._retired_input_summarizer is None:
+                                raise ValueError("missing input summarizer")
+                            partial.append(self._retired_input_summarizer(
+                                record.get("request"), False,
+                            ))
+                        else:
+                            records.append(record)
+                if self._durable_sink is not None:
+                    # add/discard take this lock before the sink lock. Proxy writers release
+                    # the sink lock before notifying this store; concurrent later appends
+                    # cannot cancel an unknown row in either side of the reconciliation.
+                    cutoff = self._durable_sink.last_seq(parent)
+                    total = self._input_count(dict(run_id=parent, as_of_seq=cutoff))
+                    covered = sum(
+                        self._worker_input_rows(parent, worker, cutoff, partial)
+                        for worker in workers
+                    )
+                    accounted = not (workers & retired.keys()) and all(
+                        history.rows is not None for history in retired.values()
+                    ) and total == covered + sum(history.rows or 0 for history in retired.values())
+            except Exception:
+                accounted = False
         return RunInputHistory(
-            parent, frozenset(workers), records, retired, untracked,
-            multiple or bool(first_worker and first_worker not in resident),
+            parent, frozenset(workers), tuple(records), retired, untracked,
+            multiple or bool(first and first not in resident), tuple(partial), accounted,
         )
 
     def run_secret_index_state(self, worker_run_id: str) -> tuple[bool, int]:
@@ -889,6 +917,12 @@ class TransactionStore:
                 first_worker, multiple or first_worker != run_id
             )
             self._run_capture_ids.setdefault(parent_run_id, set()).add(run_id)
+            if secret_capture_provenance != "raw":
+                self._nonraw_input_ids.setdefault(run_id, set()).add(transaction_id)
+            if sink is not None and durable_worker_run_id == run_id and (
+                not already_proxied or proxy_matches
+            ):
+                self._durable_input_ids.setdefault(run_id, set()).add(transaction_id)
 
     def get(self, run_id: str, transaction_id: str) -> Record | None:
         with self._lock:
@@ -1080,6 +1114,15 @@ class TransactionStore:
             binding = self._worker_bindings.get(run_id)
             if binding is not None:
                 self._retire_inputs(binding[0], run_id)
+            elif self._runs.get(run_id):
+                # Keep this loss visible even if the ID is later rebound and captures again.
+                for parent, captures in self._run_capture_ids.items():
+                    if parent != run_id and run_id in captures:
+                        self._retired_inputs.setdefault(parent, {})[run_id] = (
+                            RetiredWorkerInputs(None, None)
+                        )
+            self._nonraw_input_ids.pop(run_id, None)
+            self._durable_input_ids.pop(run_id, None)
             self._runs.pop(run_id, None)
             self._raw_request_bodies.pop(run_id, None)
             binding = self._worker_bindings.pop(run_id, None)
