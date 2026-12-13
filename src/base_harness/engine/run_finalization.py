@@ -16,7 +16,7 @@ from base_harness.intent_context import (
     SnapshotFault,
 )
 from base_harness.protocols import EventSink, IntentPlanner, LineageHost, LineageOps
-from base_harness.run_db import publication
+from base_harness.redaction import sanitize_output
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore
 from base_harness.types import (
     AssurancePolicy,
@@ -32,6 +32,7 @@ from base_harness.types import (
     RunLifecycleStatus,
     SynthesisStatus,
     needs_auth_assessment,
+    to_jsonable,
 )
 from base_harness.verdict_tiers import accepted_evidence_ids
 
@@ -106,7 +107,13 @@ def finalize_run(
     coverage_receipts: Callable[[], dict[str, Any] | None],
     coverage_settlement: Callable[[ExplorationState], dict[str, Any]],
 ) -> EngineRunResult:
-    emit = events.emit
+    # The synthesis and terminal events are delivered only after their public replay
+    # inputs are durable. Planner telemetry still goes straight to the live sink.
+    terminal: list[tuple[EngineEventType | str, dict[str, Any]]] = []
+
+    def defer(event, **kwargs):
+        terminal.append((event, kwargs))
+
     notify_state = events.notify_state
     constraints = objective_spec.constraints
     run_seconds = constraints.max_run_seconds
@@ -179,8 +186,8 @@ def finalize_run(
             acc=acc,
             objective_spec=objective_spec,
             run_id=effective_run_id,
-            emit=emit,
-            sink=_PlannerEventAdapter(emit, acc.round_index, acc.token_usage),
+            emit=defer,
+            sink=_PlannerEventAdapter(events.emit, acc.round_index, acc.token_usage),
             stop_reason=state.final_reason,
             deadline=finalize_deadline,
             token=token,
@@ -219,22 +226,6 @@ def finalize_run(
                 "summary": {},
                 "items": [],
             }
-    settlement_store.collect_outputs(
-        effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots,
-        # Tier-aware runs pin the evidence inventory to the accepted collection, so a
-        # report-only finding row cannot add to or remove from a settlement receipt.
-        evidence_membership=(
-            None if assurance_policy is None
-            else accepted_evidence_ids(acc.worker_artifacts)
-        ),
-        contract=(
-            None if contract_evaluation is None else {
-                artifact: (contract_evaluation.catalog.sha256, rows)
-                for artifact, rows in contract_evaluation.receipts().items()
-            }
-        ),
-        coverage=coverage_receipts(),
-    )
     supersession = ()
     if lineage_store is not None and assurance_policy is not None and len(acc.vulnerabilities) >= 2:
         exclusion = sweep_exclusion(effective_run_id) if lineage_finalize_ready else None
@@ -277,62 +268,81 @@ def finalize_run(
             if state.final_reason is EngineStopReason.PLANNER_COMPLETED else None
         ),
     )
-    with publication(settlement_store.path):
-        file_download_goal = any(
-            rule.producer == "file_download_verifier"
-            for rule in objective_spec.criteria.rules
-        )
-        decision = settlement_store.settle(
-            effective_run_id,
-            state.final_status.value,
-            state.final_reason.value,
-            planner_outcome=(
-                state.planner_terminal_outcome
-                if state.final_reason is EngineStopReason.PLANNER_COMPLETED
-                else None
+    file_download_goal = any(
+        rule.producer == "file_download_verifier"
+        for rule in objective_spec.criteria.rules
+    )
+    inputs = dict(
+        status=state.final_status.value,
+        stop_reason=state.final_reason.value,
+        planner_outcome=(
+            state.planner_terminal_outcome
+            if state.final_reason is EngineStopReason.PLANNER_COMPLETED
+            else None
+        ),
+        unfinished=[
+            w.intent_id
+            for w in final_state.incomplete_work
+            if w.reason == "required_work_unfinished"
+        ],
+        # A file-download goal is unmet while any work is incomplete; this is not
+        # required_work, so it settles under its own reason.
+        file_download_unfinished=[
+            w.intent_id
+            for w in final_state.incomplete_work
+            if file_download_goal and w.reason != "required_work_unfinished"
+        ],
+        **coverage_settlement(final_state),
+        **(
+            {
+                # The engine's values are checked against settlement's own replay of the
+                # receipts; they never replace it.
+                "contract_unfinished": (
+                    contract_evaluation.unfinished()
+                    if contract_evaluation is not None else None
+                ),
+                "contract_planner_claim": (
+                    contract_runner.catalog.planner_claim
+                    if contract_runner is not None else None
+                ),
+                "contract_counts": (
+                    contract_evaluation.summary()
+                    if contract_evaluation is not None else None
+                ),
+            }
+            if contract_declared else {}
+        ),
+    )
+    with settlement_store.prepare_finalization(effective_run_id, inputs) as batch:
+        settlement_store.collect_outputs(
+            effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots,
+            # Tier-aware runs pin the evidence inventory to the accepted collection, so a
+            # report-only finding row cannot add to or remove from a settlement receipt.
+            evidence_membership=(
+                None if assurance_policy is None
+                else accepted_evidence_ids(acc.worker_artifacts)
             ),
-            unfinished=[
-                w.intent_id
-                for w in final_state.incomplete_work
-                if w.reason == "required_work_unfinished"
-            ],
-            # A file-download goal is unmet while any work is incomplete; this is not
-            # required_work, so it settles under its own reason.
-            file_download_unfinished=[
-                w.intent_id
-                for w in final_state.incomplete_work
-                if file_download_goal and w.reason != "required_work_unfinished"
-            ],
-            **coverage_settlement(final_state),
-            **(
-                {
-                    # The engine's values are checked against settlement's own replay of the
-                    # receipts; they never replace it.
-                    "contract_unfinished": (
-                        contract_evaluation.unfinished()
-                        if contract_evaluation is not None else None
-                    ),
-                    "contract_planner_claim": (
-                        contract_runner.catalog.planner_claim
-                        if contract_runner is not None else None
-                    ),
-                    "contract_counts": (
-                        contract_evaluation.summary()
-                        if contract_evaluation is not None else None
-                    ),
+            contract=(
+                None if contract_evaluation is None else {
+                    artifact: (contract_evaluation.catalog.sha256, rows)
+                    for artifact, rows in contract_evaluation.receipts().items()
                 }
-                if contract_declared else {}
             ),
+            coverage=coverage_receipts(), proposed=batch["proposed"],
         )
+        decision = settlement_store._settle(
+            effective_run_id, _proposed=batch["proposed"], **inputs,
+        )
+        batch["decision"] = decision
         result = replace(result, settlement=decision)
         if publish_result is not None:
             publish_result(result)
         for link in result.supersession:
             if link.relation == "settled":
-                emit(EventType.FINDING_SUPERSEDED.value, superseded=link.superseded_id,
+                defer(EventType.FINDING_SUPERSEDED.value, superseded=link.superseded_id,
                      by=link.by_id, relation=link.relation, match=link.match,
                      rule=SUPERSESSION_RULE)
-        emit(
+        defer(
             EngineEventType.ENGINE_RUN_FINISHED,
             status=state.final_status,
             stop_reason=state.final_reason,
@@ -349,6 +359,25 @@ def finalize_run(
             error=state.final_error,
             **result.planner_diagnostics(),
         )
+        batch["events"] = []
+        for offset, (event, kwargs) in enumerate(terminal, start=1):
+            name = str(event.value if isinstance(event, EngineEventType) else event)
+            data = dict(kwargs)
+            record = EngineEvent(
+                seq=events._seq_counter + offset, ts=ended_at, run_id=effective_run_id,
+                event=name, round_index=data.pop("round_index", 0),
+                data=events._public_event_data(name, data),
+            )
+            batch["events"].append(sanitize_output(to_jsonable(record)))
+
+    pending = iter(terminal)
+
+    def deliver(_record):
+        event, kwargs = next(pending)
+        events.emit(event, **kwargs)
+
+    settlement_store.resume_finalization(effective_run_id, emit=deliver)
+    events.settled.set()
     notify_state(final=True)
     return result
 

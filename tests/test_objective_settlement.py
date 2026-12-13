@@ -620,3 +620,42 @@ def test_engine_settles_planner_give_up_as_incomplete_and_reports_it(
     assert f"- **목표 결과:** `{outcome}`" in markdown
     assert f"- **계획기 종료 결정:** `complete` · 계획기 판단 `{proposed}`" in markdown
     assert f"- **계획기 종료 사유:** {give_up}" in markdown
+
+
+@pytest.mark.parametrize("fault", ["foreign", "missing", "id", "criteria", "parent", "stale"])
+def test_all_current_access_rejects_a_broken_chain(tmp_path, fault):
+    store = start(tmp_path)
+    base = finish(store)
+    initial = json.dumps({"run_id": "job", "settlement": base}).encode()
+    RunDB(store.path).publish("job", 0, {"run_id": "job", "revision": 0}, initial,
+                              "# Report\n- **목표 결과:** `incomplete`\n".encode(), previous=None)
+    first = store.correct("job", base["id"], reason="first", assessment="incomplete")
+    latest = store.correct("job", first["current"], reason="second", assessment="incomplete")
+    assert finish(store) == latest["decision"]
+    second = SettlementStore(tmp_path / "other.sqlite3")
+    second.start("other", CRITERIA)
+    foreign = second.settle("other", "completed", "planner_completed")
+    with sqlite3.connect(store.path) as db:
+        db.execute("ATTACH DATABASE ? AS source", (str(second.path),))
+        db.execute("INSERT INTO main.runs SELECT * FROM source.runs")
+        db.execute("INSERT INTO main.decisions SELECT * FROM source.decisions")
+        if fault in {"foreign", "missing", "stale"}:
+            pointer = {
+                "foreign": foreign["id"], "missing": "missing", "stale": first["current"],
+            }[fault]
+            db.execute("UPDATE runs SET current=? WHERE run='job'", (pointer,))
+        elif fault == "parent":
+            db.execute("UPDATE decisions SET parent='missing' WHERE id=?", (first["current"],))
+        else:
+            field = "id" if fault == "id" else "criteria_hash"
+            db.execute("UPDATE decisions SET body=? WHERE id=?",
+                       (json.dumps({**base, field: "wrong"}), base["id"]))
+        before = list(db.iterdump())
+    with pytest.raises(IntegrityError):
+        store.read("job")
+    with pytest.raises(IntegrityError):
+        finish(store)
+    with pytest.raises(IntegrityError):
+        store.correct("job", latest["current"], reason="third", assessment="incomplete")
+    with sqlite3.connect(store.path) as db:
+        assert list(db.iterdump()) == before

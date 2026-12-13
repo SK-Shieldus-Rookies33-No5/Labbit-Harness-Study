@@ -481,3 +481,230 @@ def test_close_recorded_nowhere_cancels_a_run_that_would_complete(
     cancels = [b for _s, n, b in events if n == "cancel_requested"]
     assert cancels and "checkpoint_close_unrecorded" in json.dumps(cancels[0])
     assert "final_synthesis" not in [n for _s, n, _b in events]
+
+
+def _rewrite_generations(root, change):
+    """Build a self-consistently hashed history, so semantic checks must reject it."""
+    with closing(sqlite3.connect(root / RUN / "private" / STORE_NAME)) as db, db:
+        db.row_factory = sqlite3.Row
+        previous = ""
+        for row in db.execute("SELECT * FROM generations ORDER BY generation").fetchall():
+            record = dict(row)
+            body = json.loads(record["body"])
+            change(record, body)
+            record.update(body=run_checkpoint.canonical(body), prev_sha256=previous)
+            previous = record["row_sha256"] = run_checkpoint.generation_row_digest(record)
+            db.execute(
+                "UPDATE generations SET body=:body,traffic_seq=:traffic_seq,"
+                "events_sha256=:events_sha256,items_sha256=:items_sha256,"
+                "prev_sha256=:prev_sha256,row_sha256=:row_sha256 WHERE generation=:generation",
+                record,
+            )
+        db.execute("UPDATE checkpoint_meta SET head_sha256=?", (previous,))
+
+
+def _inspect_crash(root, code=None):
+    before = _tree(root / RUN)
+    harness, manager = _manager(root)
+    try:
+        check = manager.recovery_preflight(RUN, scenario.spec(), scenario.BINDING)
+        if code:
+            assert check == {"recoverable": False, "code": code}
+        else:
+            assert check["recoverable"] is True, check
+        return check
+    finally:
+        manager.shutdown()
+        harness.close()
+        assert _tree(root / RUN) == before
+
+
+@pytest.mark.parametrize("fault", [
+    "backwards", "truncated", "missing_list", "missing_dict", "missing_usage",
+    "missing_loop", "negative", "boolean", "duplicate_intent", "short_reservation",
+    "duplicate_worker", "missing_notes",
+])
+def test_hashed_but_inconsistent_generations_are_refused(twin, fault):
+    with closing(sqlite3.connect(twin / RUN / "private" / STORE_NAME)) as db, db:
+        if fault == "duplicate_worker":
+            db.execute(
+                "INSERT INTO checkpoint_items SELECT participant,collection,1,generation,"
+                "body,body_sha256 FROM checkpoint_items WHERE collection='worker_artifacts'"
+            )
+        if fault == "missing_dict":
+            db.execute("DELETE FROM checkpoint_items WHERE collection='worker_artifacts'")
+        if fault in ("duplicate_worker", "missing_dict"):
+            items = run_checkpoint.items_digest(db.execute(
+                "SELECT participant,collection,ordinal,body_sha256 FROM checkpoint_items"
+            ))
+        if fault == "missing_notes":
+            compat = json.loads(db.execute("SELECT compat_json FROM checkpoint_meta").fetchone()[0])
+            compat["participants"]["run_notes"] = 1
+            raw = run_checkpoint.canonical(compat)
+            db.execute("UPDATE checkpoint_meta SET compat_json=?,compat_sha256=?",
+                       (raw, run_checkpoint.sha256_hex(raw)))
+
+    def change(row, body):
+        if fault in ("duplicate_worker", "missing_dict") and row["generation"] >= 3:
+            row["items_sha256"] = items
+        if fault in {"backwards", "truncated"}:
+            row["traffic_seq"] = 0 if fault == "backwards" and row["generation"] == 4 else 42
+        if row["generation"] == 4:
+            if fault == "duplicate_intent":
+                body["intents"] *= 2
+            if fault == "short_reservation":
+                body["intents"][0]["reserved"] = [1]
+        if row["generation"] != 3:
+            return
+        acc = body["participants"]["accumulator"]
+        loop = body["participants"]["loop"]["scalars"]
+        if fault == "duplicate_worker":
+            acc["counts"]["worker_artifacts"] = 2
+        if fault == "missing_list":
+            del acc["counts"]["incomplete_work"]
+        if fault == "missing_dict":
+            del acc["counts"]["worker_artifacts"]
+        if fault == "missing_usage":
+            del acc["scalars"]["token_usage"]
+        if fault == "missing_loop":
+            del loop["rounds_started"]
+        if fault == "negative":
+            acc["scalars"]["steps_used"] = -1
+        if fault == "boolean":
+            loop["sweep_open"] = 1
+
+    _rewrite_generations(twin, change)
+    if fault == "truncated":
+        with closing(sqlite3.connect(twin / RUN / "run.sqlite3")) as db, db:
+            db.execute("CREATE TABLE traffic_entries(seq INTEGER, run_id TEXT)")
+            db.execute("INSERT INTO traffic_entries VALUES(17,?)", (RUN,))
+    _inspect_crash(twin, "archive_behind_checkpoint" if fault == "truncated"
+                   else "checkpoint_corrupt")
+
+
+@pytest.mark.parametrize("fault", ["json", "nested", "swapped", "twice", "early", "unstarted"])
+def test_event_content_and_dispatch_binding(twin, fault):
+    run_dir = twin / RUN
+    events = _events(run_dir)
+    if fault in ("early", "unstarted"):
+        def change(row, body):
+            if row["generation"] == 4:
+                body["intents"].append({"id": "other", "reserved": [1, 2, 3]})
+        _rewrite_generations(twin, change)
+    if fault == "unstarted":
+        check = _inspect_crash(twin)
+        assert check["interrupted_intents"] == 2 and check["impact"] == "possible"
+        return
+    with closing(sqlite3.connect(run_dir / "run.sqlite3")) as db, db:
+        seq, _, body = events[-1]
+        completion = next(b["data"] for _, name, b in events if name == "intent_completed")
+        if fault == "twice":
+            for i in (1, 2):
+                body.update(seq=seq + i, event="intent_completed", data=completion)
+                db.execute("INSERT INTO public_events VALUES(?,?,?,?)",
+                           (seq + i, "w2", body["event"], json.dumps(body)))
+        else:
+            if fault == "nested":
+                body["data"]["worker_event"] = []
+            if fault == "swapped":
+                seq, _, body = events[1]
+                body["data"] = {"changed": 1}
+            if fault == "early":
+                seq, _, body = events[15]
+                body.update(event="intent_completed", intent_id="other", data=completion)
+                db.execute("UPDATE public_events SET event='intent_completed' WHERE seq=?", (seq,))
+            db.execute("UPDATE public_events SET body=? WHERE seq=?",
+                       ("{" if fault == "json" else json.dumps(body), seq))
+    if fault == "early":
+        # Rebind the prefix so only ordering within the dispatch can reject it.
+        events = _events(run_dir)
+
+        def rebind(row, body):
+            if row["generation"] == 4:
+                prefix = [item for item in events if item[0] <= row["event_seq"]]
+                row["events_sha256"] = run_checkpoint.events_digest((s, e) for s, e, _ in prefix)
+                body["event_bodies_sha256"] = hashlib.sha256(
+                    b"".join(run_checkpoint.canonical(item) for item in prefix)
+                ).hexdigest()
+
+        _rewrite_generations(twin, rebind)
+    _inspect_crash(twin, {"swapped": "archive_behind_checkpoint", "twice": "tail_unaccounted",
+                         "early": "tail_unaccounted"}.get(fault, "checkpoint_corrupt"))
+
+
+@pytest.mark.parametrize("fault", ["dirty", "missing", "other_owner", "legacy"])
+def test_observer_proof_survives_before_scrub_and_old_stores_still_resume(twin, fault):
+    path = twin / RUN / "private" / run_checkpoint.PROOF_NAME
+    record = run_checkpoint.PROOF_RECORD
+    owner, epoch, checked = record.unpack(path.read_bytes())
+    if fault == "dirty":
+        path.write_bytes(record.pack(owner, epoch + 1, checked))
+    if fault == "other_owner":
+        path.write_bytes(record.pack(b"x" * 32, epoch, checked))
+    if fault in ("missing", "legacy"):
+        path.unlink()
+    if fault == "legacy":
+        def legacy(row, body):
+            del body["proof_epoch"]
+            del body["event_bodies_sha256"]
+        _rewrite_generations(twin, legacy)
+    _inspect_crash(twin, None if fault == "legacy" else "checkpoint_closed")
+
+
+@pytest.mark.parametrize("phase", ["observer", "empty", "before_event", "after_event", "unlink"])
+def test_late_secret_process_exit_is_durably_refused(tmp_path, phase):
+    # A unique marker kept only in the private mirror. The child dies without shutdown.
+    script = """
+import os, sys, time
+from pathlib import Path
+from tests import enh06_scenario as scenario
+from base_harness import private_files
+from base_harness.run_checkpoint import CheckpointWriter
+
+phase = sys.argv[2]
+calls = 0
+marker = 'synthetic-late-private-marker'
+original = CheckpointWriter._encode_export
+def encode(self, participants):
+    participants["accumulator"].collections["skipped_intent_ids"].append(marker)
+    return original(self, participants)
+CheckpointWriter._encode_export = encode
+
+def stop(*args):
+    os._exit(73)
+
+def probe(*args):
+    global calls
+    calls += 1
+    if calls == 2:
+        writer = manager._runs[scenario.RUN_ID].checkpoint
+        if phase == 'observer':
+            writer.finish_close = lambda: None
+        if phase == 'empty':
+            private_files._FAULTS['checkpoint_empty_commit'] = stop
+        if phase == 'before_event':
+            writer._witness = stop
+        if phase == 'after_event':
+            def witness(reason):
+                CheckpointWriter._witness(writer, reason)
+                stop()
+            writer._witness = witness
+        if phase == 'unlink':
+            private_files._FAULTS['checkpoint_unlink'] = stop
+        harness._store.register_run_secrets(scenario.RUN_ID, marker)
+        if phase == 'observer':
+            stop()
+        time.sleep(10)
+    return 'ok'
+
+harness = scenario.build_harness(Path(sys.argv[1]), probe=probe)
+manager = harness.create_manager()
+manager.start_run(scenario.spec(), run_id=scenario.RUN_ID, recovery_binding=scenario.BINDING)
+"""
+    child = subprocess.run([sys.executable, "-c", script, str(tmp_path), phase], timeout=25)
+    assert child.returncode == 73
+    code = "checkpoint_empty" if phase == "before_event" else "checkpoint_closed"
+    _inspect_crash(tmp_path, code)
+    assert "synthetic-late-private-marker" not in json.dumps(_events(tmp_path / RUN))
+    log = tmp_path / RUN / "private" / "checkpoint.log"
+    assert not log.exists() or "synthetic-late-private-marker" not in log.read_text()

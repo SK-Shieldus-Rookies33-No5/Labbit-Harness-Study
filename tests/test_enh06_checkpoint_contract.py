@@ -276,6 +276,74 @@ def test_busy_close_steps_do_not_count_as_a_failed_attempt(tmp_path):
         pinned.close()
 
 
+@pytest.mark.parametrize("values, expected, failure", [
+    ([0, 42, None, 43], [0, 42, 43], False),
+    ([42, None, None, None], [42], True),
+    ([42, 0], [42], True),
+    ([-1], [], True),
+    ([False], [], True),
+])
+def test_traffic_sequence_never_falls_back_to_zero(tmp_path, values, expected, failure):
+    writer, _, _ = _writer(tmp_path)
+    pending = iter(values)
+
+    def traffic():
+        value = next(pending)
+        if value is None:
+            raise OSError("unavailable")
+        return value
+
+    writer.support.traffic_seq = traffic
+    try:
+        for i in range(len(expected) + int(failure)):
+            writer.commit_round(i, _export("ok"), first=i == 0)
+        with writer.store.connect() as db:
+            assert [s for s, in db.execute("SELECT traffic_seq FROM generations")] == expected
+        assert writer.reason is (CloseReason.WRITE_FAILED if failure else None)
+    finally:
+        writer.shutdown()
+
+
+@pytest.mark.parametrize("when", [
+    "token", "journal", "checkpoint_between_identity_reads", "checkpoint_unlink",
+])
+def test_cleanup_fences_new_owner_even_after_another_close(tmp_path, monkeypatch, when):
+    writer, pinned, _ = _writer(tmp_path)
+    path = pinned.run_dir / "private" / STORE_NAME
+    emitted = []
+    try:
+        writer.commit_round(0, _export("safe"), first=True)
+        writer.close(CloseReason.LOOP_EXIT)
+        writer.bind_emit(lambda *a, **kw: emitted.append(kw))
+        if when == "token":
+            with writer.store.connect() as db:
+                db.execute("UPDATE checkpoint_meta SET writer_token=?", (b"new",))
+            expected = path.read_bytes()
+        elif when == "journal":
+            expected = path.read_bytes()
+            path.with_name(run_checkpoint.JOURNAL_NAME).write_bytes(b"journal")
+        else:
+            expected = b"replacement"
+
+            def replace_store():
+                path.unlink()
+                path.write_bytes(expected)
+                path.chmod(0o600)
+                path.with_name(run_checkpoint.JOURNAL_NAME).write_bytes(b"journal")
+
+            monkeypatch.setitem(private_files._FAULTS, when, replace_store)
+        writer.finish_close()
+        assert writer.boundary() == run_checkpoint.CANCEL_SUPERSEDED
+        writer.finish_close()
+        assert path.read_bytes() == expected
+        if when != "checkpoint_unlink":
+            assert emitted == []
+        if when != "token":
+            assert path.with_name(run_checkpoint.JOURNAL_NAME).read_bytes() == b"journal"
+    finally:
+        writer.shutdown()
+
+
 def test_exception_in_loop_restores_outer_dispatch_recorder(tmp_path, monkeypatch):
     writer, pinned, _ = _writer(tmp_path)
 

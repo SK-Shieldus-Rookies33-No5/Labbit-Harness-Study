@@ -12,17 +12,21 @@ admission.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import sqlite3
 from _thread import LockType
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from base_harness import types
 from base_harness.deadline import Deadline
 from base_harness.discovery_release import export_release_checkpoint, restore_release_checkpoint
 from base_harness.run_checkpoint import (
     FORMAT_VERSION,
+    PROOF_RECORD,
     USER_VERSION,
     CheckpointCorrupt,
     CheckpointSupport,
@@ -728,15 +732,49 @@ def compat_document(
 
 
 # --------------------------------------------------------------------------- validation
-def _events(archive: sqlite3.Connection) -> list[tuple[int, str, dict[str, Any]]]:
+def _natural(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def _events(archive: sqlite3.Connection, run_id: str) -> list[tuple[int, str, dict[str, Any]]]:
     rows = archive.execute("SELECT seq, event, body FROM public_events ORDER BY seq").fetchall()
     out = []
     for seq, name, body in rows:
         try:
             parsed = json.loads(body)
-        except (TypeError, ValueError):
-            parsed = {}
-        out.append((int(seq), str(name), parsed if isinstance(parsed, dict) else {}))
+            if (
+                not isinstance(parsed, dict) or not _natural(seq) or seq == 0
+                or parsed["event"] != name or parsed["run_id"] != run_id
+                or not _natural(parsed["seq"]) or parsed["seq"] != seq
+                or not _natural(parsed["round_index"]) or not isinstance(parsed["data"], dict)
+            ):
+                raise ValueError
+            data = parsed["data"]
+            if TAIL_TABLE.get(name) in (INTENT, COMPLETION, LATE) and (
+                not isinstance(parsed["intent_id"], str) or not parsed["intent_id"]
+            ):
+                raise ValueError
+            if name == EngineEventType.INTENT_COMPLETED.value and (
+                not isinstance(data["stop_reason"], str) or not data["stop_reason"]
+                or not _natural(data["steps"]) or not _natural(data["tool_calls"])
+                or type(data["progressed"]) is not bool
+            ):
+                raise ValueError
+            if name == EngineEventType.WORKER_EVENT.value:
+                event = data["worker_event"]["event"]
+                if not isinstance(event, str) or not event:
+                    raise ValueError
+            if name == EngineEventType.CHECKPOINT_CLOSED.value and not isinstance(
+                data["reason"], str
+            ):
+                raise ValueError
+            if name == EngineEventType.ENGINE_RUN_STARTED.value and not isinstance(
+                data.get("constraints", {}), dict
+            ):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise RecoveryRefused("checkpoint_corrupt", "event body") from exc
+        out.append((seq, name, parsed))
     return out
 
 
@@ -748,7 +786,7 @@ def _table(db: sqlite3.Connection, name: str) -> bool:
 
 def check_archive(archive: sqlite3.Connection, run_id: str) -> list[tuple[int, str, dict]]:
     """Rows 4 to 8: the archive state that decides before the store is looked at."""
-    events = _events(archive)
+    events = _events(archive, run_id)
     names = {name for _s, name, _b in events}
     if _table(archive, "runs") and archive.execute(
         "SELECT 1 FROM runs WHERE run=? AND current IS NOT NULL", (run_id,)
@@ -759,7 +797,7 @@ def check_archive(archive: sqlite3.Connection, run_id: str) -> list[tuple[int, s
     if (
         _table(archive, "receipts")
         and archive.execute("SELECT 1 FROM receipts WHERE run=? LIMIT 1", (run_id,)).fetchone()
-    ) or EngineEventType.FINAL_SYNTHESIS.value in names:
+    ) or EngineEventType.FINAL_SYNTHESIS.value in names or _table(archive, "pending_finalization"):
         raise RecoveryRefused("finalization_started")
     for _seq, name, body in events:
         if name == EngineEventType.CHECKPOINT_CLOSED.value:
@@ -789,6 +827,96 @@ class _Generation:
     items_sha256: str
     body: bytes
     row_sha256: str
+
+
+def _validate_fields(states: Mapping[str, RestoredParticipant]) -> None:
+    """Validate the v1 writer's declarations, including explicitly empty collections."""
+    def require(valid: bool) -> None:
+        if not valid:
+            raise RecoveryRefused("checkpoint_corrupt", "participant fields")
+
+    def fields(name, numbers, collections=(), other=()):
+        state = states[name]
+        require(set(state.scalars) == {*numbers, *other})
+        require(all(_natural(state.scalars[k]) for k in numbers))
+        require(set(state.collections) == set(collections))
+        return state.scalars, state.collections
+
+    acc, col = fields(
+        ACCUMULATOR, (*_ACC_SCALARS, "release_withdrawals"),
+        (*_ACC_LISTS, *_ACC_DICTS, *_ACC_SETS, "nodes", "last_no_progress_candidates"),
+        ("token_usage",),
+    )
+    usage = acc["token_usage"]
+    require(isinstance(usage, dict))
+    for role, counts in usage.items():
+        require(isinstance(role, str) and isinstance(counts, dict))
+        require(all(isinstance(k, str) and _natural(v) for k, v in counts.items()))
+    require(len(col["last_no_progress_candidates"]) == 1)
+    for name in _ACC_DICTS:
+        keys = set()
+        for item in col[name]:
+            require(isinstance(item, list) and len(item) == 2)
+            key, value = item
+            if name == "_public_worker_findings":
+                require(isinstance(key, tuple) and len(key) == 2 and all(
+                    isinstance(k, str) for k in key
+                ))
+            else:
+                require(isinstance(key, str) and bool(key))
+            require(key not in keys)
+            keys.add(key)
+            if name == "worker_artifacts":
+                require(isinstance(value, types.WorkerExecutionArtifact) and value.intent_id == key)
+    for name in _ACC_SETS:
+        require(len(set(col[name])) == len(col[name]))
+    for name, cls in {
+        "decisions": PlannerDecision, "summaries": types.IntentExecutionSummary,
+        "assets": types.DiscoveredAsset, "nodes": types.ExplorationNode,
+        "edges": types.ExplorationEdge, "activity": types.ActivityRecord,
+        "findings": types.Finding, "public_findings": types.Finding,
+        "vulnerabilities": types.VulnerabilityRecord, "snapshots": types.EvidenceSnapshot,
+        "skipped_intent_ids": str, "incomplete_work": IncompleteWork,
+        "input_candidates": types.XssInputCandidate,
+        "candidate_assessments": types.XssCandidateAssessment,
+        "bola_candidates": types.BolaApiCandidate, "e2e_observations": types.E2EObservation,
+    }.items():
+        require(all(isinstance(item, cls) for item in col[name]))
+    flags = {"permission_round_handled", "sweep_latched", "sweep_open"}
+    other = flags | {"started_at", "work_elapsed_s"}
+    loop, texts = fields(LOOP, set(LOOP_SCALARS) - other, LOOP_TEXTS, other)
+    require(all(type(loop[k]) is bool for k in flags))
+    require(isinstance(loop["started_at"], str) and bool(loop["started_at"]))
+    require(loop["sweep_rounds_left"] <= loop["sweep_rounds_total"])
+    require(all(len(texts[k]) == 1 for k in LOOP_TEXTS))
+    require(texts["sweep_held_outcome"][0] in (None, "achieved", "incomplete"))
+    pending = texts["last_bola_pending"][0]
+    require(isinstance(pending, tuple) and all(isinstance(k, str) for k in pending))
+    pause, _ = fields(PAUSE, (), other=("total_paused_s",))
+    for value in (loop["work_elapsed_s"], pause["total_paused_s"]):
+        require(type(value) in (float, int) and math.isfinite(value) and value >= 0)
+    fields(AUTH_BUDGET, ("login_floor",))
+    if PI_TRANSCRIPT in states:
+        from base_harness.planner.pi_compaction import PiTranscriptState
+
+        scalars, parts = fields(
+            PI_TRANSCRIPT, ("entry_count", "compaction_count"), ("state", "entries")
+        )
+        require(len(parts["state"]) == 1)
+        transcript = PiTranscriptState.from_dict(pi_transcript_data(states[PI_TRANSCRIPT]))
+        require(transcript.compaction_count == scalars["compaction_count"])
+    if RUN_NOTES in states:
+        from base_harness.run_notes import STORE_VERSION, RunNote
+
+        names = ["note_count", "store_version"]
+        # Older v1 stores predate the high-water mark for removed notes.
+        if "last_note_number" in states[RUN_NOTES].scalars:
+            names.append("last_note_number")
+        notes, _ = fields(RUN_NOTES, names, ("notes",))
+        require(notes["store_version"] == STORE_VERSION)
+        require(notes.get("last_note_number", 0) <= 9999)
+        ids = {RunNote.from_dict(n).note_id for n in run_notes_data(states[RUN_NOTES])["notes"]}
+        require(len(ids) == notes["note_count"])
 
 
 def read_store(store: sqlite3.Connection, run_id: str) -> tuple[dict[str, Any], list[_Generation],
@@ -840,6 +968,14 @@ def read_store(store: sqlite3.Connection, run_id: str) -> tuple[dict[str, Any], 
         record = dict(zip(names, row, strict=True))
         if record["generation"] != expected or record["prev_sha256"] != prev:
             raise RecoveryRefused("checkpoint_corrupt", "chain")
+        for column in ("traffic_seq", "event_seq", "round_index", "wave"):
+            if not _natural(record[column]):
+                raise RecoveryRefused("checkpoint_corrupt", column)
+        if generations and (
+            record["traffic_seq"] < generations[-1].traffic_seq
+            or record["event_seq"] < generations[-1].event_seq
+        ):
+            raise RecoveryRefused("checkpoint_corrupt", "sequence regression")
         if generation_row_digest(record) != record["row_sha256"]:
             raise RecoveryRefused("checkpoint_corrupt", "row digest")
         prev = record["row_sha256"]
@@ -877,11 +1013,15 @@ def read_store(store: sqlite3.Connection, run_id: str) -> tuple[dict[str, Any], 
     known = {
         **PARTICIPANT_VERSIONS, **OPTIONAL_PARTICIPANT_VERSIONS, **RUN_NOTES_PARTICIPANT_VERSIONS,
     }
-    if not set(PARTICIPANT_VERSIONS) <= set(heads) <= set(known):
+    if not isinstance(heads, dict) or not set(PARTICIPANT_VERSIONS) <= set(heads) <= set(known):
         raise RecoveryRefused("checkpoint_corrupt", "participants")
     states: dict[str, RestoredParticipant] = {}
     for name, head in heads.items():
-        if head.get("version") != known[name]:
+        if not isinstance(head, dict) or not isinstance(head.get("scalars"), dict) or (
+            not isinstance(head.get("counts"), dict)
+        ):
+            raise RecoveryRefused("checkpoint_corrupt", "participant header")
+        if type(head.get("version")) is not int or head["version"] != known[name]:
             raise RecoveryRefused("checkpoint_compat_mismatch", f"participant {name}")
         try:
             scalars = {key: decode(value) for key, value in head["scalars"].items()}
@@ -890,7 +1030,7 @@ def read_store(store: sqlite3.Connection, run_id: str) -> tuple[dict[str, Any], 
         collections: dict[str, list[Any]] = {}
         for collection, count in head["counts"].items():
             stored = decoded.pop((name, collection), {})
-            if sorted(stored) != list(range(count)):
+            if not _natural(count) or len(stored) != count or sorted(stored) != list(range(count)):
                 raise RecoveryRefused("checkpoint_corrupt", "collection length")
             collections[collection] = [stored[i] for i in range(count)]
         states[name] = RestoredParticipant(head["version"], scalars, collections)
@@ -898,6 +1038,17 @@ def read_store(store: sqlite3.Connection, run_id: str) -> tuple[dict[str, Any], 
         raise RecoveryRefused("checkpoint_corrupt", "unknown collection")
     if meta["run_id"] != run_id:
         raise RecoveryRefused("checkpoint_run_mismatch")
+    try:
+        _validate_fields(states)
+        compat = json.loads(meta["compat_json"])
+        if "participants" in compat:
+            declared = compat["participants"]
+            if (RUN_NOTES in states) != (RUN_NOTES in declared) or (
+                PI_TRANSCRIPT in states and PI_TRANSCRIPT not in declared
+            ):
+                raise RecoveryRefused("checkpoint_corrupt", "optional participant")
+    except (TypeError, ValueError, OverflowError, KeyError, IndexError, AttributeError) as exc:
+        raise RecoveryRefused("checkpoint_corrupt", "participant fields") from exc
     return meta, generations, states
 
 
@@ -916,6 +1067,7 @@ def validate_recovery(
     archive: sqlite3.Connection,
     store: sqlite3.Connection | None,
     binding_check: Callable[[Mapping[str, Any], Mapping[str, RestoredParticipant]], None],
+    proof: bytes | None = None,
 ) -> ResumePlan:
     """Rows 4 to 17 on snapshots, in order; the first failing row decides the code."""
     events = check_archive(archive, run_id)
@@ -923,6 +1075,17 @@ def validate_recovery(
         raise RecoveryRefused("checkpoint_missing")
     meta, generations, states = read_store(store, run_id)
     head = generations[-1]
+    # Old generations have no observer epoch or body digest. Never downgrade a new head.
+    header = json.loads(head.body)
+    if "proof_epoch" in header or proof is not None:
+        if proof is None or len(proof) != PROOF_RECORD.size:
+            raise RecoveryRefused("checkpoint_closed", "late_secret")
+        owner, observed, checked = PROOF_RECORD.unpack(proof)
+        if (
+            owner != hashlib.sha256(meta["writer_token"]).digest() or observed != checked
+            or not _natural(header.get("proof_epoch")) or observed < header["proof_epoch"]
+        ):
+            raise RecoveryRefused("checkpoint_closed", "late_secret")
     # Row 13: the archive must not be behind the store.
     max_seq = events[-1][0] if events else 0
     if max_seq < head.event_seq:
@@ -930,12 +1093,19 @@ def validate_recovery(
     pairs = [(seq, name) for seq, name, _b in events if seq <= head.event_seq]
     if events_digest(pairs) != head.events_sha256:
         raise RecoveryRefused("archive_behind_checkpoint", "events digest")
+    if "event_bodies_sha256" in header or "proof_epoch" in header:
+        hasher = hashlib.sha256()
+        for seq, name, body in events:
+            if seq <= head.event_seq:
+                hasher.update(canonical([seq, name, body]))
+        if hasher.hexdigest() != header.get("event_bodies_sha256"):
+            raise RecoveryRefused("archive_behind_checkpoint", "event bodies")
     traffic_max = 0
     if _table(archive, "traffic_entries"):
         (traffic_max,) = archive.execute(
             "SELECT coalesce(max(seq),0) FROM traffic_entries WHERE run_id=?", (run_id,)
         ).fetchone()
-    if traffic_max < head.traffic_seq:
+    if not _natural(traffic_max) or traffic_max < head.traffic_seq:
         raise RecoveryRefused("archive_behind_checkpoint", "traffic")
     plan = _classify_tail(run_id, meta, generations, states, events, traffic_max)
     # Rows 15 to 17 belong to the entry point's rebuilt spec and description.
@@ -962,23 +1132,32 @@ def _classify_tail(
             raise RecoveryRefused("checkpoint_corrupt", "dispatch after head")
     named: dict[str, tuple[int, int, int]] = {}
     decision: PlannerDecision | None = None
-    dispatch_intents: list[tuple[int, set[str]]] = []
+    dispatched_at: dict[str, int] = {}
     for gen in dispatches:
         try:
             body = json.loads(gen.body)
-            ids = {str(decode(item["id"])) for item in body["intents"]}
+            if (
+                body["wave"] != gen.wave or body["round_index"] != gen.round_index
+                or not isinstance(body["intents"], list) or not body["intents"]
+            ):
+                raise CheckpointCorrupt("dispatch")
             for item in body["intents"]:
+                intent = decode(item["id"])
                 reserved = item["reserved"]
-                named[str(decode(item["id"]))] = (
-                    int(reserved[0]), int(reserved[1]), int(reserved[2])
-                )
+                if (
+                    not isinstance(intent, str) or not intent or intent in named
+                    or not isinstance(reserved, list) or len(reserved) != 3
+                    or not all(_natural(v) for v in reserved) or reserved[0] != 1
+                ):
+                    raise CheckpointCorrupt("dispatch")
+                named[intent] = tuple(reserved)
+                dispatched_at[intent] = gen.event_seq
             if gen.wave == 0 and "decision" in body:
                 decision = decode(body["decision"])
                 if not isinstance(decision, PlannerDecision):
                     raise CheckpointCorrupt("decision")
         except (ValueError, KeyError, TypeError, CheckpointCorrupt) as exc:
             raise RecoveryRefused("checkpoint_corrupt", "dispatch body") from exc
-        dispatch_intents.append((gen.event_seq, ids))
     try:
         compat = json.loads(bytes(meta["compat_json"]))
     except ValueError as exc:
@@ -1022,16 +1201,14 @@ def _classify_tail(
         intent = _intent(body)
         if intent not in named:
             raise RecoveryRefused("tail_unaccounted")
+        if seq <= dispatched_at[intent] or intent in completed:
+            raise RecoveryRefused("tail_unaccounted", "intent order")
         seen_intents.add(intent)
         if kind == COMPLETION:
             completed[intent] = seq
-    for wave_seq, ids in dispatch_intents:
-        if not any(
-            seq > wave_seq and _intent(body) in ids
-            for seq, name, body in tail
-            if TAIL_TABLE.get(name) in (INTENT, COMPLETION)
-        ):
-            raise RecoveryRefused("tail_unbound")
+    bound = {dispatched_at[intent] for intent in seen_intents}
+    if len(bound) != len(dispatches):
+        raise RecoveryRefused("tail_unbound")
     dispatched = tuple(intent for intent in named if intent in seen_intents)
     interrupted = tuple(i for i in named if i not in completed)
     result_lost = tuple(i for i in named if i in completed)

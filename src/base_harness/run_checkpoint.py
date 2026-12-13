@@ -19,12 +19,14 @@ import enum
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
+import struct
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -38,6 +40,8 @@ FORMAT_VERSION = 1
 USER_VERSION = 1
 STORE_NAME = "run_checkpoint.sqlite3"
 JOURNAL_NAME = f"{STORE_NAME}-journal"
+PROOF_NAME = "run_checkpoint.proof"
+PROOF_RECORD = struct.Struct(">32sQQ")  # writer digest, observed epoch, verified epoch
 PRIVATE_LOG = "checkpoint.log"
 ITEM_MAX_BYTES = 1 << 20
 PROOF_WINDOW = 8192
@@ -408,7 +412,10 @@ def decode(node: Any) -> Any:
         if tag == "z":
             return frozenset(decode(v) for v in body)
         if tag == "d":
-            return {decode(k): decode(v) for k, v in body}
+            result = {decode(k): decode(v) for k, v in body}
+            if len(result) != len(body):
+                raise CheckpointCorrupt("duplicate key")
+            return result
         if tag == "c":
             name, fields = body
             cls = _DATACLASSES[name]
@@ -648,6 +655,9 @@ class CheckpointStore:
             hook = _FAULTS.get("checkpoint_between_identity_reads")
             if hook is not None:
                 hook()
+            if (self.pinned.identity(STORE_NAME) != self.identity
+                    or self.pinned.identity(JOURNAL_NAME) is not None):
+                raise _Superseded("store identity changed during open")
             for pragma in _PRAGMAS:
                 db.execute(pragma).fetchall()
             if self.pinned.identity(STORE_NAME) != self.identity:
@@ -738,9 +748,12 @@ class CheckpointWriter:
         self._flag = threading.Lock()
         self._cond = threading.Condition(self._flag)
         self._io = threading.Lock()
+        self._closing = threading.Lock()
+        self._removed = False
         self._tl = threading.local()
         self._latched = False
         self._reason: CloseReason | None = None
+        self._ownership_lost = False
         self._steps: dict[str, str] = {}
         self._attempts = 0
         self._superseded_reported = False
@@ -752,6 +765,13 @@ class CheckpointWriter:
         self._mirror: dict[tuple[str, str, int], tuple[str, ...]] = {}
         self._mirror_generations: dict[int, tuple[str, ...]] = {}
         self._mirror_pending: tuple[str, ...] = ()
+        self._traffic_seq = 0
+        self._emptied = False
+        self._proof_fd = -1
+        self._proof_identity = None
+        self._epoch = 0
+        self._body_hasher = hashlib.sha256()
+        self._body_seq = 0
         self._head_generation = 0
         self._head_sha = ""
         self._event_hasher = hashlib.sha256()
@@ -778,7 +798,7 @@ class CheckpointWriter:
     @property
     def reason(self) -> CloseReason | None:
         with self._flag:
-            return self._reason
+            return CloseReason.SUPERSEDED if self._ownership_lost else self._reason
 
     def _recorded_any(self) -> bool:
         return any(self._steps.get(step) == "done" for step in _STEPS)
@@ -787,14 +807,15 @@ class CheckpointWriter:
     def close_unrecorded(self) -> bool:
         with self._flag:
             return (
-                self._latched and self._reason is not CloseReason.SUPERSEDED
+                self._latched and not self._ownership_lost
                 and self._attempts > 0 and not self._recorded_any()
             )
 
     @property
     def scrub_pending(self) -> bool:
         with self._flag:
-            latched, reason = self._latched, self._reason
+            latched = self._latched
+            reason = CloseReason.SUPERSEDED if self._ownership_lost else self._reason
         if not latched or reason is CloseReason.SUPERSEDED or self.store is None:
             return False
         try:
@@ -807,7 +828,8 @@ class CheckpointWriter:
         if self.shadow:
             return {"state": "unavailable", "reason": "shadow"}
         with self._flag:
-            latched, reason = self._latched, self._reason
+            latched = self._latched
+            reason = CloseReason.SUPERSEDED if self._ownership_lost else self._reason
         if not latched:
             return {"state": "active", "head_generation": self._head_generation}
         out: dict[str, Any] = {"state": "unavailable", "reason": reason.value if reason else ""}
@@ -839,6 +861,8 @@ class CheckpointWriter:
     def close(self, reason: CloseReason) -> bool:
         """Step 1: latch. The first close wins; the latch is never cleared. No I/O."""
         with self._cond:
+            if reason is CloseReason.SUPERSEDED:
+                self._ownership_lost = True
             if self._latched:
                 return False
             self._latched = True
@@ -866,15 +890,35 @@ class CheckpointWriter:
 
     _wake_pending = False
 
+    def _record_proof(self, verified: int) -> None:
+        # The descriptor pins this writer's file, even across a directory entry replacement.
+        record = PROOF_RECORD.pack(hashlib.sha256(self._token).digest(), self._epoch, verified)
+        if os.pwrite(self._proof_fd, record, 0) != len(record):
+            raise OSError("short proof record")
+        os.fsync(self._proof_fd)
+
+    def _start_proof(self) -> None:
+        self._proof_identity = self.pinned.create_file(PROOF_NAME)
+        self._proof_fd = os.open(
+            PROOF_NAME, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=self.pinned.private_fd,
+        )
+        st = os.fstat(self._proof_fd)
+        if (st.st_dev, st.st_ino) != self._proof_identity:
+            raise _Superseded("proof identity")
+        self._record_proof(0)
+        self.pinned.fsync()
+
     def observe_secret_forms(self, forms: tuple[str, ...]) -> None:
-        """The late-secret observer: search the mirror, latch, wake the closer. Takes the flag
-        lock and nothing else; opens no database and emits nothing; never raises."""
-        try:
-            if not forms:
+        """Durably invalidate before inspecting the mirror. Never acquire a SQLite lock."""
+        if not forms:
+            return
+        with self._cond:
+            if (self._proof_fd < 0 or self._ownership_lost
+                    or self._reason is CloseReason.LATE_SECRET):
                 return
-            with self._cond:
-                if self._latched:
-                    return
+            try:
+                self._epoch += 1
+                self._record_proof(self._epoch - 1)
                 hit = any(
                     form and form in text
                     for texts in (
@@ -884,25 +928,26 @@ class CheckpointWriter:
                     for text in texts
                     for form in forms
                 )
-                if not hit:
+                if not hit and not self._latched:
+                    self._record_proof(self._epoch)
                     return
+            except OSError:
+                # Even if a write fails, a missing/truncated proof cannot authorize recovery.
+                with suppress(OSError):
+                    os.ftruncate(self._proof_fd, 0)
+                    os.fsync(self._proof_fd)
+            except Exception:
+                pass
+            if not self._latched:
                 self._latched = True
                 self._reason = CloseReason.LATE_SECRET
                 self._steps = {step: "pending" for step in _STEPS}
-                self._wake_pending = True
-                self._cond.notify_all()
-        except Exception:
-            with suppress(Exception), self._cond:
-                if not self._latched:
-                    self._latched = True
-                    self._reason = CloseReason.LATE_SECRET
-                    self._steps = {step: "pending" for step in _STEPS}
-                    self._wake_pending = True
-                    self._cond.notify_all()
+            self._wake_pending = True
+            self._cond.notify_all()
 
     def _claim(self, step: str) -> bool:
         with self._flag:
-            if self._steps.get(step) != "pending":
+            if self._ownership_lost or self._steps.get(step) != "pending":
                 return False
             self._steps[step] = "running"
             return True
@@ -916,8 +961,16 @@ class CheckpointWriter:
         exception. Runs only on a thread that holds no lock."""
         if getattr(self._tl, "in_commit", False):
             raise RuntimeError("finish_close inside a commit")
+        if not self._closing.acquire(blocking=False):
+            return
+        try:
+            self._finish_close()
+        finally:
+            self._closing.release()
+
+    def _finish_close(self) -> None:
         with self._flag:
-            if not self._latched or self._reason is CloseReason.SUPERSEDED or self.shadow:
+            if not self._latched or self._ownership_lost or self.shadow:
                 return
             reason = self._reason
         claimed = False
@@ -934,14 +987,36 @@ class CheckpointWriter:
             if claimed and not self._recorded_any():
                 self._attempts += 1
 
+    def _check_owner(self, db: sqlite3.Connection) -> None:
+        head = (0, "") if self._emptied else (self._head_generation, self._head_sha)
+        meta = db.execute(
+            "SELECT writer_token,head_generation,head_sha256 FROM checkpoint_meta WHERE singleton=1"
+        ).fetchone()
+        if meta != (self._token, *head) or self.pinned.identity(STORE_NAME) != self.store.identity:
+            raise _Superseded("fence")
+        if self._proof_identity and self.pinned.identity(PROOF_NAME) != self._proof_identity:
+            raise _Superseded("proof fence")
+
+    def _cleanup_owner(self) -> None:
+        # Never open SQLite on a replacement journal, even to check the token.
+        directory = os.fstat(self.pinned.private_fd)
+        if (
+            self.pinned.identity("private", where="run") != (directory.st_dev, directory.st_ino)
+            or self.pinned.identity(STORE_NAME) != self.store.identity
+            or self.pinned.identity(JOURNAL_NAME) is not None
+        ):
+            raise _Superseded("cleanup identity")
+
     def _empty(self) -> bool:
         assert self.store is not None
+        if self._removed:
+            return True
         with self._io:
             try:
-                if self.pinned.identity(STORE_NAME) is None:
-                    return True
+                self._cleanup_owner()
                 with self.store.connect() as db:
                     db.execute("BEGIN IMMEDIATE")
+                    self._check_owner(db)
                     db.execute("DELETE FROM checkpoint_items")
                     db.execute("DELETE FROM generations")
                     db.execute(
@@ -949,9 +1024,15 @@ class CheckpointWriter:
                         "WHERE singleton=1"
                     )
                     _fault_point("checkpoint_empty_commit")
+                    if self.pinned.identity(STORE_NAME) != self.store.identity:
+                        raise _Superseded("empty identity")
                     db.execute("COMMIT")
+                    self._emptied = True
                 self.transactions.append("empty")
                 return True
+            except _Superseded:
+                self.close(CloseReason.SUPERSEDED)
+                return False
             except Exception:
                 return False
 
@@ -962,18 +1043,30 @@ class CheckpointWriter:
             return False
         try:
             record = emit(_types.EngineEventType.CHECKPOINT_CLOSED, reason=reason.value)
+            return int(getattr(record, "seq", 0) or 0) > 0
         except Exception:
             return False
-        return int(getattr(record, "seq", 0) or 0) > 0
 
     def _unlink(self, reason: CloseReason | None) -> bool:
         assert self.store is not None
         with self._io:
             try:
                 _fault_point("checkpoint_unlink")
-                self.pinned.unlink(STORE_NAME)
-                self.pinned.unlink(JOURNAL_NAME)
+                if not self._removed:
+                    self._cleanup_owner()
+                    with self.store.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        self._check_owner(db)
+                        self._cleanup_owner()
+                        self.pinned.unlink(STORE_NAME)
+                        self._removed = True
+                if (self._proof_identity
+                        and self.pinned.identity(PROOF_NAME) == self._proof_identity):
+                    self.pinned.unlink(PROOF_NAME)
                 self.pinned.fsync()
+            except _Superseded:
+                self.close(CloseReason.SUPERSEDED)
+                return False
             except Exception:
                 return False
         self._log(f"closed reason={reason.value if reason else ''}")
@@ -987,7 +1080,8 @@ class CheckpointWriter:
         the store was superseded, or a close is still recorded nowhere after one more attempt.
         """
         with self._flag:
-            latched, reason = self._latched, self._reason
+            latched = self._latched
+            reason = CloseReason.SUPERSEDED if self._ownership_lost else self._reason
             pending = any(self._steps.get(step) == "pending" for step in _STEPS)
             had_attempt = self._attempts > 0 and not self._recorded_any()
         if not latched:
@@ -999,6 +1093,8 @@ class CheckpointWriter:
             return CANCEL_SUPERSEDED if first else None
         if pending:
             self.finish_close()
+            if self.reason is CloseReason.SUPERSEDED:
+                return self.boundary()
             if had_attempt and self.close_unrecorded:
                 return CANCEL_CLOSE_UNRECORDED
         return None
@@ -1007,7 +1103,7 @@ class CheckpointWriter:
         """The check before the post-loop cancellation check: True when the close is latched and
         still recorded nowhere after one more attempt."""
         with self._flag:
-            if not self._latched or self._reason is CloseReason.SUPERSEDED or self.shadow:
+            if not self._latched or self._ownership_lost or self.shadow:
                 return False
             if self._recorded_any():
                 return False
@@ -1027,13 +1123,17 @@ class CheckpointWriter:
         if self._closer is not None and self._closer is not threading.current_thread():
             self._closer.join(timeout=5)
         with self._flag:
-            latched = self._latched and self._reason is not CloseReason.SUPERSEDED
+            latched = self._latched and not self._ownership_lost
         if latched and not self.shadow:
             with suppress(Exception):
                 self.finish_close()
         if not self.shadow:
             with suppress(Exception):
                 self.support.set_observer(None)
+        with self._flag:
+            if self._proof_fd >= 0:
+                os.close(self._proof_fd)
+                self._proof_fd = -1
         if self.pinned is not None:
             self.pinned.close()
 
@@ -1096,7 +1196,8 @@ class CheckpointWriter:
                         self.support.ensure_run_index()
                         if not self.shadow:
                             # Late secrets (3.4): a value registered after a proof re-checks
-                            # every text the file holds; the callback takes the flag lock only.
+                            # every text the file holds before its proof can be renewed.
+                            self._start_proof()
                             self.support.set_observer(self.observe_secret_forms)
                 except Exception:
                     return self._latch(CloseReason.COVERAGE_UNVERIFIED)
@@ -1187,6 +1288,25 @@ class CheckpointWriter:
         self.close(reason)
         return self.reason
 
+    def _archive_proof(self, body: bytes) -> bytes:
+        """Bind the persisted public bodies (after masking/projection) incrementally."""
+        extra = {"proof_epoch": self._epoch}
+        if self.pinned.identity("run.sqlite3", where="run") is not None:
+            if self._event_seq > self._body_seq:
+                target = f"file:/proc/self/fd/{self.pinned.run_fd}/run.sqlite3?mode=ro"
+                with closing(sqlite3.connect(target, uri=True)) as db:
+                    for seq, name, raw in db.execute(
+                        "SELECT seq,event,body FROM public_events WHERE seq>? AND seq<=? "
+                        "ORDER BY seq",
+                        (self._body_seq, self._event_seq),
+                    ):
+                        self._body_hasher.update(canonical([seq, name, json.loads(raw)]))
+                        self._body_seq = seq
+                if self._body_seq != self._event_seq:
+                    raise ValueError("missing archived event")
+            extra["event_bodies_sha256"] = self._body_hasher.hexdigest()
+        return canonical({**json.loads(body), **extra})
+
     def _write(
         self,
         *,
@@ -1201,6 +1321,20 @@ class CheckpointWriter:
         generation_texts: tuple[str, ...],
     ) -> CloseReason | None:
         assert self.store is not None
+        for attempt in range(3):
+            try:
+                traffic = self.support.traffic_seq()
+                break
+            except Exception:
+                if attempt == 2:
+                    return self._latch(CloseReason.WRITE_FAILED)
+                self._sleep(0.01)
+        if type(traffic) is not int or not self._traffic_seq <= traffic < 2**63:
+            return self._latch(CloseReason.WRITE_FAILED)
+        try:
+            body = self._archive_proof(body)
+        except (ValueError, OSError, sqlite3.Error, PathUntrusted):
+            return self._latch(CloseReason.WRITE_FAILED)
         generation = self._head_generation + 1
         row: dict[str, Any] = {
             "generation": generation,
@@ -1210,29 +1344,19 @@ class CheckpointWriter:
             "committed_at": _now(),
             "event_seq": self._event_seq,
             "events_sha256": self._event_hasher.hexdigest(),
-            "traffic_seq": 0,
+            "traffic_seq": traffic,
             "items_sha256": items_digest(
                 (p, c, o, sha) for (p, c, o), sha in all_rows.items()
             ),
             "body": body,
             "prev_sha256": self._head_sha,
         }
-        try:
-            row["traffic_seq"] = int(self.support.traffic_seq())
-        except Exception:
-            row["traffic_seq"] = 0
         row["row_sha256"] = generation_row_digest(row)
         with self._io:
             try:
                 with self.store.connect() as db:
                     db.execute("BEGIN IMMEDIATE")
-                    meta = db.execute(
-                        "SELECT writer_token, head_generation, head_sha256 FROM checkpoint_meta"
-                    ).fetchone()
-                    if meta is None or (bytes(meta[0]), meta[1], meta[2]) != (
-                        self._token, self._head_generation, self._head_sha
-                    ):
-                        raise _Superseded("fence")
+                    self._check_owner(db)
                     for (participant, collection, ordinal), (data, sha, _t) in upserts.items():
                         db.execute(
                             "INSERT OR REPLACE INTO checkpoint_items VALUES(?,?,?,?,?,?)",
@@ -1262,6 +1386,9 @@ class CheckpointWriter:
                         db.execute("ROLLBACK")
                         return self.reason
                     db.execute("COMMIT")
+                    self._head_generation = generation
+                    self._head_sha = row["row_sha256"]
+                    self._traffic_seq = traffic
             except _Superseded:
                 self.close(CloseReason.SUPERSEDED)
                 return CloseReason.SUPERSEDED
@@ -1269,8 +1396,6 @@ class CheckpointWriter:
                 return self._latch(CloseReason.WRITE_FAILED)
         self.transactions.append(kind)
         self.commits += 1
-        self._head_generation = generation
-        self._head_sha = row["row_sha256"]
         self._digests = dict(all_rows)
         with self._flag:
             self._mirror = dict(mirror)
