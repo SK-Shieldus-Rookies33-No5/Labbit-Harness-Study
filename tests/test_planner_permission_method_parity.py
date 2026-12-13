@@ -117,8 +117,11 @@ def _validator_method_rejected(engine, request) -> bool:
         )
     except PlannerError as exc:
         label = f"permission_requests[0] ({request['tool']} {request['method']})"
-        assert label in str(exc), f"rejected for another reason: {exc}"
-        return True
+        if label in str(exc):
+            return True
+        # URL syntax rules (Iter53b) are a separate mirror, see test_permission_url_validation.
+        assert "permission_requests[0].url (" in str(exc), f"rejected for another reason: {exc}"
+        return False
     return False
 
 

@@ -517,6 +517,7 @@ def test_denied_planner_permission_does_not_start_worker(tmp_path):
     assert result.status == "completed"
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_invalid_query_permission_is_revised_reviewed_and_resumed(tmp_path):
     cfg = load_experiment(write(tmp_path, BASE))
     model = PermissionScripted("http://127.0.0.1:9/*?token=PRIVATE_MARKER")
@@ -560,6 +561,7 @@ def test_reviewer_requests_one_revision_then_approves_same_task(tmp_path):
     assert seen[1][1]["candidate"]["url"] == "http://127.0.0.1:9/*"
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_shipped_run_path_resumes_A_B_C_with_pinned_documents(tmp_path):
     cfg = load_experiment(write(tmp_path, mutated(
         budgets={"max_rounds": 1, "max_intents_per_round": 3, "max_concurrency": 1}
@@ -616,6 +618,7 @@ def test_shipped_run_path_resumes_A_B_C_with_pinned_documents(tmp_path):
     assert b"private-before" not in Path(result.events_path).read_bytes()
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_auto_mode_records_revised_approval_mode(tmp_path):
     cfg = load_experiment(write(tmp_path, BASE))
     model = PermissionScripted("http://127.0.0.1:9/*?token=PRIVATE_MARKER")

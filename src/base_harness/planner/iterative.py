@@ -3783,6 +3783,7 @@ def validate_decision_payload(
         spec_tool = catalog.get(request["tool"])
         if spec_tool is not None:
             errors.extend(_permission_method_errors(index, request, spec_tool))
+            errors.extend(_permission_url_errors(index, request))
     raw_mapping = data.get("permission_intents", {})
     # Only canonical index keys ("0", "1", ...): an alias such as "00" or "+0" would
     # otherwise overwrite another request's owners after int conversion.
@@ -4170,6 +4171,60 @@ def _permission_method_errors(
                 "max_calls 1 (exact one-use request)"
             )
     return errors
+
+
+# Tools whose grant may carry a query string (the gate binds them to one exact request).
+_QUERY_PERMISSION_TOOLS = frozenset({"bola_send_normal_post_preview", "http_send"})
+# Tools whose grant binds one exact URL: `*` is refused in its path and query.
+_EXACT_URL_PERMISSION_TOOLS = frozenset({
+    "bola_send_normal_post_preview", *BROWSER_E2E_PERMISSION_TOOLS,
+})
+
+
+def _permission_url_errors(index: int, request: Mapping[str, Any]) -> list[str]:
+    """Static URL syntax rules of the run's approval gate for one permission request.
+
+    Mirrors every `invalid_url` check of the permission gate in `app.py` (Iter53b): live run
+    38358076 ended with permission_denied (invalid_url) on a request the validator had
+    accepted, so the planner lost its in-round correction retry. Exactly the gate's rules,
+    no stricter: absolute http(s) URL with a host, no `*` or credentials in the host, no
+    `#fragment`, a `?query` only on `http_send` / `bola_send_normal_post_preview`, and no
+    `*` in path or query on exact-URL tools (BOLA preview, browser E2E, query-bearing
+    `http_send`). The query-bearing `http_send` POST/max_calls rule is in
+    `_permission_method_errors`. Scope (`url_scope_rejected`) stays with the gate, which
+    keeps enforcing all of these rules.
+    """
+    name, raw_url = request["tool"], request["url"]
+    label = f"permission_requests[{index}].url ({name})"
+    try:
+        parsed = urlsplit(raw_url)
+        hostname = parsed.hostname
+        has_credentials = parsed.username is not None or parsed.password is not None
+    except ValueError:
+        return [f"{label}: {raw_url!r} is not a parseable URL; use https://host/path"]
+    problems: list[str] = []
+    if parsed.scheme not in {"http", "https"} or not hostname:
+        problems.append("must be an absolute http(s) URL with a host (https://host/path)")
+    if "*" in parsed.netloc:
+        problems.append("must not contain `*` in the host; name the exact host")
+    if has_credentials:
+        problems.append("must not embed user:password@ credentials")
+    if parsed.fragment:
+        problems.append("must not contain a #fragment; drop it")
+    if parsed.query and name not in _QUERY_PERMISSION_TOOLS:
+        problems.append(
+            f"must not contain a ?query for {name}; request the path only "
+            "(a query is allowed only on a 1-call http_send POST)"
+        )
+    exact_url = name in _EXACT_URL_PERMISSION_TOOLS or (
+        name == "http_send" and bool(parsed.query)
+    )
+    if exact_url and ("*" in parsed.path or "*" in parsed.query):
+        problems.append(
+            f"must not contain `*` in the path or query for {name}; "
+            "this grant binds one exact URL"
+        )
+    return [f"{label}: {problem}" for problem in problems]
 
 
 _SALVAGE_REASON_CHARS = 500

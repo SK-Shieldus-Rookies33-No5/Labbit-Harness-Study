@@ -18,3 +18,15 @@ def _no_planner_in_round_retry_sleep(monkeypatch):
     from base_harness.planner import iterative
 
     monkeypatch.setattr(iterative, "_in_round_retry_sleep", lambda _seconds: None)
+
+
+@pytest.fixture
+def gate_only_permission_urls(monkeypatch):
+    """Let a scripted planner's malformed permission URL reach the run's approval gate.
+
+    The planner validator rejects the gate's `invalid_url` cases early (Iter53b,
+    `iterative._permission_url_errors`). Tests of the gate's own invalid_url denial and the
+    permission revision/recovery it triggers opt out of that mirror with this fixture."""
+    from base_harness.planner import iterative
+
+    monkeypatch.setattr(iterative, "_permission_url_errors", lambda _index, _request: [])

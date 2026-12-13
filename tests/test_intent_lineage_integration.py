@@ -1914,6 +1914,7 @@ def test_ae2_1_rejected_consumer_and_independent_intent_through_every_stage():
     assert [len(d.intents) for d in state.decisions] == [3, 1, 1, 0, 1, 0]
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_ae2_1_rejected_consumer_and_independent_intent_through_permission_recovery(tmp_path):
     from base_harness.engine.permissions import PermissionWindow
 
@@ -2336,6 +2337,11 @@ from base_harness.config import HarnessConfig, ModelConfig, PolicyConfig
 from base_harness.model.openai_compat import ExchangeHTTPClient, OpenAICompatClient
 from base_harness.run_db import RunDB
 from base_harness.types import ObjectiveSpec, RunConstraints, ScopeSpec
+from base_harness.planner import iterative as _iterative
+
+# Same opt-out as the `gate_only_permission_urls` fixture (absent on the 298520b tree).
+if hasattr(_iterative, "_permission_url_errors"):
+    _iterative._permission_url_errors = lambda _index, _request: []
 
 out = Path(sys.argv[1])
 config = json.loads(Path(sys.argv[2]).read_text())
@@ -2522,6 +2528,7 @@ def test_int3_initial_approval_fence_through_the_assembled_gate_and_proxy_guard(
     assert target_server.calls == [("GET", "/own")]
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_int3_revised_approval_fence_through_the_assembled_recovery_gate(
     tmp_path, monkeypatch, target_server,
 ):
@@ -2557,6 +2564,7 @@ def test_int3_revised_approval_fence_through_the_assembled_recovery_gate(
     assert target_server.calls == [("GET", "/own")]
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 @pytest.mark.parametrize("path", ["initial", "revised"])
 def test_int3_legacy_control_has_no_grant_index_and_the_same_grants(
     tmp_path, monkeypatch, target_server, path, old_tree,

@@ -1008,6 +1008,7 @@ def _recovery_run(tmp_path, **constraints: Any):
         **constraints, **NO_FLOOR)
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_block4_permission_recovery_refuses_a_retry_the_fit_left_below_its_floor(
         tmp_path, fence):
     # Three tool calls left: the fit gives a2 3 against the hint of 4, which the ordinary
@@ -1023,6 +1024,7 @@ def test_block4_permission_recovery_refuses_a_retry_the_fit_left_below_its_floor
     assert skip.data["permission_fenced"] == ((0, 2, 0),)
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_block4_pair_recovery_runs_the_retry_when_the_fit_keeps_its_floor(tmp_path, fence):
     run = _recovery_run(tmp_path, max_total_tool_calls=8)
     assert run.worker.started == ["a1", "a2"]
@@ -1068,6 +1070,7 @@ def test_rereview_block1_a_budget_dropped_dependent_of_a_refused_retry_is_fenced
     assert fence == [(TARGET + "/d", 0)]
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_rereview_block4_a_shared_grant_whose_last_owner_a_recovery_wave_drops_is_fenced(
         tmp_path, fence):
     # Request 0 is shared by s2 and q2. In the first recovery wave p2 takes the run's last
@@ -1091,6 +1094,7 @@ def test_rereview_block4_a_shared_grant_whose_last_owner_a_recovery_wave_drops_i
     assert fence == [(X, 0)]
 
 
+@pytest.mark.usefixtures("gate_only_permission_urls")
 def test_rereview_block3_a_sweep_round_through_recovery_keeps_the_reserve_and_the_complete(
         tmp_path, settled):
     # The sweep round's retry a3 owns a denied request; recovery approves the revision and,
