@@ -741,3 +741,176 @@ def test_ui_start_and_recovery_rebuild_a_maximal_catalog(tmp_path, monkeypatch) 
             service._close_unregistered_harness(prepared.harness)
     finally:
         service.close()
+
+
+# --------------------------------------------------------------------------- review round 2
+
+
+def test_engine_strips_unchecked_closures_from_a_continue_before_recording() -> None:
+    from test_time_budgets import FakePlanner, FakeWorker
+
+    from base_harness.engine import ExplorationEngine
+    from base_harness.types import EngineStopReason
+
+    spec = ObjectiveSpec("offline", requirements=REQS[:2])
+    first = PlannerDecision(0, PlannerAction.CONTINUE, "go", (task("w1", "U1", "U9", "U1"),))
+    # A non-validating planner closes U2 citing a report that never ran, on a CONTINUE.
+    forged = decision("continue", task("w2", "U2"),
+                      closures=[closure("U2", "ghost")], round_index=2)
+    valid = decision("continue", task("w3", "U2"),
+                     closures=[closure("U1", "w1")], round_index=3)
+    final = decision("complete", round_index=4, closures=[closure("U2", "w2")])
+    planner = FakePlanner([first, forged, valid, final])
+    result = ExplorationEngine(planner, FakeWorker()).run(spec)
+    recorded = result.state.decisions
+    # Unknown and repeated links are cut to catalog IDs before anything is recorded.
+    assert recorded[0].intents[0].requirement_ids == ("U1",)
+    assert recorded[1].requirement_closures == ()  # the forged closure never reached history
+    assert recorded[2].requirement_closures == (closure("U1", "w1"),)  # a valid one did
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    replay = tracker()
+    replay.restore_from_decisions(recorded)  # the recorded history replays
+    assert [row["status"] for row in replay.state()[:2]] == ["satisfied", "satisfied"]
+
+
+def test_engine_refuses_a_complete_with_invalid_closures_before_any_rewrite() -> None:
+    from test_time_budgets import FakePlanner, FakeWorker
+
+    from base_harness.engine import ExplorationEngine
+    from base_harness.types import EngineStopReason
+
+    spec = ObjectiveSpec("offline", requirements=REQS[:1])
+    first = PlannerDecision(0, PlannerAction.CONTINUE, "go", (task("w1", "U1"),))
+    forged = decision("complete", closures=[closure("U1", "ghost-report")], round_index=2)
+    result = ExplorationEngine(FakePlanner([first, forged]), FakeWorker()).run(spec)
+    assert result.stop_reason is EngineStopReason.PLANNER_ERROR
+    assert result.error.startswith("planner completion refused: requirement_closures[0]")
+    assert "ghost-report" not in result.error
+    assert all(not d.requirement_closures for d in result.state.decisions)
+
+
+def test_engine_sees_blocked_work_of_the_latest_worker_round() -> None:
+    from test_time_budgets import FakePlanner, FakeWorker
+
+    from base_harness.engine import ExplorationEngine
+    from base_harness.types import EngineStopReason
+
+    def fail_w2(intent):
+        if intent.id == "w2":
+            raise RuntimeError("worker crashed")
+
+    spec = ObjectiveSpec("offline", requirements=REQS[:1])
+    first = PlannerDecision(0, PlannerAction.CONTINUE, "go", (task("w1", "U1"), task("w2", "U1")))
+    close = decision("complete", closures=[closure("U1", "w1")], round_index=2)
+    result = ExplorationEngine(FakePlanner([first, close]), FakeWorker(fail_w2)).run(spec)
+    incomplete = {(w.intent_id, w.round_index) for w in result.state.incomplete_work}
+    assert ("w2", 1) in incomplete  # w2's linked work blocked in round 1, the latest one
+    assert result.stop_reason is EngineStopReason.PLANNER_ERROR
+    assert "U1 has blocked linked work" in result.error
+    # Twin: without the blocked sibling the same closure completes the run.
+    clean = ExplorationEngine(
+        FakePlanner([PlannerDecision(0, PlannerAction.CONTINUE, "go", (task("w1", "U1"),)),
+                     close]), FakeWorker(),
+    ).run(spec)
+    assert clean.stop_reason is EngineStopReason.PLANNER_COMPLETED
+
+
+@pytest.mark.parametrize("lineage", [False, True], ids=["legacy", "lineage"])
+def test_requirement_schema_errors_name_positions_never_model_values(lineage) -> None:
+    from base_harness.planner.iterative import _lineage_schema_error_messages, _schema_error_message
+
+    secret = "sk-LEAKED-VALUE"
+    schema = decision_schema(_registry(), LoopLimits(), None, requirements=True)
+    data = {
+        "action": "continue", "summary": "go",
+        "intents": [{**_intent_json("b1"), "requirement_ids": [secret, "U1", "U1"]}],
+        "requirement_closures": [
+            {"id": secret, "status": secret, "reports": [secret, secret], "reason": "r",
+             secret: 1},
+            secret,
+        ],
+    }
+    from jsonschema import Draft202012Validator
+
+    errors = list(Draft202012Validator(schema).iter_errors(data))
+    messages = (_lineage_schema_error_messages(errors) if lineage
+                else [_schema_error_message(e) for e in errors])
+    text = "\n".join(messages)
+    assert errors and secret not in text
+    for expected in (
+        "invalid decision at intents.0.requirement_ids.0: pattern",
+        "invalid decision at intents.0.requirement_ids: unique_items",
+        "invalid decision at requirement_closures.0.id: pattern",
+        "invalid decision at requirement_closures.0.status: enum",
+        "invalid decision at requirement_closures.0.reports: unique_items",
+        "invalid decision at requirement_closures.0: additional_properties",
+        "invalid decision at requirement_closures.1: type",
+    ):
+        assert expected in messages, (expected, messages)
+
+
+def test_planner_retry_prompt_does_not_echo_malformed_requirement_values() -> None:
+    secret = "sk-LEAKED-VALUE"
+    spec = ObjectiveSpec("o", requirements=REQS[:2])
+    data = {"action": "continue", "summary": "go",
+            "intents": [_intent_json("b1", "U1")],
+            "requirement_closures": [
+                {"id": "U1", "status": "satisfied", "reports": [secret, secret], "reason": "r"},
+            ]}
+    with pytest.raises(PlannerError) as caught:
+        _parse(spec, _req_state(), data)
+    assert secret not in str(caught.value)
+    assert "requirement_closures.0.reports: unique_items" in str(caught.value)
+
+
+def test_engine_checks_closures_before_a_bola_replan_rewrites_the_complete() -> None:
+    from dataclasses import replace as _replace
+
+    from test_planner_defects import BOLA_RUN, _FakePlanner, _FakeWorker
+    from test_planner_defects import _task as _defect_task
+
+    from base_harness.engine import ExplorationEngine
+    from base_harness.types import BolaApiCandidate, EngineStopReason, RunConstraints
+
+    lead = BolaApiCandidate(
+        "bola_post_0", "POST", "https://bank.example/api/profiles/0",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            if intent.id == "discover":
+                return _replace(artifact, summary=_replace(
+                    artifact.summary, discovered_bola_candidates=(lead,),
+                ))
+            return artifact
+
+    def run(early_closures):
+        early = decision("complete", closures=early_closures, round_index=2)
+        planner = _FakePlanner([
+            PlannerDecision(1, PlannerAction.CONTINUE, "go",
+                            (_replace(_defect_task("discover"), requirement_ids=("U1",)),)),
+            _replace(early, summary="early complete"),
+            PlannerDecision(3, PlannerAction.CONTINUE, "go", (_replace(
+                _defect_task("investigate"), bola_candidate_id=lead.candidate_id,
+                requirement_ids=("U1",)),)),
+            decision("complete", round_index=4),
+        ])
+        planner.snapshot = BOLA_RUN["snapshot"]
+        spec = ObjectiveSpec("Check BOLA", constraints=RunConstraints(max_rounds=6),
+                             metadata=BOLA_RUN["metadata"], requirements=REQS[:1])
+        return ExplorationEngine(planner, Worker()).run(spec)
+
+    forged = run([closure("U1", "ghost-report")])
+    # The forged closure is refused before the replan could record it as a continue.
+    assert forged.stop_reason is EngineStopReason.PLANNER_ERROR
+    assert forged.error.startswith("planner completion refused: requirement_closures[0]")
+    assert all(not d.requirement_closures for d in forged.state.decisions)
+    # Twin: a valid closure on the early complete survives its rewrite into a replan continue.
+    valid = run([closure("U1", "discover")])
+    converted = [d for d in valid.state.decisions if d.summary == "early complete"]
+    assert [(d.action, d.requirement_closures) for d in converted] == [
+        (PlannerAction.CONTINUE, (closure("U1", "discover"),)),
+    ]
+    assert valid.stop_reason is EngineStopReason.PLANNER_COMPLETED

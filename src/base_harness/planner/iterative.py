@@ -378,10 +378,43 @@ def _intent_position(index: int) -> int:
     return index + _SALVAGE_INTENT_POSITION.get()
 
 
+_REQUIREMENT_CLOSURE_FIELDS = ("id", "status", "reports", "reason")
+
+
+def _requirement_schema_path(path: Sequence[Any]) -> str | None:
+    """The rebuilt path of a schema error inside `requirement_ids` / `requirement_closures`
+    (Iter49), or None elsewhere. Built from integers and fixed field names only (any other
+    key is `*`): these values are model text and are never echoed."""
+    parts = list(path)
+
+    def part(value: Any) -> str:
+        if type(value) is int:
+            return str(value)
+        return value if value in _REQUIREMENT_CLOSURE_FIELDS else "*"
+
+    if parts and parts[0] == "requirement_closures":
+        return ".".join(["requirement_closures", *(part(p) for p in parts[1:4])])
+    if (
+        len(parts) >= 3 and parts[0] == "intents" and type(parts[1]) is int
+        and parts[2] == "requirement_ids"
+    ):
+        tail = [str(parts[3])] if len(parts) >= 4 and type(parts[3]) is int else []
+        return ".".join(["intents", str(parts[1]), "requirement_ids", *tail])
+    return None
+
+
 def _schema_error_message(error: Any) -> str:
     if error.validator == "required" and "then" in error.absolute_schema_path \
             and "'proposed_outcome'" in error.message:
         return _MISSING_TERMINAL_OUTCOME
+    requirement_path = _requirement_schema_path(error.absolute_path)
+    if requirement_path is not None:
+        # Position and validator keyword only (Iter49 review): no model-supplied value.
+        keyword = _LINEAGE_SCHEMA_KEYWORDS.get(error.validator, "other")
+        if error.validator in ("enum", "required", "additionalProperties"):
+            keyword = {"enum": "enum", "required": "required",
+                       "additionalProperties": "additional_properties"}[error.validator]
+        return f"invalid decision at {requirement_path}: {keyword}"
     return (
         "invalid decision at "
         f"{'.'.join(map(str, error.absolute_path)) or '$'}: "

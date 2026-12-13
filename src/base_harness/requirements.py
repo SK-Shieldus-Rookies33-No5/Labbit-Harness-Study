@@ -138,6 +138,13 @@ class NoopRequirementTracker:
     ) -> list[str]:
         return []
 
+    def closure_errors(
+        self, decision: PlannerDecision, *,
+        completed_intent_ids: Mapping[str, tuple[str, ...]],
+        blocked_intent_ids: Mapping[str, tuple[str, ...]] = _EMPTY,
+    ) -> list[str]:
+        return []
+
     def apply_decision(self, decision: PlannerDecision) -> None:
         return None
 
@@ -319,6 +326,24 @@ class CatalogRequirementTracker:
                     )
         elif action == _COMPLETE and remaining:
             errors.append("unmet requirements: " + ", ".join(sorted(remaining, key=_id_order)))
+        return errors
+
+    def closure_errors(
+        self, decision: PlannerDecision, *,
+        completed_intent_ids: Mapping[str, tuple[str, ...]],
+        blocked_intent_ids: Mapping[str, tuple[str, ...]] = _EMPTY,
+    ) -> list[str]:
+        """The errors of `decision.requirement_closures` alone (no intent links, no complete
+        gate): what may never be recorded, whatever the decision's action."""
+        closures = getattr(decision, "requirement_closures", ())
+        if not self._catalog:
+            return ["this run declares no requirements"] if closures else []
+        blocked = {
+            rid for rids in blocked_intent_ids.values() for rid in rids if isinstance(rid, str)
+        }
+        errors, _closed = self._closure_errors(
+            closures, set(self.open_ids()), self._known(), completed_intent_ids, blocked,
+        )
         return errors
 
     # ------------------------------------------------------------------ recording
