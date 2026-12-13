@@ -72,6 +72,7 @@ from base_harness.core_compat import CoreCompatError
 from base_harness.core_compat_wiring import (
     CoreCompatState,
     core_intent_alias,
+    duplicate_work_errors,
     lineage_proposal_filter,
     placeholder_task_errors,
     proposal_eligible,
@@ -2306,7 +2307,7 @@ class ExplorationEngine:
         )
         if (
             objective_spec.core_compat and state.sweep_held_outcome is not None
-            and _core_compat_open_proposals(acc, state.lineage_round_input)
+            and _core_compat_open_proposals(acc)
         ):
             # Iter51: a proposal that arrived during the sweep was never reviewed, so the
             # COMPLETE that opened the sweep no longer stands; the run keeps its limit stop.
@@ -3792,6 +3793,8 @@ def _core_compat_screen(
     becomes that ledger (an adopt binds for good only once its intents are recorded: the next
     replay re-reads it from the recorded decision). Position-only and host-ID-only messages."""
     errors = placeholder_task_errors(decision.intents)
+    if decision.action is PlannerAction.CONTINUE:
+        errors.extend(duplicate_work_errors(decision.intents))
     try:
         ledger = proposal_ledger(
             acc.decisions, acc.summaries, allowed=lineage_proposal_filter(round_input),
@@ -3812,13 +3815,13 @@ def _core_compat_screen(
     return errors
 
 
-def _core_compat_open_proposals(acc: Any, round_input: Any) -> bool:
-    """Whether the recorded history leaves a worker proposal pending or queued (a history that
-    does not replay counts as open)."""
+def _core_compat_open_proposals(acc: Any) -> bool:
+    """Whether the live recorded history (every summary, the sweep workers' included) leaves
+    a worker proposal pending or queued. No lineage disclosure screen applies here: the round
+    input of the last decision predates the sweep workers' records, and this check surfaces
+    nothing, so any eligible proposal counts as open (a history that does not replay too)."""
     try:
-        ledger = proposal_ledger(
-            acc.decisions, acc.summaries, allowed=lineage_proposal_filter(round_input),
-        )
+        ledger = proposal_ledger(acc.decisions, acc.summaries)
     except CoreCompatError:
         return True
     return bool(ledger.pending() or ledger.queued)

@@ -932,7 +932,8 @@ def test_replay_accepts_underscore_ids_and_queues_past_the_pending_cap() -> None
     state = ExplorationState(run_id="r1", round_index=1, decisions=underscore[:1],
                              summaries=(summary("_a1", 1, [PROPOSAL]),))
     assert _parse(CORE, state, adopted).proposal_reviews[0]["intent_ids"] == ("_b1",)
-    assert proposal_ledger(underscore, (summary("_a1", 1, [PROPOSAL]),)).status("P1") == "adopted"
+    ran = (summary("_a1", 1, [PROPOSAL]), summary("_b1", 2))
+    assert proposal_ledger(underscore, ran).status("P1") == "adopted"
 
     ids = [f"m{i}" for i in range(18)]                     # 18 x 4 = 72 proposals
     many = (PlannerDecision(1, PlannerAction.CONTINUE, "go", tuple(task(i) for i in ids)),)
@@ -962,7 +963,8 @@ def test_engine_adopt_of_a_fit_dropped_intent_leaves_the_proposal_pending() -> N
     """Review round 1 (P1 3) through the engine: the budget fit keeps one intent per round, so
     the adopted b2 is never dispatched and P1 stays pending."""
     first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a1"),))
-    adopt = PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("b1"), task("b2")),
+    adopt = PlannerDecision(2, PlannerAction.CONTINUE, "go",
+                            (task("b1"), task("b2", "Map the admin API routes")),
                             proposal_reviews=({"proposal_id": "P1", "verdict": "adopt",
                                                "reason": "r", "intent_ids": ("b2",)},))
     stop = PlannerDecision(3, PlannerAction.ABORT, "stop", proposed_outcome="incomplete",
@@ -985,11 +987,17 @@ def test_sweep_fallback_does_not_restore_complete_while_a_proposal_is_open() -> 
 
     first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a1"),))
     acc = SimpleNamespace(decisions=(first,), summaries=(summary("a1", 1, [PROPOSAL]),))
-    assert _core_compat_open_proposals(acc, None) is True
+    assert _core_compat_open_proposals(acc) is True
     quiet = SimpleNamespace(decisions=(first,), summaries=(summary("a1", 1),))
-    assert _core_compat_open_proposals(quiet, None) is False
-    hidden = _round_input([_record("a1", visibility="not_clean")])
-    assert _core_compat_open_proposals(acc, hidden) is False
+    assert _core_compat_open_proposals(quiet) is False
+    # Review round 2 (P1-1): the check reads the live history, so a proposal from a sweep
+    # worker whose record is not in any earlier round input still counts as open.
+    sweep = PlannerDecision(2, PlannerAction.CONTINUE, "sweep", (task("s1", "Re-check X"),),
+                            proposal_reviews=({"proposal_id": "P1", "verdict": "reject",
+                                               "reason": "r"},))
+    fresh = SimpleNamespace(decisions=(first, sweep),
+                            summaries=(summary("a1", 1, [PROPOSAL]), summary("s1", 2, [PROPOSAL])))
+    assert _core_compat_open_proposals(fresh) is True
 
 
 def test_sweep_end_of_run_check_is_wired_before_the_held_complete_is_restored() -> None:
@@ -998,7 +1006,7 @@ def test_sweep_end_of_run_check_is_wired_before_the_held_complete_is_restored() 
     from base_harness.engine import runtime
 
     source = inspect.getsource(runtime.ExplorationEngine._run_observed)
-    guard = source.index("_core_compat_open_proposals(acc, state.lineage_round_input)")
+    guard = source.index("_core_compat_open_proposals(acc)")
     assert guard < source.index("restore_sweep_outcome(state)")
 
 
@@ -1040,3 +1048,144 @@ def test_reused_planner_resolves_the_projector_per_run() -> None:
     again(stable, fx.RUN_ID)
     assert isinstance(planner.ledger_projector, StablePrefixProjector)
     assert planner.ledger_projector is not stable_projector
+
+
+# ============================================================================ review round 2
+
+
+def test_replay_counts_only_intents_that_actually_ran() -> None:
+    """R2 P1-2: an intent the decision recorded but that never ran (permission denied,
+    admission rejected, cancelled) has no summary of its round and binds no adopt."""
+    decisions = (
+        PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a1"),)),
+        PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("b1"),), proposal_reviews=(
+            {"proposal_id": "P1", "verdict": "adopt", "reason": "r", "intent_ids": ("b1",)},)),
+    )
+    denied = proposal_ledger(decisions, (summary("a1", 1, [PROPOSAL]),))
+    assert denied.status("P1") == "pending"
+    ran = proposal_ledger(decisions, (summary("a1", 1, [PROPOSAL]), summary("b1", 2)))
+    assert ran.status("P1") == "adopted"
+    # A summary of the same ID from another round does not count as this round's run.
+    other = proposal_ledger(decisions, (summary("a1", 1, [PROPOSAL]), summary("b1", 3)))
+    assert other.status("P1") == "pending"
+
+
+@pytest.mark.parametrize("bad", [{"b1": 1}, "b1", 7, None])
+def test_review_intent_ids_must_be_a_list(bad) -> None:
+    """R2 P1-3: a mapping (iterated by its keys), a string or another value is malformed."""
+    from base_harness.core_compat import CoreCompatError
+    from base_harness.core_compat_wiring import proposal_reviews_of
+
+    with pytest.raises(CoreCompatError, match=r"proposal_reviews\[0\] is malformed"):
+        proposal_reviews_of([{"proposal_id": "P1", "verdict": "adopt", "reason": "r",
+                              "intent_ids": bad}])
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a1"),))
+    forged = PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("b1"),), proposal_reviews=(
+        {"proposal_id": "P1", "verdict": "adopt", "reason": "r", "intent_ids": bad},))
+    worker = ProposingWorker({"a1": [PROPOSAL]})
+    result, _ = _engine_run([first, forged], worker)
+    assert result.stop_reason is EngineStopReason.PLANNER_ERROR
+    assert worker.executed == ["a1"]
+
+
+@pytest.mark.parametrize("body", [
+    '{"action": "continue", "summary": "go", "intents": [], "permission_requests": [],'
+    ' "permission_intents": {"0": [], "0": []}}',
+    '{"action": "continue", "summary": "go", "intents": [], "proposal_reviews":'
+    ' [{"proposal_id": "P1", "9137": 1, "9137": 2, "verdict": "reject", "reason": "r"}]}',
+])
+def test_duplicate_decimal_keys_are_never_echoed(body) -> None:
+    """R2 P1-4."""
+    with pytest.raises(PlannerError) as caught:
+        Planner(ScriptedClient([]), ToolRegistry()).parse_decision(
+            CORE, body, ExplorationState(run_id="r1"))
+    text = str(caught.value)
+    assert "duplicate JSON key (name withheld)" in text
+    assert "9137" not in text and "key: 0" not in text
+
+
+# ============================================================================ H26
+
+
+def _twin(first_goal: str, second_goal: str, **second: Any) -> dict[str, Any]:
+    a = _intent_json("w1", first_goal)
+    b = {**_intent_json("w2", second_goal), **second}
+    return {"action": "continue", "summary": "go", "intents": [a, b]}
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("휴관일 안내이라는 공지를 확인한다", "휴관일  안내라는 공지를 확인한다."),   # H25 call 5
+    ("Compare the two notices", "Compare   the two\tnotices."),
+    # NFD (decomposed jamo) against NFC text.
+    ("공지 확인", __import__("unicodedata").normalize("NFD", "공지 확인")),
+])
+def test_h26_planner_rejects_same_round_duplicate_work(first, second) -> None:
+    state = ExplorationState(run_id="r1")
+    with pytest.raises(PlannerError) as caught:
+        _parse(CORE, state, _twin(first, second))
+    text = str(caught.value)
+    assert "duplicate work in this round: intents[0] and intents[1]" in text
+    assert "w1" not in text and "w2" not in text
+    # Twin: outside core_compat the same decision parses unchanged (default behaviour).
+    assert len(_parse(ObjectiveSpec("o"), state, _twin(first, second)).intents) == 2
+
+
+@pytest.mark.parametrize(("first", "second", "extra"), [
+    ("12월 20일 이용자 수 확인", "12월 21일 이용자 수 확인", {}),            # dates kept
+    ("Check Login form", "Check login form", {}),                          # case kept
+    ("공지가 휴관이라고 한다", "공지가 휴관이 아니라고 한다", {}),              # negation kept
+    ("학생이라는 표현 확인", "학생라는 표현 확인", {}),                        # 이 after a final
+    ("Check the form", "Check the form", {"target": "http://127.0.0.1:8080/b"}),
+    ("Check the form", "Check the form", {"instructions": "Use a POST request"}),
+])
+def test_h26_keeps_twins_that_differ_in_substance(first, second, extra) -> None:
+    parsed = _parse(CORE, ExplorationState(run_id="r1"), _twin(first, second, **extra))
+    assert [i.id for i in parsed.intents] == ["w1", "w2"]
+
+
+def test_h26_engine_refuses_duplicates_from_any_planner_with_zero_workers() -> None:
+    dup = PlannerDecision(1, PlannerAction.CONTINUE, "go", (
+        task("a1", "Check the login form"), task("a2", "Check  the login form.")))
+    worker = ProposingWorker({})
+    events: list[Any] = []
+    engine = ExplorationEngine(FakePlanner([dup]), worker)
+    result = engine.run(
+        ObjectiveSpec("offline", core_compat=True,
+                      constraints=RunConstraints(max_rounds=3, max_run_seconds=None)),
+        on_event=events.append,
+    )
+    assert result.stop_reason is EngineStopReason.PLANNER_ERROR
+    assert "duplicate work in this round: intents[0] and intents[1]" in result.error
+    assert worker.executed == []
+    assert result.state.decisions == ()
+    assert not [e for e in events if e.event in ("planner_decision", "intent_started")]
+    # Default runs are unchanged: both intents run.
+    plain_worker = ProposingWorker({})
+    plain, _ = _engine_run([dup, PlannerDecision(2, PlannerAction.COMPLETE, "done")],
+                           plain_worker, core_compat=False)
+    assert plain.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert sorted(plain_worker.executed) == ["a1", "a2"]
+
+
+def test_h26_replan_keeps_the_proposal_review_on_the_single_intent() -> None:
+    worker = ProposingWorker({"a1": [PROPOSAL]})
+    adopt = [{"proposal_id": "P1", "verdict": "adopt", "reason": "worth it",
+              "intent_ids": ["b1"]}]
+    responses = [
+        _decision_json("continue", [_intent_json("a1")]),
+        _decision_json("continue", [_intent_json("b1", "Test the search form for XSS"),
+                                    _intent_json("b2", "Test the search form for XSS.")],
+                       reviews=adopt),
+        _decision_json("continue", [_intent_json("b1", "Test the search form for XSS")],
+                       reviews=adopt),
+        _decision_json("complete"),
+    ]
+    result, model, engine = _core_run(responses, worker)
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED, result.error
+    assert worker.executed == ["a1", "b1"]
+    retry = model.calls[2][0][-1].content
+    assert "duplicate work in this round: intents[0] and intents[1]" in retry
+    assert [d.round_index for d in result.state.decisions] == [1, 2, 3]
+    assert result.state.decisions[1].proposal_reviews[0]["intent_ids"] == ("b1",)
+    assert engine.core_compat_state.proposals.status("P1") == "adopted"
+    assert engine.core_compat_state.proposals.bound_intents("P1") == ("b1",)

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -74,7 +75,9 @@ __all__ = [
     "ledger_projector_for",
     "lineage_proposal_filter",
     "ledger_threshold_bytes",
+    "duplicate_work_errors",
     "placeholder_task_errors",
+    "work_signature",
     "proposal_eligible",
     "proposal_ledger",
     "proposal_review_errors",
@@ -148,6 +151,69 @@ def placeholder_task_errors(
     return errors
 
 
+# --------------------------------------------------------------------------- H26: same-round work
+
+_QUOTED_COPULA = re.compile(r"([가-힣])이(?=라(?:는|고|며|면)\b)")
+
+
+def _objective_key(value: Any) -> str:
+    """Comparison-only normalization of a goal or instruction (intent-lineage-core c9b3032,
+    `document_lineage._objective_key`): Unicode NFC, whitespace runs collapsed, one trailing
+    period removed, and a redundant `이` before a quoted `라는/라고/라며/라면` after a
+    vowel-final Hangul syllable dropped. Numbers, dates, case and negation are kept; the text
+    sent to the worker is never changed."""
+    if type(value) is not str:
+        return repr(value)
+    text = " ".join(unicodedata.normalize("NFC", value).split()).removesuffix(".")
+
+    def copula(match: re.Match[str]) -> str:
+        syllable = match[1]
+        # 28 finals per Hangul syllable block: a remainder of 0 means no final consonant.
+        return match[0] if (ord(syllable) - ord("가")) % 28 else syllable
+
+    return _QUOTED_COPULA.sub(copula, text)
+
+
+def work_signature(intent: IntentTask) -> tuple[Any, ...]:
+    """What a worker would actually be asked to do. Intent ID, proposal reviews and any other
+    reference are not part of it: different IDs alone never make work distinct."""
+    return (
+        intent.profile_id, intent.target, intent.xss_chain,
+        _objective_key(intent.task), _objective_key(intent.intent),
+        _objective_key(intent.instructions),
+        intent.candidate_id, intent.bola_candidate_id,
+        tuple(sorted(intent.inputs)), tuple(sorted(intent.discovery_ids)),
+        tuple(sorted(intent.depends_on)), tuple(sorted(intent.prior_intent_refs)),
+        intent.retry_of, tuple(sorted(intent.requirement_ids)), tuple(sorted(intent.tools)),
+    )
+
+
+def duplicate_work_errors(
+    intents: Sequence[IntentTask], *, position: Any = None,
+) -> list[str]:
+    """One error per intent whose work signature repeats an earlier intent of the same
+    decision, naming both by position only. The caller refuses the whole decision before any
+    worker runs (H26): silently dropping one would re-point review and dependency references."""
+    render = position if callable(position) else (lambda index: index)
+    seen: dict[tuple[Any, ...], int] = {}
+    errors: list[str] = []
+    for index, item in enumerate(intents):
+        try:
+            key = work_signature(item)
+            hash(key)
+        except TypeError:
+            continue  # an unreadable intent is refused by its own checks
+        first = seen.setdefault(key, index)
+        if first != index:
+            errors.append(
+                f"duplicate work in this round: intents[{render(first)}] and"
+                f" intents[{render(index)}]. Issue one intent and update every dependency and"
+                " proposal review reference; for independent work state distinct goals,"
+                " targets or methods in the task or instructions"
+            )
+    return errors
+
+
 # --------------------------------------------------------------------------- axis 2: proposals
 
 
@@ -189,6 +255,9 @@ def proposal_reviews_of(rows: Sequence[Mapping[str, Any]]) -> tuple[ProposalRevi
     reviews: list[ProposalReview] = []
     for position, row in enumerate(rows):
         if not isinstance(row, Mapping) or not set(row) <= _REVIEW_KEYS:
+            raise CoreCompatError(f"proposal_reviews[{position}] is malformed")
+        if not isinstance(row.get("intent_ids", ()), (list, tuple)):
+            # A mapping, string or other iterable is not a list of intent IDs (round 2).
             raise CoreCompatError(f"proposal_reviews[{position}] is malformed")
         try:
             reviews.append(ProposalReview(
@@ -349,7 +418,12 @@ def proposal_ledger(
         submit_through(decision.round_index)
         if not decision.proposal_reviews:
             continue
-        admitted = {core_intent_alias(item.id) for item in decision.intents}
+        # Dispatched means recorded AND run: an intent the permission path denied, admission
+        # rejected or the run cancelled has no summary of its round (review round 2).
+        ran = {s.intent_id for s in summaries if s.round_index == decision.round_index}
+        admitted = {
+            core_intent_alias(item.id) for item in decision.intents if item.id in ran
+        }
         for review in proposal_reviews_of(decision.proposal_reviews):
             ledger.replay_review(review, admitted=admitted)
         ledger.drain()

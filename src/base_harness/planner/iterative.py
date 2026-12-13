@@ -202,9 +202,10 @@ _INSTRUCTIONS_DESCRIPTION = (
 
 
 def _echoable_key(key: str) -> bool:
-    """Whether a duplicate key may be named in an error: a field name of the decision grammar
-    or a canonical `permission_intents` index. Anything else is withheld."""
-    return key in _DECISION_KEY_NAMES or bool(_CANONICAL_INDEX.fullmatch(key))
+    """Whether a duplicate key may be named in an error: only a fixed field name of the decision
+    grammar. Anything else, decimal `permission_intents` keys included, is model text and is
+    withheld (Iter51 review round 2)."""
+    return key in _DECISION_KEY_NAMES
 
 
 def parse_strict_json(content: str, max_chars: int, error_cls: type[ValueError]) -> Any:
@@ -3961,6 +3962,12 @@ def validate_decision_payload(
         # Iter51 core_compat: every goal is a goal, not an ID (axis 1), and every pending worker
         # proposal is reviewed; complete is refused while one stays pending (axis 2).
         errors.extend(_ccw().placeholder_task_errors(decision.intents, position=_intent_position))
+        if decision.action is PlannerAction.CONTINUE:
+            # H26 (intent-lineage-core c9b3032): the same work twice in one round refuses the
+            # whole decision before any worker runs; dropping one would re-point references.
+            errors.extend(_ccw().duplicate_work_errors(
+                decision.intents, position=_intent_position,
+            ))
         try:
             errors.extend(_ccw().proposal_review_errors(
                 run_proposal_ledger(state, round_input), decision,
