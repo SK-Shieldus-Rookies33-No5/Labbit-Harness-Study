@@ -9,6 +9,7 @@ import httpx
 from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import CredentialReference, PolicyConfig, ToolLimits
+from base_harness.policy.write_policy import WritePolicy
 from base_harness.protocols import OracleAuthorize, PolicyGuard
 from base_harness.tools.auth import AuthContextStore, CredentialVariant
 from base_harness.tools.transactions import TransactionStore
@@ -265,12 +266,14 @@ def default_tools(
     passive_http_verify_secrets: Callable[[str], Sequence[str]] | None = None,
     auth_token_tamper: AuthTokenTamperSettings | None = None,
     auth_token_tamper_artifact_root: Path | None = None,
+    write_policy: WritePolicy | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다.
 
     Coverage Unlock (opt-in, absent by default): `passive_http_verify` is registered only with
     an artifact root, and `auth_token_tamper_verify` only with its settings and an artifact
-    root; both need the host GET binding (`param_discover_authorize_for`)."""
+    root; both need the host GET binding (`param_discover_authorize_for`). `write_policy` only
+    rides on `http_send` as planner-manifest metadata (never on the wire, never enforced here)."""
     if sqli_binding is not None and sqli_binding.store is not store:
         raise ValueError("sqli_binding was built for a different transaction store")
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -291,6 +294,7 @@ def default_tools(
         network_budget=xss_network_budget,
         bola_post_gate=bola_post_gate,
         bola_read_gate=bola_read_gate,
+        write_policy=write_policy,
     )
     # Hidden parameter discovery: only when the composition root supplies the guard check of
     # the real http_request / http_send specs, so each probe spends one call of that grant.

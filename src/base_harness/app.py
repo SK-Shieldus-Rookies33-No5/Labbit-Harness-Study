@@ -3340,6 +3340,9 @@ class Harness:
                     run_dir / AUTH_TOKEN_TAMPER_TOOL
                     if self._auth_token_tamper is not None else None
                 ),
+                # RFC 2.4 / H-3: the same frozen policy the run's ledger enforces, carried
+                # non-wire on http_send so the planner can see the declared write manifest.
+                write_policy=scoped_policy.write_policy,
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))

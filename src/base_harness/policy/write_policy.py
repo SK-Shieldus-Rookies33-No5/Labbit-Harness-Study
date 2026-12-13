@@ -159,6 +159,23 @@ class WritePolicy:
         index into this tuple is the `WRITE-POLICY-<n>` reference and the ledger's entry key."""
         return (*self.allow, *self.allow_value_transfer)
 
+    def planner_manifest(self) -> dict[str, Any]:
+        """The planner's non-secret view of the declared policy (RFC 2.4, Opus audit H-3).
+
+        Only declared policy fields: no credential, secret, user ID, ledger spend or derived
+        target origin. `max_calls` is always present (None: only the run and path budgets)."""
+        return {
+            "mode": self.mode,
+            "accounts": list(self.accounts),
+            "allow": [
+                {"path": rule.path, "methods": list(rule.methods), "max_calls": rule.max_calls}
+                for rule in self.allow
+            ],
+            "deny": list(self.deny),
+            "max_writes_total": self.max_writes_total,
+            "max_writes_per_path": self.max_writes_per_path,
+        }
+
     def to_json(self) -> dict[str, Any]:
         """The effective-config record: the whole object plus its ruleset id."""
         return {

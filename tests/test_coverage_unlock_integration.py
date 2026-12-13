@@ -19,15 +19,26 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from base_harness.app import Harness, _profile_instructions, write_policy_account_ids
-from base_harness.config import CredentialReference, HarnessConfig, LoopLimits, PolicyConfig
+from base_harness.config import (
+    CredentialReference,
+    HarnessConfig,
+    LoopLimits,
+    PolicyConfig,
+    ToolLimits,
+)
 from base_harness.model import ScriptedClient
-from base_harness.planner.iterative import build_decision_messages, configured_tamper_accounts
+from base_harness.planner.iterative import (
+    build_decision_messages,
+    configured_tamper_accounts,
+    configured_write_policy,
+)
 from base_harness.scan_selection import scoped_snapshot
 from base_harness.supersession import (
     REJECTED_SUBJECT,
@@ -42,6 +53,8 @@ from base_harness.tools.builtin.auth.token_tamper import (
     AuthTokenTamperSettings,
     auth_token_tamper_verify_tool,
 )
+from base_harness.tools.builtin.common.http import http_tools
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import (
     ExplorationState,
     Finding,
@@ -361,3 +374,121 @@ def test_tamper_accounts_carry_exactly_the_declared_ids_and_stay_off_the_wire():
     # The worker-facing schema and the serialized spec never carry the declared accounts.
     wire = json.dumps(tool.function_schema()) + json.dumps(to_jsonable(tool))
     assert "user_a" not in wire and "declared_accounts" not in wire
+
+
+# ------------------------------------- RFC 2.4 / Opus audit H-3: planner write-policy manifest
+
+# Same digest the passive and tamper manifest tests pin for the default payload.
+DEFAULT_PAYLOAD_SHA256 = "fbf7b6b36f2f181adcecf76ee4fad7c02a71a76d0354a37b46444f50b277e62a"
+# A declared policy with a per-entry budget, so `max_calls` is exercised both ways.
+WRITE_RAW_ALLOW = [
+    {"path": "/api/inquiries/**", "methods": ["POST", "PUT"], "max_calls": 5},
+    {"path": "/api/users/me/profile", "methods": ["PATCH"]},
+]
+# The manifest the planner must see, written from the declaration above (not from the code).
+EXPECTED_WRITE_MANIFEST = {
+    "mode": "test_account",
+    "accounts": ["test1", "test2"],
+    "allow": [
+        {"path": "/api/inquiries/**", "methods": ["POST", "PUT"], "max_calls": 5},
+        {"path": "/api/users/me/profile", "methods": ["PATCH"], "max_calls": None},
+    ],
+    "deny": ["/api/admin/**"],
+    "max_writes_total": 40,
+    "max_writes_per_path": 7,
+}
+
+
+def _write_policy():
+    return policy(allow=WRITE_RAW_ALLOW, max_writes_total=40, max_writes_per_path=7)
+
+
+def _send_spec(write_policy=None) -> ToolSpec:
+    specs = {spec.name: spec for spec in http_tools(
+        TransactionStore(), ToolLimits(), write_policy=write_policy,
+    )}
+    return specs["http_send"]
+
+
+def test_write_policy_manifest_is_absent_and_bytes_unchanged_without_a_policy():
+    empty = ToolRegistry()
+    assert hashlib.sha256(_decide_payload(empty).encode()).hexdigest() == DEFAULT_PAYLOAD_SHA256
+    assert configured_write_policy(empty, load_snapshot()) is None
+    # http_send reachable but no `$.write_policy`: no key, and the same bytes as a registry
+    # whose http_send never had the field at all.
+    plain = ToolRegistry()
+    plain.register_all([_send_spec()])
+    assert plain.get("http_send").declared_write_policy is None
+    assert configured_write_policy(plain, load_snapshot()) is None
+    assert "configured_write_policy" not in json.loads(_decide_payload(plain))
+    # Configured, but no run profile holds http_send: nothing is advertised either.
+    configured = ToolRegistry()
+    configured.register_all([_send_spec(_write_policy())])
+    scoped = scoped_snapshot(load_snapshot(), ("file_download_proof",))
+    assert configured_write_policy(configured, scoped) is None
+    assert "configured_write_policy" not in json.loads(_decide_payload(configured, scoped))
+    assert _decide_payload(configured, scoped) == _decide_payload(plain, scoped)
+
+
+def test_write_policy_manifest_carries_exactly_the_declared_fields_and_stays_off_the_wire():
+    registry = ToolRegistry()
+    tool = _send_spec(_write_policy())
+    registry.register_all([tool])
+    assert configured_write_policy(registry, load_snapshot()) == EXPECTED_WRITE_MANIFEST
+    payload = json.loads(_decide_payload(registry))
+    assert payload["configured_write_policy"] == EXPECTED_WRITE_MANIFEST
+    # Run-invariant prefix, right after the other configured manifests.
+    keys = list(payload)
+    assert keys.index("configured_write_policy") < keys.index("prior_summaries")
+    # Only declared fields: nothing the ledger derives or the effective-config record adds.
+    for absent in ("lab_confirmed", "allow_value_transfer", "max_body_bytes", "ruleset",
+                   "target_origin", ORIGIN):
+        assert absent not in json.dumps(payload["configured_write_policy"])
+    # The worker-facing schema and the serialized spec are byte-identical with or without it
+    # (the serialized spec is compared on the same handler, whose repr carries an address).
+    assert json.dumps(tool.function_schema()) == json.dumps(_send_spec().function_schema())
+    stripped = replace(tool, declared_write_policy=None)
+    assert json.dumps(to_jsonable(tool)) == json.dumps(to_jsonable(stripped))
+    wire = json.dumps(tool.function_schema()) + json.dumps(to_jsonable(tool))
+    assert "declared_write_policy" not in wire and "/api/admin/**" not in wire
+
+
+def test_engine_run_planner_sees_the_scoped_write_policy_without_credentials(tmp_path):
+    credentials = _credentials(test1="user_test1", test2="user_test2")
+    harness = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",), write_policy=_write_policy()),
+            login_credentials=credentials,
+        ),
+        model=ScriptedClient([]),
+    )
+    run_dir = tmp_path / "run-manifest"
+    run_dir.mkdir()
+    engine = harness._build_engine(
+        ObjectiveSpec("Check writes"), run_dir, planner_model=None,
+        revalidator=None, exporter=None,
+    )
+    planner = engine._planner
+    manifest = configured_write_policy(planner._catalog, planner.snapshot)
+    assert manifest == EXPECTED_WRITE_MANIFEST
+    # Credential reference IDs only: never the login user IDs or passwords behind them.
+    text = json.dumps(manifest)
+    for secret in ("user_test1", "user_test2", "pw-test1", "pw-test2"):
+        assert secret not in text
+    # The same harness without `$.write_policy` advertises none.
+    bare = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",)),
+            login_credentials=credentials,
+        ),
+        model=ScriptedClient([]),
+    )
+    bare_dir = tmp_path / "run-bare"
+    bare_dir.mkdir()
+    bare_planner = bare._build_engine(
+        ObjectiveSpec("Check writes"), bare_dir, planner_model=None,
+        revalidator=None, exporter=None,
+    )._planner
+    assert configured_write_policy(bare_planner._catalog, bare_planner.snapshot) is None

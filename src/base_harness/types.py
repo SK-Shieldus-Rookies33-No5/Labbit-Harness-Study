@@ -17,7 +17,7 @@ from dataclasses import field as dc_field
 from enum import Enum, StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from base_harness.settlement import (
     COVERAGE_PRODUCER,
@@ -28,6 +28,9 @@ from base_harness.settlement import (
     check_contract_declaration,
     check_coverage_declaration,
 )
+
+if TYPE_CHECKING:  # write_policy imports this module; annotation only.
+    from base_harness.policy.write_policy import WritePolicy
 
 Role = Literal["system", "user", "assistant", "tool"]
 REVIEW_PROFILE_ID = "reporting_audit"
@@ -329,6 +332,12 @@ class ToolSpec:
     # the worker-facing schema bytes do not depend on it.
     declared_accounts: tuple[str, ...] = dc_field(
         default=(), repr=False, compare=False, metadata={"serialize": False}
+    )
+    # Host-declared `$.write_policy` the planner may summarize (today only `http_send`, and only
+    # when the run configures one). Non-wire like `declared_accounts`: the worker-facing schema
+    # and serialized spec bytes never depend on it; the guard and ledger enforce the policy.
+    declared_write_policy: WritePolicy | None = dc_field(
+        default=None, repr=False, compare=False, metadata={"serialize": False}
     )
 
     def function_schema(self) -> dict[str, Any]:

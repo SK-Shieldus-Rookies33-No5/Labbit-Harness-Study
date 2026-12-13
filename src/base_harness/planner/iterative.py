@@ -552,6 +552,27 @@ def configured_tamper_accounts(
     return tuple(seen)
 
 
+# The model-callable non-destructive write tool `$.write_policy` screens (http.py `_send_tool`).
+HTTP_SEND_TOOL = "http_send"
+
+
+def configured_write_policy(
+    catalog: ToolCatalog, capability: CapabilitySnapshot
+) -> dict[str, Any] | None:
+    """The declared write-policy manifest only when a run profile can reach `http_send`.
+
+    Read from the tool's host-side `declared_write_policy` (RFC 2.4, Opus audit H-3): only the
+    declared mode, account reference IDs, allow/deny paths and limits (`planner_manifest`),
+    never credentials, secrets, user IDs or ledger spend. The worker-facing schema does not
+    carry it, and a run without `$.write_policy` returns None (no payload key)."""
+    tool = catalog.get(HTTP_SEND_TOOL)
+    if tool is None or tool.declared_write_policy is None or not any(
+        tool.name in names for names in profile_tool_names(capability, catalog).values()
+    ):
+        return None
+    return tool.declared_write_policy.planner_manifest()
+
+
 XSS_CHAINS = (
     "reflected_get",
     "dom_get",
@@ -1377,6 +1398,7 @@ def build_decision_messages(
     credential_ids = configured_credential_ids(catalog, capability)
     passive_checks = enabled_passive_checks(catalog, capability)
     tamper_accounts = configured_tamper_accounts(catalog, capability)
+    write_manifest = configured_write_policy(catalog, capability)
     # A declared coverage ledger the run cannot close is rejected at the run boundary; a direct
     # caller that skips it gets an error here rather than an obligation no worker can meet.
     missing_coverage = undispatchable_coverage(spec, capability.profiles)
@@ -1638,6 +1660,9 @@ def build_decision_messages(
         **({"enabled_passive_checks": list(passive_checks)} if passive_checks else {}),
         **(
             {"configured_tamper_accounts": list(tamper_accounts)} if tamper_accounts else {}
+        ),
+        **(
+            {"configured_write_policy": write_manifest} if write_manifest is not None else {}
         ),
         # Keep the largest append-only history (`prior_summaries`) immediately
         # after the run-invariant fields and before per-round volatile fields

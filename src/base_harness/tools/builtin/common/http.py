@@ -34,6 +34,7 @@ from base_harness.bola_post_gate import (
 )
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import ToolLimits
+from base_harness.policy.write_policy import WritePolicy
 from base_harness.protocols import HttpProxy
 from base_harness.redaction import (
     MASK,
@@ -159,8 +160,12 @@ def http_tools(
     network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
+    write_policy: WritePolicy | None = None,
 ) -> list[ToolSpec]:
-    """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다."""
+    """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다.
+
+    `write_policy` is only carried as `http_send`'s non-wire `declared_write_policy` for the
+    planner manifest; enforcement stays with the policy guard and the run's write ledger."""
     return [
         _request_tool(
             store, limits, transport, proxy,
@@ -173,6 +178,7 @@ def http_tools(
             auth_store=auth_store, network_budget=network_budget,
             bola_post_gate=bola_post_gate,
             bola_read_gate=bola_read_gate,
+            write_policy=write_policy,
         ),
         _extract_tool(store),
         _compare_tool(store),
@@ -273,6 +279,7 @@ def _send_tool(
     network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
+    write_policy: WritePolicy | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         return _capture(
@@ -315,6 +322,7 @@ def _send_tool(
         mutating=True,
         url_params=("url",),
         resolve_arguments=_require_ascii_headers,
+        declared_write_policy=write_policy,
     )
 
 
