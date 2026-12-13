@@ -779,6 +779,16 @@ def _writer_sized(body):
     )
 
 
+def _invalid_body_metadata(section):
+    """Check present fields before dict equality can equate False, 0 and 0.0."""
+    body = section.get("body") if isinstance(section, dict) else None
+    if not isinstance(body, dict):
+        return False
+    if "bytes" in body and (type(body["bytes"]) is not int or body["bytes"] < 0):
+        return True
+    return "truncated" in body and type(body["truncated"]) is not bool
+
+
 def _section_conflicts(witness, captured, stored):
     """Whether one section (request or response) of a snapshot disagrees with its capture.
 
@@ -793,6 +803,8 @@ def _section_conflicts(witness, captured, stored):
     capture recorded none (the tool client's request body) and only the bounded traffic
     writer added one. That absence is tolerated under the same writer-sized condition;
     a present but non-integer or negative value is still a conflict."""
+    if _invalid_body_metadata(witness) or _invalid_body_metadata(captured):
+        return True
     if witness == captured:
         return False
     if not all(isinstance(part, dict) for part in (witness, captured, stored)):
@@ -802,15 +814,12 @@ def _section_conflicts(witness, captured, stored):
         isinstance(seen, dict)
         and isinstance(held, dict)
         and _writer_sized(stored.get("body"))
-        and (
-            "bytes" not in seen
-            or (type(seen["bytes"]) is int and seen["bytes"] >= 0)
-        )
+        and "bytes" in held
         and seen.get("truncated") is False
         and held.get("truncated") is False
     ):
         return True
-    return {**witness, "body": {**seen, "bytes": held.get("bytes")}} != captured
+    return {**witness, "body": {**seen, "bytes": held["bytes"]}} != captured
 
 
 def _snapshot_conflicts(snap, traffic, raw, run_id, worker, call):

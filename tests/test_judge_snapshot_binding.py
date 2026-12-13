@@ -7,13 +7,14 @@ traffic row, same body text) or admits a snapshot of other bytes.
 """
 
 import copy
+import hashlib
 import json
 from types import SimpleNamespace
 
 import pytest
 
 from base_harness.judge_cli import SELECTION_POLICY, _snapshot_conflicts
-from base_harness.redaction import mask_record, public_transaction
+from base_harness.redaction import mask_record, public_record_digest, public_transaction
 
 RUN, WORKER, CALL = "run-1", "worker-1", "call-1"
 TEXT = '{"engine":"redis","node":"[masked]"}'
@@ -189,7 +190,10 @@ def test_writer_keeps_a_captured_size_already_recorded():
 def test_mask_record_does_not_rewrite_an_archived_copy():
     # Re-projecting an archived row must keep its stored representation (and its hash).
     legacy = _post_capture()
-    assert "bytes" not in mask_record(legacy)["request"]["body"]
+    archived = json.dumps(legacy, sort_keys=True).encode()
+    projected = mask_record(legacy)
+    assert "bytes" not in projected["request"]["body"]
+    assert public_record_digest(projected) == hashlib.sha256(archived).hexdigest()
 
 
 def test_aligned_writer_copies_do_not_conflict():
@@ -238,6 +242,32 @@ def test_a_present_snapshot_size_must_still_be_a_non_negative_integer(value):
     snapshot, traffic = _post_copies()
     snapshot["request"]["body"]["bytes"] = value
     assert _conflicts(snapshot, traffic, traffic)
+
+
+@pytest.mark.parametrize(("text", "invalid"), [("", False), ("x", True), ("한", 3.0)])
+def test_equal_numeric_values_cannot_hide_a_wrong_snapshot_size_type(text, invalid):
+    # JSON booleans and integral floats can compare equal to a valid Python int.
+    traffic = _post_capture()
+    traffic["request"]["body"].update(text=text, bytes=len(text.encode()))
+    snapshot = copy.deepcopy(traffic)
+    assert not _conflicts(snapshot, traffic, traffic)
+    snapshot["request"]["body"]["bytes"] = invalid
+    assert _conflicts(snapshot, traffic, traffic)
+
+
+@pytest.mark.parametrize("change", [{"bytes": -1}, {"bytes": None}, {"truncated": 0}])
+def test_invalid_body_metadata_conflicts_even_when_both_copies_match(change):
+    record = _post_capture()
+    record["request"]["body"].update(change)
+    assert _conflicts(record, record, record)
+
+
+def test_legacy_missing_size_cannot_hide_an_invalid_public_size():
+    snapshot, traffic = _post_copies()
+    snapshot["request"]["body"].pop("bytes")
+    public = copy.deepcopy(traffic)
+    public["request"]["body"]["bytes"] = -1
+    assert _conflicts(snapshot, public, traffic)
 
 
 def test_tampered_traffic_bytes_conflict_with_a_legacy_snapshot():

@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-14 02:20 KST (UTC+09:00)
+수정 일시: 2026-12-14 02:25 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2625,6 +2625,12 @@ Linux, Python 3.12.14, pytest 9.2.0에서 바인딩·승격 4건과 경로 표�
 수정: `public_transaction`이 `bytes`가 없는 `captured` 본문에 남긴 텍스트의 UTF-8 길이를 채운다. 이 함수는 두 사본이 공유하는 투영이므로, 새 실행에서는 두 사본의 값이 같다. 이미 기록된 값(응답 본문의 캡처 크기)은 바꾸지 않는다. `mask_record`는 바꾸지 않았으므로 보관된 행을 다시 투영해도 저장된 표현과 공개 사본 해시가 그대로다. 보관된 이전 스냅샷에는 Judge가 `bytes` 키가 아예 없는 경우를 기존 조건(저장 캡처의 값이 저장 텍스트 크기이고 양쪽 모두 잘리지 않음)에서만 허용한다. 값이 있는데 정수가 아니거나 음수이면 계속 충돌이다. 본문 텍스트·상태·잘림 표시·헤더·상태 코드·URL·메서드·`execution`·소유자 식별자 차이도 계속 `snapshot_mismatch`이다. 선택 규칙이 바뀌었으므로 `SELECTION_POLICY`를 `judge-selection-7`로 올렸다.
 
 Linux, Python 3.12.14, pytest 9.2.0에서 `tests/test_judge_snapshot_binding.py`의 신규 사례는 수정 전 트리에서 17건 실패했다(정렬된 사본 비교, 레거시 사본 허용, 정책 문자열). 수정 후 `.venv/bin/python -m pytest -o addopts='' -q tests/test_judge.py tests/test_judge_snapshot_binding.py tests/test_redaction*.py`는 1921건 통과했다. 전체 `tests`는 92건 실패했으며, 실패한 파일들을 수정 전 트리에서 다시 실행해 같은 92건이 실패함을 확인했다(신규 실패 0건). 변경 파일은 Ruff 0.17.5 검사를 통과했다. 실행 `758938ff`의 보관 DB로 Judge를 다시 돌리는 확인과 실제 제공자 호출, Claude의 독립 설계·구현 검토는 수행하지 않았다.
+
+### 12월 14일 — Iter58b 교차 검토 · 본문 크기의 자료형 오류를 놓침 (P2)
+
+`3f5b3c2`의 인수 기준은 Judge가 스냅샷과 공개 트래픽 사본의 `bytes`가 있으면 음이 아닌 정수만 허용하고, 구형 스냅샷의 키 누락에는 기존 크기·잘림 조건을 적용하는 것이다. Python 딕셔너리 비교에서 `False`와 `0`, `True`와 `1`, `3.0`과 `3`은 같아 자료형 검사를 건너뛰었다. 두 사본에 같은 음수나 null이 있어도 통과했다. `_section_conflicts`가 동등성 비교 전에 양쪽의 크기와 잘림 표시를 검사하게 고쳤다. 구형 스냅샷과 대조할 때도 공개 사본의 잘못된 크기를 거부한다. `judge-selection-7`의 허용 조건을 그대로 적용한다.
+
+Linux, Python 3.12.14에서 `.venv/bin/python -m pytest -o addopts='' -q tests/test_judge_snapshot_binding.py --tb=line`으로 수정 전 7건 실패를 확인했다. 수정 후 `.venv/bin/python -m pytest -o addopts='' -q tests/test_judge_snapshot_binding.py tests/test_redaction*.py tests/test_judge.py`는 1,928건 통과했다. 고정 입력의 원래 JSON 해시와 `mask_record`를 거친 사본의 해시도 대조했다. Ruff 0.17.5로 `.venv/bin/ruff check src/base_harness/judge_cli.py src/base_harness/redaction.py tests/test_judge_snapshot_binding.py`가 통과했다. 전체 테스트, 실제 보관 DB 재실행, 실제 제공자 호출, Claude의 독립 설계·구현 검토는 수행하지 않았다.
 
 ## 나중에 고칠 항목
 
