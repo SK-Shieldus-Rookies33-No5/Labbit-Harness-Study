@@ -42,6 +42,7 @@ POST body input
 Stored POST
 - First establish an approved repeat-safe baseline GET display path on the same origin. Use xss_probe_plan in stored mode only with an observed POST body template and an explicit restore approach.
 - Reserve one exact-path http_send POST permission with max_calls=1 and one GET permission for the display path covering both the baseline and follow-up reads (max_calls of at least 2 in that single request; two separate one-call GET approvals do not satisfy the stored check), then xss_browser_observe_stored_generic and xss_verify_stored_generic on the unchanged display path. Use xss_chain stored_post (stored_nickname_post for the observed nickname JSON field; stored_get for an existing stored GET write).
+- The stored write is the http_send request that xss_probe_plan in stored mode returns. xss_send_marker_post, xss_send_planned_post and xss_browser_probe_post are reflected POST tools: a stored chain's worker does not hold them, so never request them for a stored intent. A stored chain's worker holds auth_context_handoff when the profile has it; name the account it should ensure before the write.
 - Keep a POST response execution and a stored-then-GET execution as distinct findings. Do not classify a server POST response as DOM XSS solely because its HTML lacks a marker; a DOM candidate needs an observed client-side source-to-sink path.
 
 Administrator cookie login for XSS

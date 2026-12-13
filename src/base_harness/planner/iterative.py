@@ -136,7 +136,11 @@ from base_harness.worker_profiles import (
     planner_profile_field,
     tool_free,
 )
-from base_harness.xss_workflow import CHAIN_OPTIONAL_TOOLS, CHAIN_TOOLS
+from base_harness.xss_workflow import (
+    CHAIN_OPTIONAL_TOOLS,
+    CHAIN_TOOLS,
+    chain_permission_tools,
+)
 
 from .bola_queue import (
     distinct_bola_candidates,
@@ -3510,10 +3514,15 @@ def validate_decision_payload(
         for identifier in ids:
             stamped_item = stamped_by_id.get(identifier)
             if stamped_item is not None and requests[index]["tool"] not in stamped_item.tools:
+                # Name the chain's own permission tools so the retry can fix the grant instead
+                # of guessing (run 0acb0156 R15 mapped xss_send_planned_post to stored_post).
                 errors.append(
                     f"permission request {index} ({requests[index]['tool']}) is outside the "
                     f"tools of xss_chain {stamped_item.xss_chain} for intent "
-                    f"{named(position_of[identifier], identifier)}"
+                    f"{named(position_of[identifier], identifier)}; that chain's permission "
+                    "tools are " + ", ".join(
+                        chain_permission_tools(stamped_item.xss_chain, stamped_item.tools)
+                    )
                 )
 
     def floored(item: IntentTask) -> bool:

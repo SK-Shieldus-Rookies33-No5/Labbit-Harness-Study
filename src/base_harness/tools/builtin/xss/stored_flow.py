@@ -509,7 +509,7 @@ def xss_verify_stored_flow_tool(
                 "기록된 쓰기 요청에 CSRF 토큰 헤더가 있어 호스트가 복사하지 않는 값 없이는 "
                 "거부되므로 다시 보내지 않았습니다.",
                 "CSRF 토큰 헤더 없이 성공한, 이 실행이 기록한 쓰기 요청",
-                "기존 다단계 저장형 절차(xss_send_planned_post)를 쓴다.",
+                "기존 다단계 저장형 절차(xss_probe_plan stored 모드 → 승인된 http_send)를 쓴다.",
             ))
         if authenticated and flow.write_auth_id is None:
             return _conclude(flow, directory, _Stop(
