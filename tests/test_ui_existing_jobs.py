@@ -2936,7 +2936,9 @@ class _RecordingWfile:
 def _detached_handler(service: Any, wfile: _RecordingWfile, path: str) -> Any:
     """A request handler past request parsing, bound to `wfile` instead of a socket."""
     handler = object.__new__(ui_jobs._UiJobHandler)
-    handler.server = SimpleNamespace(server_port=8765, token_principals=None, service=service)
+    handler.server = SimpleNamespace(
+        server_port=8765, token_principals=None, service=service, closing=threading.Event()
+    )
     handler.client_address = ("127.0.0.1", 0)
     handler.command = "GET"
     handler.path = path
