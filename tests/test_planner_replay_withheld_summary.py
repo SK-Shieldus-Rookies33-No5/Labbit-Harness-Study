@@ -214,3 +214,75 @@ def test_rejected_attempts_of_the_withheld_round_are_not_replayed():
     assert MARKER not in _contents(second)
     assert [m.role for m in second.messages] == ["system", "user", "assistant", "user"]
     assert _assistant_summaries(second) == ["[withheld]"]
+
+
+# ------------------------------------------------------------ round 2 review (649b1e3)
+
+
+def test_a_fenced_reply_with_a_unicode_escaped_route_is_not_replayed():
+    """Review 2 P1 1: a fenced reply hides `\\u002f`-escaped needles from a text search."""
+    escaped = MARKER.replace("/", "\\u002f")
+    body = json.dumps({
+        "action": "continue", "summary": "plain",
+        "intents": [_intent_dict("n1", task="GET ROUTE once", max_steps=1)],
+    }).replace("ROUTE", escaped)
+    assert MARKER not in body and escaped in body
+    fenced = _text(f"```json\n{body}\n```")
+    for client in ("replay", "resuming"):
+        model = (ReplayModel([fenced, _decision(2, "two")], rounds=ROUNDS)
+                 if client == "replay" else Releasing([fenced, _decision(2, "two")]))
+        _drive(model, _suspended(2))
+        assert len(model.calls) == 2, client  # the fenced reply was accepted as written
+        second = model.calls[1]
+        assert [m.role for m in second.messages] == ["system", "user"], client
+        assert escaped not in _contents(second)
+
+
+def test_a_note_added_under_the_same_withheld_id_resets_before_an_old_correction_is_replayed():
+    """Review 2 P1 2: same IDs, more needles; a correction quoting the note is not replayed."""
+    note = "MRK-note-same-id"
+    plain = record(MARKER)
+    noted = record(MARKER, note=note, worker="w2")
+    assert plain.discovery_id == noted.discovery_id
+    # Round 1's draft is rejected and the host's correction quotes its action verbatim.
+    draft = _text(json.dumps({"action": f"bogus {note}", "summary": "draft", "intents": []}))
+    model = ReplayModel(
+        [draft, _decision(1, "one"), _decision(2, "two"), _decision(3, "three")], rounds=ROUNDS,
+    )
+    events = Events()
+    states = _suspended(2, plain) + _suspended(1, plain, noted)
+    _drive(model, states, events)
+    corrected = model.calls[1]
+    assert note in _contents(corrected)  # the correction of round 1 quotes it (not yet withheld)
+    later = model.calls[2:]
+    assert [s["mode"] for s in events.shapes()][2:] == [SHAPE_DELTA, SHAPE_SNAPSHOT]
+    for call in later:
+        assert note not in _contents(call)
+    assert [m.role for m in later[-1].messages] == ["system", "user"]
+
+
+@pytest.mark.parametrize("depth", [3_000, 50_000], ids=["parses", "past json's limit"])
+@pytest.mark.parametrize("withheld", [False, True], ids=["no records", "records withheld"])
+def test_a_deeply_nested_rejected_draft_never_fails_the_next_request(withheld, depth):
+    """Review 2 P1 3: a draft nested past the recursion limit is read or fails closed.
+
+    3,000 levels parse but overflow a recursive walk; 50,000 overflow `json.loads` itself.
+    """
+    nested = _text('{"action": "bogus", "x": ' + '{"a": ' * depth + "1" + "}" * depth + "}")
+    states = (_suspended(2) if withheld
+              else [ExplorationState("run-bug29", discovery_release=DiscoveryReleaseState())] * 2)
+    model = ReplayModel([nested, _decision(1, "one"), _decision(2, "two")], rounds=ROUNDS)
+    events = Events()
+    _drive(model, states, events)
+    assert len(model.calls) == 3
+    second = model.calls[2]
+    modes = [s["mode"] for s in events.shapes()]
+    if withheld:  # the draft and its correction are collapsed away: the round continues
+        assert modes == [SHAPE_SNAPSHOT, SHAPE_SNAPSHOT, SHAPE_DELTA]
+        assert [m.role for m in second.messages] == ["system", "user", "assistant", "user"]
+        assert '{"a": {"a":' not in _contents(second)
+    elif depth == 3_000:  # nothing to match, nothing parsed: replayed as written
+        assert modes == [SHAPE_SNAPSHOT, SHAPE_SNAPSHOT, SHAPE_DELTA]
+        assert '{"a": {"a":' in _contents(second)
+    else:  # the same, but 350,000 replayed chars exceed MAX_REPLAY_GROWTH
+        assert modes == [SHAPE_SNAPSHOT, SHAPE_SNAPSHOT, SHAPE_SNAPSHOT]
