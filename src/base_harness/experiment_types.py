@@ -32,6 +32,7 @@ from base_harness.types import (
     ORACLE_KINDS_METADATA_KEY,
     PLANNER_PROMPT_MODE_DEFAULT,
     ObjectiveOutcome,
+    PiCompactionConfig,
     RunConstraints,
 )
 from base_harness.worker_profiles import (
@@ -270,6 +271,9 @@ class ExperimentConfig:
     planner_prompt_mode: str = dataclasses.field(
         default=PLANNER_PROMPT_MODE_DEFAULT, kw_only=True
     )
+    # Iter53 opt-in (`$.pi_compaction`), read only by a pi_compaction run; None keeps the Pi
+    # defaults and is absent from `to_dict`.
+    pi_compaction: PiCompactionConfig | None = dataclasses.field(default=None, kw_only=True)
 
     def objective_options(self) -> dict[str, Any]:
         """The `ObjectiveSpec` keyword arguments of the run-level opt-ins, shared by the CLI
@@ -281,6 +285,7 @@ class ExperimentConfig:
             "ledger_fold_threshold_bytes": self.ledger_fold_threshold_bytes,
             "core_compat": self.core_compat,
             "planner_prompt_mode": self.planner_prompt_mode,
+            "pi_compaction": self.pi_compaction,
         }
 
     @property
@@ -441,6 +446,10 @@ class ExperimentConfig:
             **(
                 {"planner_prompt_mode": self.planner_prompt_mode}
                 if self.planner_prompt_mode != PLANNER_PROMPT_MODE_DEFAULT else {}
+            ),
+            **(
+                {"pi_compaction": self.pi_compaction.to_dict()}
+                if self.pi_compaction is not None else {}
             ),
             "target": target,
             "budgets": c,

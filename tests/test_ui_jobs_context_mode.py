@@ -1,8 +1,9 @@
 """UI jobs and `budgets.context_mode`: validated, stored, kept on edits and started as declared.
 
 Contract owner: `ui_jobs.py` (`_merge_context_mode`), on top of RFC v6 section 8 owned by
-`run_plan.py`. Accepted values are exactly `"legacy"` and `"intent_lineage"`; anything else is
-refused with a fixed message that never echoes the value, and the stored file is untouched.
+`run_plan.py`. Accepted values are exactly `"legacy"`, `"intent_lineage"` and (Iter53)
+`"pi_compaction"`; anything else is refused with a fixed message that never echoes the value,
+and the stored file is untouched.
 `"legacy"` is the default and is written by omitting the key, so legacy jobs keep their file
 shape. An edit whose budgets do not name the key keeps the stored mode. If this breaks, the Artex
 sheet could silently turn a lineage job back into a legacy run (or the reverse), or a malformed
@@ -33,7 +34,7 @@ from tests.test_ui_job_edit_guards import (
 
 LINEAGE = "intent_lineage"
 SENTINEL = "modeSENTINEL5521"
-MESSAGE = "budgets.context_mode must be one of legacy, intent_lineage"
+MESSAGE = "budgets.context_mode must be one of legacy, intent_lineage, pi_compaction"
 INVALID = (None, 0, True, "", "LEGACY", " intent_lineage", "unknown", SENTINEL, ["legacy"],
            {"mode": LINEAGE})
 BUDGETS = {"max_rounds": 2, "stop_on_worker_failure": False}

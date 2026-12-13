@@ -176,6 +176,7 @@ from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
 from base_harness.types import (
     CONTEXT_MODE_INTENT_LINEAGE,
+    CONTEXT_MODE_PI_COMPACTION,
     AssurancePolicy,
     EngineEvent,
     EngineEventType,
@@ -216,9 +217,12 @@ from .checkpoint import (
     AUTH_BUDGET,
     LOOP,
     PAUSE,
+    PI_TRANSCRIPT,
+    RecoveryRefused,
     ResumePlan,
     RoundCheckpoint,
     apply_tail,
+    pi_transcript_data,
     restore_accumulator,
     restore_round_loop,
 )
@@ -898,6 +902,23 @@ class ExplorationEngine:
                     request_timeout_s=constraints.request_timeout_s,
                 )
             first_round = resume.resume_round
+        # Iter53: the planner's pi_compaction conversation is checkpointed with the round and
+        # restored on resume; a store without it continues with a fresh conversation (its
+        # first message then carries the whole restored state).
+        pi_export = None
+        if constraints.context_mode == CONTEXT_MODE_PI_COMPACTION:
+            planner_export = getattr(self._planner, "pi_transcript_export", None)
+            planner_restore = getattr(self._planner, "pi_transcript_restore", None)
+            if callable(planner_export):
+                pi_export = partial(planner_export, effective_run_id)
+            if resume is not None and PI_TRANSCRIPT in resume.states and callable(
+                planner_restore
+            ):
+                # An unreadable conversation: the run continues with a fresh one.
+                with suppress(ValueError, RecoveryRefused):
+                    planner_restore(
+                        effective_run_id, pi_transcript_data(resume.states[PI_TRANSCRIPT])
+                    )
 
         pause = RoundPause(pause_control, token, work_deadline, emit)
         round_checkpoint = (
@@ -912,6 +933,7 @@ class ExplorationEngine:
                 work_deadline=work_deadline,
                 work_budget_s=work_budget_s,
                 first_round=first_round,
+                pi_export=pi_export,
             )
         )
         _DISPATCH_RECORDER.set(

@@ -32,6 +32,7 @@ from base_harness.types import (
     ASSURANCE_TIERS,
     CONTEXT_MODE_INTENT_LINEAGE,
     CONTEXT_MODE_LEGACY,
+    CONTEXT_MODE_PI_COMPACTION,
     CONTEXT_MODES,
     PRODUCER_KINDS,
     IntentExecutionSummary,
@@ -2350,7 +2351,8 @@ def check_prior_intent_refs(
         raise LineageContractError("unknown context_mode")
     if len(refs) == 0:
         return ()
-    if context_mode == CONTEXT_MODE_LEGACY:
+    if context_mode in (CONTEXT_MODE_LEGACY, CONTEXT_MODE_PI_COMPACTION):
+        # Iter53: pi_compaction uses the legacy decision schema (no prior_intent_refs).
         return ((0, RejectionCode.LINEAGE_DISABLED),)
     assert context_mode == CONTEXT_MODE_INTENT_LINEAGE
     require_round_input(

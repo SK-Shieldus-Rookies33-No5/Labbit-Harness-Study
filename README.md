@@ -795,6 +795,18 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 |---|---|---|
 | `planner_prompt_mode` | `default`(기본)·`compact_schema` | 실험 검증이 읽어 `ObjectiveSpec`에 고정하고 `ExperimentConfig.objective_options()`로 `run_plan`과 `ui_jobs`(시작·복구)에 같은 값을 넘긴다. `compact_schema`이면 `planner.iterative.compact_system_prompt`가 `prompts/planner/iterative_system_compact.md`(2,235바이트, 기존 13,483바이트)와 `prompts/planner/compact/*.md` 조각으로 system 프롬프트를 만든다. 조각은 스펙(문맥 모드·`required_work`·`requirements`·`core_compat`)과 실행 프로필이 받는 도구로만 고르므로 실행 내내 같은 바이트다(접두 캐시·`cross_round_delta` 유지). 회차마다 바뀌는 상태는 사용자 입력에만 있다. 결정 스키마는 공백 없이 직렬화하고, `requirements`가 있으면 `requirement_ids`·`requirement_closures[].id`를 `U1..Un` enum으로 좁힌다(검증기도 같은 스키마를 쓴다). 켜진 실행은 `spec_shape_digest`에 묶인다 |
 
+### Iter53 실행 선택 항목 (`context_mode: "pi_compaction"`)
+
+Pi 코딩 에이전트(`badlogic/pi-mono`)의 시간순 전문 누적과 LLM 압축을 플래너에 옮긴 A/B 기준선이다. `budgets.context_mode`(또는 `--context-mode`)가 `pi_compaction`일 때만 켜지고, `legacy`·`intent_lineage` 실행의 바이트는 그대로다. 결정 스키마·프롬프트·도구·프로필·검증기·`write_policy`·판정은 `legacy`와 같다.
+
+| 계약 | 값 | 누가 쓰고 누가 읽는가 |
+|---|---|---|
+| `context_mode` | `legacy`(기본)·`intent_lineage`·`pi_compaction`. 오류 문구는 `CONTEXT_MODES`를 순서대로 나열한다 | `RunConstraints`, 실험 검증, `run_plan`, `server/api.py`, `ui_job_config`가 같은 enum을 쓴다 |
+| `pi_compaction` | 실험 JSON 최상위 선택 블록(파일 전용, UI 저장에도 남는다). `reserve_tokens`(기본 16384), `keep_recent_tokens`(기본 20000), `context_window`(없거나 `null`이면 플래너 모델의 `context_window_tokens`, 그것도 없으면 131072). 블록이 없으면 `to_dict`·스펙 JSON·`spec_shape_digest`에서 빠진다 | `PiCompactionConfig` → `ObjectiveSpec.pi_compaction` → `planner.pi_compaction.PiCompactionSettings` |
+| 플래너 대화 | `[system, (압축 요약)?, 첫 회차 전체 입력, 결정 1, 회차 2 결과, 결정 2, …]`. 결정은 모델이 낸 JSON 그대로, 회차 결과는 새로 생기거나 바뀐 항목·값만 담는다(`prompts/planner/pi_round_update.md`). 엔진이 기록하지 않은 회차는 버리고 다음 회차 결과에 다시 싣는다. 보낼 때마다 규칙 D로 가린다 | `planner.pi_compaction.PlannerPiTranscripts` |
+| 압축 이벤트 | `guard` 이벤트 `kind` `pi_compaction`, `status` `compacted`·`failed`·`skipped`, 필드 `tokens_before`·`estimated_tokens_after`·`first_kept_round`·`compaction_count`·`context_window`·`reserve_tokens` | 요약 요청은 모델 교환 단계 `planner_compaction`(도구 없음). 실패한 요약은 쓰지 않는다. 문맥 창 안이면 압축 없이 계속하고, 넘으면 회차의 플래너 오류다 |
+| 체크포인트 참여자 | 선택 참여자 `pi_transcript`(버전 1). `pi_compaction` 실행의 호환 문서만 이 참여자를 적는다. 이 참여자가 없는 저장소는 새 대화로 이어 간다 | `engine/checkpoint.py`(`OPTIONAL_PARTICIPANT_VERSIONS`, `export_pi_transcript`, `pi_transcript_data`), `engine/runtime.py` |
+
 ### 커버리지 정산 계약 (1a단계)
 
 정산(`src/base_harness/settlement.py`)이 읽고 공개 `run.sqlite3`·보고서에 그대로 남는 문자열이다. 1a단계는 계약만 넣었고, 장부를 계산하는 엔진 코드와 선언 필드는 아래 1b단계 표가 더했다(BOLA 읽기만). 장부를 계산하는 코드가 없는 점검(`xss`·`sqli`·`file_download`)은 범위 문법이 받지 않는다. [결함 원장](docs/reviews/defect-register.md)의 12월 3일 `required_work` 항목에 범위와 검증 기록이 있다.

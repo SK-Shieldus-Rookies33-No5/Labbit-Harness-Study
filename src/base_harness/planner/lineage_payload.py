@@ -48,7 +48,12 @@ from base_harness.intent_context import (
     require_round_input,
 )
 from base_harness.retry_requests import RetryLedger, retry_projection, sweep_marker
-from base_harness.types import CONTEXT_MODE_INTENT_LINEAGE, CONTEXT_MODE_LEGACY
+from base_harness.types import (
+    CONTEXT_MODE_INTENT_LINEAGE,
+    CONTEXT_MODE_LEGACY,
+    CONTEXT_MODE_PI_COMPACTION,
+    CONTEXT_MODES,
+)
 
 if TYPE_CHECKING:  # protocols imports nothing from here; annotation only.
     from base_harness.protocols import RequirementTracker
@@ -101,10 +106,12 @@ _RETRY_ID_SENTENCE = {
 
 
 def _check_mode(context_mode: object) -> str:
-    if type(context_mode) is not str or context_mode not in (
-        CONTEXT_MODE_LEGACY, CONTEXT_MODE_INTENT_LINEAGE,
-    ):
-        raise ValueError("context_mode must be one of legacy, intent_lineage")
+    """The mode whose prompts and retry sentence apply. pi_compaction (Iter53) plans with the
+    legacy decision schema and prompts, so it resolves to legacy here."""
+    if type(context_mode) is not str or context_mode not in CONTEXT_MODES:
+        raise ValueError("context_mode must be one of " + ", ".join(CONTEXT_MODES))
+    if context_mode == CONTEXT_MODE_PI_COMPACTION:
+        return CONTEXT_MODE_LEGACY
     return context_mode
 
 

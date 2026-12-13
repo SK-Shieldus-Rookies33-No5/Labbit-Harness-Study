@@ -465,7 +465,7 @@ _EXPERIMENT_TOP_FIELDS = frozenset({
     "worker_profiles",
     "scan_profiles", "planner_guidance", "required_work", "requirements",
     "ledger_projection", "ledger_fold_threshold_bytes", "core_compat",
-    "planner_prompt_mode",
+    "planner_prompt_mode", "pi_compaction",
 })
 _INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
 _UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"
@@ -800,6 +800,8 @@ def _save_job_locked(
         "core_compat",
         # Iter52: the file-only planner prompt mode, kept by an unrelated save.
         "planner_prompt_mode",
+        # Iter53: the file-only Pi compaction settings, kept by an unrelated save.
+        "pi_compaction",
     ):
         if not create_only and key in stored:
             doc[key] = copy.deepcopy(stored[key])
@@ -984,11 +986,12 @@ def _merge_context_mode(
 ) -> None:
     """`budgets.context_mode` (RFC v6 section 8): a value replaces, an absent key keeps it.
 
-    Only the two enum strings pass (fixed message, the value is never echoed), the same check as
-    `run_plan` and `server/api.py`. `"legacy"` is the default and is written by omitting the
-    key, so a legacy job keeps the file shape it had before the field existed. An update whose
-    `budgets` do not name the key keeps the stored mode: a client that predates the field cannot
-    silently switch a lineage job back to legacy; it sends `"legacy"` to do so.
+    Only the CONTEXT_MODES enum strings pass (fixed message, the value is never echoed), the
+    same check as `run_plan` and `server/api.py`. `"legacy"` is the default and is written by
+    omitting the key, so a legacy job keeps the file shape it had before the field existed. An
+    update whose `budgets` do not name the key keeps the stored mode: a client that predates
+    the field cannot silently switch a lineage or pi_compaction job back to legacy; it sends
+    `"legacy"` to do so.
     """
     budgets = doc.get("budgets")
     if budgets is not None and not isinstance(budgets, Mapping):
