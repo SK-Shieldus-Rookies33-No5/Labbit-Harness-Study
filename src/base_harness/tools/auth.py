@@ -239,6 +239,15 @@ class _ReviewedInventory:
     shared: frozenset[str]
 
 
+@contextmanager
+def _credential_preflight() -> Iterator[None]:
+    try:
+        yield
+    except AuthContextError as exc:
+        exc.refused_before_credentials = True
+        raise
+
+
 def _origin(url: str) -> str:
     return canonical_http_origin(url)
 
@@ -1925,43 +1934,44 @@ class AuthContextStore:
         self, context_id: str, url: str, headers: dict[str, str], *, method: str = "GET",
         identity_proof_id: str = "",
     ) -> dict[str, str]:
-        context = self._get(context_id)
-        if context.invalidated:
-            raise AuthContextError("auth context was invalidated")
-        if context.xss_cookie_session and context.verified_until <= time.monotonic():
-            raise AuthContextError("XSS cookie session verification expired")
-        if context.account_id and context.verified_until <= time.monotonic():
-            if method != "GET" or not self.is_identity_url(context_id, url):
-                raise AuthContextError("identity GET is required before account reuse")
-            if not identity_proof_id:
-                raise AuthContextError("scoped identity transaction is required")
-            with self._lock:
-                if context.observed_principal_id and not context.revalidation_pending:
-                    raise AuthContextError("identity revalidation is unavailable")
-                now = time.monotonic()
-                if context.identity_proof_id:
-                    if now - context.identity_reserved_at <= 60:
-                        raise AuthContextError("identity attempt is pending")
-                    context.identity_proof_id = ""
+        with _credential_preflight():
+            context = self._get(context_id)
+            if context.invalidated:
+                raise AuthContextError("auth context was invalidated")
+            if context.xss_cookie_session and context.verified_until <= time.monotonic():
+                raise AuthContextError("XSS cookie session verification expired")
+            if context.account_id and context.verified_until <= time.monotonic():
+                if method != "GET" or not self.is_identity_url(context_id, url):
+                    raise AuthContextError("identity GET is required before account reuse")
+                if not identity_proof_id:
+                    raise AuthContextError("scoped identity transaction is required")
+                with self._lock:
+                    if context.observed_principal_id and not context.revalidation_pending:
+                        raise AuthContextError("identity revalidation is unavailable")
+                    now = time.monotonic()
+                    if context.identity_proof_id:
+                        if now - context.identity_reserved_at <= 60:
+                            raise AuthContextError("identity attempt is pending")
+                        context.identity_proof_id = ""
+                        context.identity_ready = False
+                    if context.identity_attempts >= _IDENTITY_ATTEMPT_LIMIT:
+                        raise AuthContextError("identity check retry limit reached")
+                    context.identity_attempts += 1
+                    context.identity_proof_id = identity_proof_id
+                    context.identity_reserved_at = now
                     context.identity_ready = False
-                if context.identity_attempts >= _IDENTITY_ATTEMPT_LIMIT:
-                    raise AuthContextError("identity check retry limit reached")
-                context.identity_attempts += 1
-                context.identity_proof_id = identity_proof_id
-                context.identity_reserved_at = now
-                context.identity_ready = False
-        if _origin(url) != context.origin:
-            raise AuthContextError("auth context origin does not match request origin")
-        supplied = {name.lower() for name in headers}
-        protected = {name.lower() for name in context.headers} | (
-            {"cookie"} if context.cookies else set()
-        )
-        conflict = supplied & (protected | _SECRET | _FORBIDDEN)
-        conflict.update(k for k in supplied if is_sensitive_name(k))
-        if conflict:
-            raise AuthContextError(
-                "request must not override auth context headers: " + ", ".join(sorted(conflict))
+            if _origin(url) != context.origin:
+                raise AuthContextError("auth context origin does not match request origin")
+            supplied = {name.lower() for name in headers}
+            protected = {name.lower() for name in context.headers} | (
+                {"cookie"} if context.cookies else set()
             )
+            conflict = supplied & (protected | _SECRET | _FORBIDDEN)
+            conflict.update(k for k in supplied if is_sensitive_name(k))
+            if conflict:
+                raise AuthContextError(
+                    "request must not override auth context headers: " + ", ".join(sorted(conflict))
+                )
         merged = dict(context.headers)
         merged.update(headers)
         with self._lock:
@@ -2048,8 +2058,9 @@ class AuthContextStore:
         - R3: the stored context is only read, never changed.
 
         Every refusal raises `AuthContextError` with a public reason."""
-        if method != "GET":
-            raise AuthContextError("credential variant is unavailable")
+        with _credential_preflight():
+            if method != "GET":
+                raise AuthContextError("credential variant is unavailable")
         built = self._build_variant(context_id, url, headers, variant)
         if built.facts.reason:
             raise AuthContextError("credential variant is unavailable")
@@ -2059,23 +2070,24 @@ class AuthContextStore:
     def _build_variant(
         self, context_id: str, url: str, headers: dict[str, str], variant: CredentialVariant,
     ) -> _VariantBuild:
-        if not isinstance(variant, CredentialVariant):
-            raise AuthContextError("credential variant is unavailable")
         with self._lock:
-            context = self._variant_context_locked(context_id)
-            if context is None:
-                raise AuthContextError("credential variant is unavailable")
-            if _origin(url) != context.origin:
-                raise AuthContextError("auth context origin does not match request origin")
-            supplied = {name.lower() for name in headers}
-            protected = {name.lower() for name in context.headers} | _SECRET | _FORBIDDEN
-            conflict = supplied & protected
-            conflict.update(name for name in supplied if is_sensitive_name(name))
-            if conflict:
-                raise AuthContextError(
-                    "request must not override auth context headers: "
-                    + ", ".join(sorted(conflict))
-                )
+            with _credential_preflight():
+                if not isinstance(variant, CredentialVariant):
+                    raise AuthContextError("credential variant is unavailable")
+                context = self._variant_context_locked(context_id)
+                if context is None:
+                    raise AuthContextError("credential variant is unavailable")
+                if _origin(url) != context.origin:
+                    raise AuthContextError("auth context origin does not match request origin")
+                supplied = {name.lower() for name in headers}
+                protected = {name.lower() for name in context.headers} | _SECRET | _FORBIDDEN
+                conflict = supplied & protected
+                conflict.update(name for name in supplied if is_sensitive_name(name))
+                if conflict:
+                    raise AuthContextError(
+                        "request must not override auth context headers: "
+                        + ", ".join(sorted(conflict))
+                    )
             prepared = {
                 name: value for name, value in context.headers.items()
                 if name.lower() not in _SECRET and not is_sensitive_name(name)

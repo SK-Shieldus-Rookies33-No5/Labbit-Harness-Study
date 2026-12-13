@@ -45,7 +45,7 @@ import inspect
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -671,13 +671,14 @@ class ExplorationEngine:
         # Scope every recorder change in _run_observed to this call, including nested runs.
         recorder_token = _DISPATCH_RECORDER.set(None)
         try:
-            return self._run_observed(
-                spec, run_id=run_id, settlement_store=settlement_store,
-                publish_result=publish_result, cancel_token=cancel_token,
-                pause_control=pause_control, permission_window=permission_window,
-                checkpoint=checkpoint, resume=resume,
-                on_event=on_event, observer=observer,
-            )
+            with ExitStack() as run_scope:
+                return self._run_observed(
+                    spec, run_id=run_id, settlement_store=settlement_store,
+                    publish_result=publish_result, cancel_token=cancel_token,
+                    pause_control=pause_control, permission_window=permission_window,
+                    checkpoint=checkpoint, resume=resume,
+                    on_event=on_event, observer=observer, run_scope=run_scope,
+                )
         except BaseException:
             observer.fail()
             raise
@@ -695,6 +696,7 @@ class ExplorationEngine:
         pause_control: PauseControl | None,
         permission_window: PermissionWindow | None,
         on_event: Callable[[EngineEvent], None] | None,
+        run_scope: ExitStack,
         observer: SnapshotObserver,
         checkpoint: CheckpointWriter | None,
         resume: ResumePlan | None,
@@ -725,7 +727,7 @@ class ExplorationEngine:
                     pause_control=pause_control,
                     on_event=on_event,
                     publish_result=publish_result,
-                    observer=observer,
+                    observer=observer, run_scope=run_scope,
                     permission_window=permission_window,
                     settlement_store=SettlementStore(Path(directory) / "settlement.sqlite3"),
                     checkpoint=checkpoint,
@@ -772,6 +774,9 @@ class ExplorationEngine:
             counts=dict(counts),
         )
         checkpoint_support = self.checkpoint_support
+        if checkpoint_support is not None and (resume is None or not resume.first_gap_archived):
+            checkpoint_support.set_gap_listener(events.report_first_gap)
+            run_scope.callback(checkpoint_support.set_gap_listener, None)
         if resume is not None:
             # J-5, in this order, before the first snapshot, planner state or prerequisite:
             # coverage is marked incomplete, then the collections are restored (and, with

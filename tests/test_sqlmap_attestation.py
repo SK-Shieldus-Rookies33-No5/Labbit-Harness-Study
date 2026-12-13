@@ -928,7 +928,7 @@ class _FakeStore:
     def add(self, run_id, record, *, secret_capture_provenance="raw", **_kwargs):
         self.calls.append(("add", record["transaction_id"], secret_capture_provenance))
 
-    def mark_run_secret_coverage_incomplete(self, run_id, *_args):
+    def mark_run_secret_coverage_incomplete(self, run_id, *_args, **_kwargs):
         self.calls.append(("mark", run_id))
 
 

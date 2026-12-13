@@ -693,6 +693,10 @@ class CheckpointSupport:
     login_floor: Callable[[], int] = lambda: 0
     restore_login_floor: Callable[[int], None] = lambda _n: None
     traffic_seq: Callable[[], int] = lambda: 0
+    # Iter58a: the run's first coverage-gap listener (enum codes and counters, no values).
+    set_gap_listener: Callable[[Callable[[dict[str, Any]], None] | None], None] = (
+        lambda _cb: None
+    )
 
 
 _STEPS = ("empty", "witness", "unlink")

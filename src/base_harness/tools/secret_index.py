@@ -42,6 +42,18 @@ class CoverageGap(StrEnum):
     RESUMED = "resumed"
 
 
+class GapProducer(StrEnum):
+    """Which producer category opened a run's first coverage gap. Values are a log contract."""
+
+    TOOL_CAPTURE = "tool_capture"
+    PROXY_CAPTURE = "proxy_capture"
+    SECRET_REGISTRATION = "secret_registration"
+    BROWSER_LOGIN = "browser_login"
+    SQLMAP = "sqlmap"
+    RUN_RECOVERY = "run_recovery"
+    UNSPECIFIED = "unspecified"
+
+
 def secret_anchor(secret: str) -> str:
     """The indexed form of a secret: whole up to W characters, else its first W characters."""
     return secret if len(secret) <= _SECRET_ANCHOR_LENGTH else secret[:_SECRET_ANCHOR_LENGTH]
@@ -57,6 +69,8 @@ class _RunSecretIndex:
         self.capture_count = 0
         # Insertion order records the first-transition reason; counts carry no values.
         self.gaps: dict[CoverageGap, int] = {}
+        # Application setup can open the gap before the engine installs its listener.
+        self.pending_first_gap: dict[str, Any] | None = None
 
     @property
     def complete(self) -> bool:

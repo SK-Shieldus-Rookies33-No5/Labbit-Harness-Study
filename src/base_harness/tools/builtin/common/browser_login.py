@@ -23,6 +23,7 @@ from base_harness.tools.auth import (
     AuthContextError,
     AuthContextStore,
 )
+from base_harness.tools.secret_index import GapProducer
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
@@ -1357,7 +1358,9 @@ def browser_login_tool(
                 CookieError, TypeError, ValueError, AttributeError,
                 RecursionError, UnicodeError,
             ):
-                transaction_store.mark_run_secret_coverage_incomplete(context.run_id)
+                transaction_store.mark_run_secret_coverage_incomplete(
+                    context.run_id, producer=GapProducer.BROWSER_LOGIN
+                )
         try:
             if transaction_store is not None:
                 transaction_store.register_run_secrets(context.run_id, resolved.password)

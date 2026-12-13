@@ -37,6 +37,7 @@ from base_harness.tools.secret_index import (
 )
 from base_harness.tools.secret_index import (
     CoverageGap,
+    GapProducer,
     _ProxySecretCapture,
     _RunSecretIndex,
 )
@@ -229,6 +230,8 @@ class TransactionStore:
         # forms in memory, after the store lock is released, on the capturing thread.
         self._run_secret_observers: dict[str, Callable[[tuple[str, ...]], None]] = {}
         self._secret_forms = threading.local()
+        # Iter58a: per planner run, one listener for the first coverage-gap transition.
+        self._run_secret_gap_listeners: dict[str, Callable[[dict[str, Any]], None]] = {}
 
     @property
     def durable_sink(self) -> Any | None:
@@ -579,6 +582,75 @@ class TransactionStore:
             else:
                 self._run_secret_observers[run_id] = callback
 
+    def set_run_secret_gap_listener(
+        self, run_id: str, callback: Callable[[dict[str, Any]], None] | None,
+        *, include_prior: bool = False,
+    ) -> None:
+        """Iter58a: register the first-gap listener of planner run `run_id`, or remove it.
+
+        It is called at most once per run, when the run's secret index first becomes
+        incomplete, with `{"gap", "producer", "capture_seq", "traffic_seq"}`: two enum codes
+        and two counters, never a secret value or digest. A gap opened while no listener is
+        registered is delivered only if the subscriber requests it with `include_prior`.
+        """
+        pending = None
+        with self._lock:
+            if callback is None:
+                self._run_secret_gap_listeners.pop(run_id, None)
+            else:
+                self._run_secret_gap_listeners[run_id] = callback
+                index = self._run_secret_indices.get(run_id)
+                if include_prior and index is not None:
+                    pending, index.pending_first_gap = index.pending_first_gap, None
+        if callback is not None and pending is not None:
+            with suppress(Exception):
+                callback(pending)
+
+    @contextmanager
+    def _track_first_gap(
+        self, run_id: str, producer: GapProducer, *, parent_id: bool = False,
+    ) -> Iterator[str]:
+        """Pin the listener, first reason and counters in the same lock hold as the mutation."""
+        data = None
+        callback = None
+        try:
+            with self._lock:
+                if not parent_id:
+                    run_id = self._worker_bindings.get(run_id, (run_id, ""))[0]
+                index = self._run_secret_indices.get(run_id)
+                was_complete = index is None or index.complete
+                try:
+                    yield run_id
+                finally:
+                    index = self._run_secret_indices.get(run_id)
+                    if was_complete and index is not None and not index.complete:
+                        data = self._first_gap_data(run_id, index, producer)
+                        callback = self._run_secret_gap_listeners.get(run_id)
+                        if callback is None:
+                            index.pending_first_gap = data
+        finally:
+            if callback is not None and data is not None:
+                with suppress(Exception):
+                    callback(data)
+
+    def _first_gap_data(
+        self, run_id: str, index: _RunSecretIndex, producer: GapProducer,
+    ) -> dict[str, Any]:
+        try:
+            source = GapProducer(producer)
+        except ValueError:
+            source = GapProducer.UNSPECIFIED
+        traffic_seq = 0
+        if self._durable_sink is not None:
+            with suppress(Exception):
+                seq = self._durable_sink.last_seq(run_id)
+                if type(seq) is int and seq >= 0:
+                    traffic_seq = seq
+        return {
+            "gap": next(iter(index.gaps)).value, "producer": source.value,
+            "capture_seq": index.capture_count, "traffic_seq": traffic_seq,
+        }
+
     def _queue_secret_forms(self, run_id: str, forms: tuple[str, ...]) -> None:
         # Caller holds self._lock; the forms are delivered by _notifies_run_secret_observer.
         if forms and run_id in self._run_secret_observers:
@@ -593,6 +665,7 @@ class TransactionStore:
             self._run_capture_workers.pop(run_id, None)
             self._run_capture_ids.pop(run_id, None)
             self._retired_inputs.pop(run_id, None)
+            self._run_secret_gap_listeners.pop(run_id, None)
             self._proxy_secret_captures = {
                 key: capture for key, capture in self._proxy_secret_captures.items()
                 if capture.parent_run_id != run_id
@@ -604,7 +677,7 @@ class TransactionStore:
     ) -> None:
         """Index a trusted proxy's raw, durably saved capture before it is discarded."""
         transaction_id = record.get("transaction_id")
-        with self._lock:
+        with self._track_first_gap(parent_run_id, GapProducer.PROXY_CAPTURE, parent_id=True):
             index = self._run_secret_indices.setdefault(parent_run_id, _RunSecretIndex())
             if (
                 not isinstance(transaction_id, str) or not transaction_id
@@ -759,9 +832,7 @@ class TransactionStore:
     @_notifies_run_secret_observer
     def register_run_secrets(self, worker_run_id: str, *secrets: str) -> None:
         """Fingerprint browser-login credentials without retaining raw values or adding captures."""
-        with self._lock:
-            binding = self._worker_bindings.get(worker_run_id)
-            run_id = binding[0] if binding is not None else worker_run_id
+        with self._track_first_gap(worker_run_id, GapProducer.SECRET_REGISTRATION) as run_id:
             index = self._run_secret_indices.get(run_id)
             if index is None:
                 index = _RunSecretIndex()
@@ -774,13 +845,14 @@ class TransactionStore:
                 index.record_gap(CoverageGap.INVALID_SECRET)
 
     def mark_run_secret_coverage_incomplete(
-        self, worker_run_id: str, reason: CoverageGap = CoverageGap.PRODUCER_UNATTESTED
+        self, worker_run_id: str, reason: CoverageGap = CoverageGap.PRODUCER_UNATTESTED,
+        *, producer: GapProducer = GapProducer.UNSPECIFIED,
     ) -> None:
-        """Fail closed when a producer cannot attest its raw credential-bearing data."""
+        """Fail closed when a producer cannot attest its raw credential-bearing data.
+
+        `producer` only names the caller's category in the first-gap diagnostic event."""
         reason = CoverageGap(reason)
-        with self._lock:
-            binding = self._worker_bindings.get(worker_run_id)
-            run_id = binding[0] if binding is not None else worker_run_id
+        with self._track_first_gap(worker_run_id, producer) as run_id:
             index = self._run_secret_indices.get(run_id)
             if index is None:
                 index = _RunSecretIndex()
@@ -819,11 +891,11 @@ class TransactionStore:
         ] = "raw",
         raw_request_body: bytes | None = None,
     ) -> None:
-        with self._lock:
-            if REFERENCE_KEY in record:
-                raise ValueError("'reference' provenance is written by code only, not by captures")
-            if not isinstance(run_id, str) or not run_id.strip():
-                raise ValueError("run_id must be a nonempty string")
+        if REFERENCE_KEY in record:
+            raise ValueError("'reference' provenance is written by code only, not by captures")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a nonempty string")
+        with self._track_first_gap(run_id, GapProducer.TOOL_CAPTURE) as parent_run_id:
             if secret_capture_provenance not in {"raw", "sanitized", "unattested", "pre_attested"}:
                 raise ValueError("invalid secret capture provenance")
             if raw_request_body is not None and not isinstance(raw_request_body, bytes):
@@ -867,7 +939,6 @@ class TransactionStore:
             self._runs.setdefault(run_id, {})[transaction_id] = record
             if raw_request_body is not None:
                 self._raw_request_bodies.setdefault(run_id, {})[transaction_id] = raw_request_body
-            parent_run_id = self._worker_bindings.get(run_id, (run_id, ""))[0]
             index = self._run_secret_indices.get(parent_run_id)
             if index is None:
                 index = _RunSecretIndex()
@@ -1134,6 +1205,7 @@ class TransactionStore:
                 self._run_capture_ids.pop(run_id, None)
                 self._retired_inputs.pop(run_id, None)
                 self._run_secret_indices.pop(run_id, None)
+                self._run_secret_gap_listeners.pop(run_id, None)
             self._references.pop(run_id, None)
             self._read_calls.pop(run_id, None)
             self._persisted_references = {

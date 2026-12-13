@@ -777,6 +777,13 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 | `auth_token_tamper_verify` 사유 코드 | `FAIL`: `TAMPERED_CREDENTIAL_ACCEPTED`, `CLAIM_TAMPER_IDENTITY_CHANGED`. `PASS`: `TAMPERED_CREDENTIAL_REJECTED`. `REVIEW`: `OWNER_CONTROL_FAILED`, `NOT_AUTH_GATED`, `CONTROLS_NOT_DISCRIMINATING`, `IDENTITY_NOT_HOST_VERIFIED`, `TAMPER_OUTCOME_UNCLASSIFIED`, `SESSION_DISTURBED`, `ARTIFACT_UNAVAILABLE`, `CARRIER_NOT_PRESENT`, `TOKEN_NOT_JWT`, `CLAIM_NOT_PRESENT`, `MUTATION_NOT_EFFECTIVE`. 변조 요청 전 거부(`refused`): `ARGUMENTS_INVALID`, `CLAIM_ARGUMENT_INVALID`, `BASELINE_NOT_ELIGIBLE`, `CONTEXT_NOT_ELIGIBLE`, `PEER_NOT_ELIGIBLE`, `ACCOUNT_CLOSED`, `TAMPER_BUDGET_EXHAUSTED`, `TAMPER_NOT_ISOLATED`. 예산은 대조 조회 전과 변조 요청 직전에 확인한다. 같은 계정의 호출이 겹치면 대조 조회를 마친 뒤 두 번째 확인에서 거부될 수 있다 | 도구 결과와 발견 항목의 `reason_code`. 산출물은 `<run_dir>/auth_token_tamper_verify/<worker_run_id>/<call_id>/manifest.json`(`auth-token-tamper-manifest-1`) |
 | 후속 결과의 대체 | 두 검증기는 `supersession._STAMP_TOOLS`에 등록된 주제 표식 도구다. 패시브 헤더 점검은 출처, 그 밖의 패시브 점검은 쿼리를 포함한 요청 URL, 자격 증명 변조 점검은 경로 단위의 비공개 `verifier_subject`로 같은 주제의 이전 `REVIEW`를 정산한다. 표식 거부(`REJECTED_SUBJECT`)는 대상 URL로 대신하지 않는다 | 엔진이 비공개 실행 상태에 보관하고 정산 때 링크를 만든다. 공개 행만으로 다시 계산하면 대상 URL로 대신하므로 결과가 다를 수 있다(`reproducible_from_public_rows`) |
 
+### Iter58a 실행 비밀 범위: 전송 전 거부와 첫 공백 이벤트
+
+| 계약 | 값 | 누가 쓰고 누가 읽는가 |
+|---|---|---|
+| 전송 전 거부의 수집 출처 | 자격 증명 요청이라도 인증 문맥의 사전 검증이나 클라이언트 설정 단계에서 거부되어 비공개 헤더·쿠키·파생값 준비가 시작되지 않았고, 클라이언트에 진입하지 않았고, `prepared_request_sha256`과 응답이 없으면 `raw`다. 그 밖의 미증명 실패(자격 증명 준비 중 오류, 주입 후 예산 거부, 전송 시도 후 오류)는 그대로 `unattested`(`capture_unattested`)다 | `http.send_recorded`가 `_WireProgress`로 판정해 `TransactionStore.add`에 넘긴다. 실행 비밀 색인과 `run_notes`·`run_api_inventory`·발견 공개가 읽는다 |
+| `secret_coverage_first_gap` 엔진 이벤트 | 실행당 한 번, 비밀 색인이 처음 불완전해질 때. 초기 자격 증명 등록에서 생긴 공백도 실행 시작 이벤트 다음에 기록한다. 복구 시 기존 공개 로그에 첫 공백이 있으면 그 기록을 유지한다. 데이터는 `gap`(`CoverageGap` 값), `producer`(`GapProducer`: `tool_capture`·`proxy_capture`·`secret_registration`·`browser_login`·`sqlmap`·`run_recovery`·`unspecified`), `capture_seq`(그때까지의 색인 수집 수), `traffic_seq`(영구 트래픽 저장소의 마지막 순번, 없으면 0)뿐이며 값·다이제스트·URL은 담지 않는다. 체크포인트 꼬리 분류는 `release`(진단 전용) | `TransactionStore.set_run_secret_gap_listener`에 엔진이 `CheckpointSupport.set_gap_listener`로 등록한다. 운영자가 실행 비밀 범위가 언제·무엇 때문에 닫혔는지 이벤트 로그에서 찾는다 |
+
 ### Iter51 실행 선택 항목 (`ledger_projection`, `ledger_fold_threshold_bytes`, `core_compat`)
 
 실험 JSON 최상위의 세 키는 모두 선택이며 파일에만 둔다(UI 편집 대상이 아니고, 관련 없는 저장에도 그대로 남는다). 키가 없거나 기본값이면 `ObjectiveSpec`·플래너 입력·결정 스키마·체크포인트 바이트·`spec_shape_digest`가 바뀌지 않는다.
