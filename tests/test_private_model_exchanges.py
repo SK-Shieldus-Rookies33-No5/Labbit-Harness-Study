@@ -261,7 +261,7 @@ def test_capture_preserves_response_reads_and_retries(tmp_path, encoding):
     assert last["normalized_response"] is not None and last["disposition"] == "accepted"
 
 
-def test_partial_json_rejection_uses_existing_parser_and_does_not_retry(tmp_path):
+def test_partial_json_rejection_is_a_model_error_and_does_not_retry(tmp_path):
     partial = b'{"status": "completed", "output": ['
     encoder = zlib.compressobj(wbits=31)
     wire = encoder.compress(partial) + encoder.flush(zlib.Z_SYNC_FLUSH)
@@ -281,8 +281,10 @@ def test_partial_json_rejection_uses_existing_parser_and_does_not_retry(tmp_path
             model=model(transport, sdk_retries=2, harness_retries=2, observable=enabled),
             tools=[],
         )
-        with pytest.raises(json.JSONDecodeError) as failure:
+        with pytest.raises(PlannerError, match="Malformed Responses JSON") as failure:
             harness.decide("synthetic", run_dir=tmp_path)
+        assert isinstance(failure.value.__cause__, ModelError)
+        assert not failure.value.__cause__.retryable
         assert len(sent) == 1
         return str(failure.value)
 

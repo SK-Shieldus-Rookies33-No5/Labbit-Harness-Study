@@ -17,7 +17,9 @@ Sessions: a resuming client (Claude CLI `--resume`) keeps provider-side sessions
 crosses providers. When a key is served by another provider than the one that served it
 before, the previous provider's sessions for that key are released, and `holds_session`
 answers for the provider that will serve the next call: the planner then sends a fresh
-snapshot instead of a delta that the new provider never saw.
+snapshot instead of a delta that the new provider never saw. A positive check also binds
+the next keyed call in that context to the checked session. If the provider changes in
+between or during that call, replay the snapshot or require the caller to supply one.
 
 Telemetry: each switch calls `on_failover` with a `ModelFailover` (role, provider labels,
 reason code, cooldown). Labels are provider file names or model names, never keys or prompts.
@@ -28,9 +30,11 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +42,8 @@ import httpx
 import openai
 
 from base_harness.config import ModelConfig
-from base_harness.deadline import current_deadline
-from base_harness.errors import ModelError
+from base_harness.deadline import DeadlineExceeded, current_deadline, effective_timeout
+from base_harness.errors import ModelError, ModelExchangeCaptureError
 from base_harness.protocols import (
     ModelClient,
     accepted_model_kwargs,
@@ -109,8 +113,18 @@ def _chain(exc: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or current.__context__
 
 
+class _SendRefused(openai.OpenAIError):
+    """Carry an observer veto past SDK and adapter retry handlers, even for timeouts."""
+
+    def __init__(self, reason: Exception) -> None:
+        super().__init__("Send refused")
+        self.reason = reason
+
+
 def failover_reason(exc: BaseException) -> str | None:
     """The reason code when `exc` should move a call to the next provider, else None."""
+    if isinstance(exc, ModelExchangeCaptureError) or isinstance(exc.__context__, _SendRefused):
+        return None
     if isinstance(exc, ModelError) and type(exc) is not ModelError and not exc.retryable:
         # Typed non-retryable errors: context limit, exhausted deadline (DeadlineExceeded).
         return None
@@ -148,6 +162,42 @@ def _deadline_spent() -> bool:
     return deadline is not None and deadline.insufficient()
 
 
+def _wait_for_retry(delay: float, sleep: Callable[[float], None]) -> None:
+    """Wait outside exception handlers so cancellation never inherits a provider fault."""
+    deadline = current_deadline()
+    if deadline is not None:
+        remaining = deadline.remaining()
+        if remaining is not None and remaining <= delay:
+            raise DeadlineExceeded(f"{deadline.label} deadline leaves no time to retry")
+        # The owner can expire a deadline while we sleep.
+        while sleep is time.sleep and delay > 0.1:
+            sleep(0.1)
+            delay -= 0.1
+            effective_timeout(None)
+    sleep(delay)
+    effective_timeout(None)
+
+
+@dataclass(frozen=True, slots=True)
+class _Session:
+    provider: int
+    history: tuple[Message, ...] | None = None
+    generation: object = field(default_factory=object)
+
+    def snapshot(self, messages: Sequence[Message]) -> tuple[Message, ...] | None:
+        """A full transcript already includes the previous request. Append only pure deltas."""
+        if self.history is None:
+            return None
+        incoming = tuple(messages)
+        previous = self.history[:-1]
+        if incoming == previous or incoming[: len(self.history)] == self.history:
+            return incoming
+        if incoming and (incoming[0].role == "system" or incoming[:1] == previous[:1]):
+            # A rewritten snapshot cannot safely be merged with the previous instructions.
+            return None
+        return self.history + incoming
+
+
 class FailoverModelClient:
     """A `ModelClient` over an ordered provider chain; see the module docstring."""
 
@@ -174,6 +224,11 @@ class FailoverModelClient:
         self._failed_at: list[float | None] = [None] * len(clients)
         # Keys served last by a provider other than the primary (bounded by keys in failover).
         self._served: dict[str, int] = {}
+        # A pending check keeps only a generation token, never the conversation itself.
+        self._sessions: OrderedDict[str, _Session] = OrderedDict()
+        self._checked: ContextVar[dict[str, object] | None] = ContextVar(
+            "checked_sessions", default=None
+        )
 
     # ---------------------------------------------------------------- chain state
     @property
@@ -211,6 +266,25 @@ class FailoverModelClient:
         if previous != index:
             release_model_sessions(self._clients[previous], prompt_cache_key)
 
+    def _remember(self, key: str, session: _Session) -> None:
+        """Called with the state lock held. Eviction forces a fresh snapshot on a switch."""
+        self._sessions[key] = session
+        self._sessions.move_to_end(key)
+        if len(self._sessions) > 64:
+            self._sessions.popitem(last=False)
+
+    def _checked_session(self, key: str | None) -> _Session | None:
+        if key is None or key not in (self._checked.get() or {}):
+            return None
+        checked = dict(self._checked.get() or {})
+        generation = checked.pop(key)
+        self._checked.set(checked)
+        with self._lock:
+            session = self._sessions.get(key)
+            if session is None or session.generation is not generation:
+                raise ModelError("Session changed; a fresh conversation snapshot is required")
+        return session
+
     # ---------------------------------------------------------------- ModelClient
     def complete(
         self,
@@ -220,12 +294,25 @@ class FailoverModelClient:
         tool_choice: str | None = None,
         prompt_cache_key: str | None = None,
     ) -> ModelResponse:
+        session = self._checked_session(prompt_cache_key)
+        snapshot = session.snapshot(messages) if session else messages
         tried: set[int] = set()
         picked = self._pick(tried, False)
         assert picked is not None  # nothing tried yet: a provider is always available
         index, last_resort = picked
         while True:
             tried.add(index)
+            if (
+                session is not None
+                and prompt_cache_key is not None
+                and (
+                    session.provider != index
+                    or not model_holds_session(self._clients[index], prompt_cache_key)
+                )
+            ):
+                if snapshot is None:
+                    raise ModelError("Provider switch requires a fresh conversation snapshot")
+                messages = snapshot
             self._serve(index, prompt_cache_key)
             try:
                 result = complete_model(
@@ -244,6 +331,10 @@ class FailoverModelClient:
                 picked = None if _deadline_spent() else self._pick(tried, last_resort)
                 if picked is None:
                     raise
+                if snapshot is None:
+                    raise ModelError(
+                        "Provider switch requires a fresh conversation snapshot"
+                    ) from None
                 self._on_failover(
                     ModelFailover(
                         role=self.role,
@@ -257,9 +348,17 @@ class FailoverModelClient:
                 continue
             with self._lock:
                 self._failed_at[index] = None
+                if prompt_cache_key is not None:
+                    self._sessions.pop(prompt_cache_key, None)
+                    if model_resumes_sessions(self._clients[index]):
+                        history = (*snapshot, result.message) if snapshot is not None else None
+                        self._remember(prompt_cache_key, _Session(index, history))
             return result
 
     def close(self) -> None:
+        self._checked.set(None)
+        with self._lock:
+            self._sessions.clear()
         with ExitStack() as stack:
             for client in self._clients:
                 close = getattr(client, "close", None)
@@ -294,10 +393,33 @@ class FailoverModelClient:
         index = self._preferred()
         with self._lock:
             served = self._served.get(prompt_cache_key, 0)
-        return served == index and model_holds_session(self._clients[index], prompt_cache_key)
+        client = self._clients[index]
+        held = (
+            served == index
+            and (not self.resumes_sessions or model_resumes_sessions(client))
+            and model_holds_session(client, prompt_cache_key)
+        )
+        checked = dict(self._checked.get() or {})
+        checked.pop(prompt_cache_key, None)
+        if held and model_resumes_sessions(client):
+            with self._lock:
+                if self._served.get(prompt_cache_key, 0) != index:
+                    held = False
+                else:
+                    session = self._sessions.get(prompt_cache_key)
+                    if session is None or session.provider != index:
+                        session = _Session(index)
+                        self._remember(prompt_cache_key, session)
+                    checked[prompt_cache_key] = session.generation
+        self._checked.set(checked)
+        return held
 
     def release_sessions(self, prompt_cache_key: str) -> None:
+        checked = dict(self._checked.get() or {})
+        checked.pop(prompt_cache_key, None)
+        self._checked.set(checked)
         with self._lock:
+            self._sessions.pop(prompt_cache_key, None)
             self._served.pop(prompt_cache_key, None)
         for client in self._clients:
             release_model_sessions(client, prompt_cache_key)

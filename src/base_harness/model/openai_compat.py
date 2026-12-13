@@ -12,12 +12,13 @@ from contextvars import ContextVar
 from threading import Lock
 from typing import Any
 
+import httpx
 import httpx2
 import openai
 from httpx2._decoders import SUPPORTED_DECODERS, DeflateDecoder, GZipDecoder, MultiDecoder
 
 from base_harness.config import ModelConfig
-from base_harness.deadline import DeadlineExceeded, current_deadline, effective_timeout
+from base_harness.deadline import current_deadline, effective_timeout
 from base_harness.errors import (
     ConfigError,
     ModelContextLimitError,
@@ -26,7 +27,8 @@ from base_harness.errors import (
 )
 from base_harness.model import openai_oauth
 from base_harness.model.exchanges import LogicalCall, active_call
-from base_harness.model.responses import _CONTEXT_LIMIT_CODES, ResponsesAdapter
+from base_harness.model.failover import _SendRefused, _wait_for_retry
+from base_harness.model.responses import _CONTEXT_LIMIT_CODES, ResponsesAdapter, _bounded_error
 from base_harness.types import Message, ModelResponse
 
 _CONTEXT_LIMIT_MESSAGES = (
@@ -61,20 +63,15 @@ _PLAN_USAGE_URL = "https://chatgpt.com/settings/usage"
 _OAUTH_PLACEHOLDER_KEY = "openai-oauth-token-is-set-per-request"
 
 
-# The send observer of the current context (`OpenAICompatClient.observe_sends`): the client it
-# belongs to and the callback. Scoped to one client, so a request another client sends in the
-# same context (a tool's own model, say) is never counted as this client's.
-_send_observer: ContextVar[tuple[object, Callable[[], Any]] | None] = ContextVar(
-    "openai_compat_send_observer", default=None
-)
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 # The handoff check of the send in progress (see `OpenAICompatClient.observe_sends`): the HTTP
 # client it is scoped to (the sending OpenAICompatClient's) and the check, run by that client's
 # transport wrapper (`_HandoffTransport`) right before a request is handed to the transport.
-# Every OpenAICompatClient send sets it for its own SDK call (None when it has no gate), so a
+# Every OpenAICompatClient send sets it for its own SDK call, so a
 # separate client sending inside another client's send never runs that send's check, even
 # when both share one SDK client.
-_handoff_check: ContextVar[tuple[object, Callable[[], None]] | None] = ContextVar(
+_handoff_check: ContextVar[tuple[object, Callable[[httpx2.Request], None]] | None] = ContextVar(
     "openai_compat_handoff_check", default=None
 )
 
@@ -83,27 +80,16 @@ class _CaptureAbort(openai.OpenAIError):
     """The SDK propagates OpenAIErrors without treating them as connection failures."""
 
 
-class _HandoffRefused(openai.OpenAIError):
-    """The send's handoff check refused it: nothing was handed to the transport.
-
-    An OpenAIError, so the SDK propagates it unwrapped and never retries it; `_send` re-raises
-    the check's own exception."""
-
-    def __init__(self, reason: Exception) -> None:
-        super().__init__(str(reason))
-        self.reason = reason
-
-
-def _hand_off(http_client: object) -> None:
+def _hand_off(http_client: object, request: httpx2.Request) -> None:
     """Run the handoff check of the send in progress, if `http_client` is the one it is scoped
     to, right before the transport."""
     scoped = _handoff_check.get()
     if scoped is None or scoped[0] is not http_client:
         return
     try:
-        scoped[1]()
+        scoped[1](request)
     except Exception as exc:
-        raise _HandoffRefused(exc) from None
+        raise _SendRefused(exc) from None
 
 
 class _HandoffTransport(httpx2.BaseTransport):
@@ -119,7 +105,7 @@ class _HandoffTransport(httpx2.BaseTransport):
         self._transport = transport
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
-        _hand_off(self._client)
+        _hand_off(self._client, request)
         return self._transport.handle_request(request)
 
     def close(self) -> None:
@@ -164,6 +150,7 @@ def _observe_response(response: httpx2.Response, call: LogicalCall) -> None:
             try:
                 body = read()
             except Exception as exc:
+                response.close()
                 state = (
                     "decoding_failed" if isinstance(exc, httpx2.DecodingError) else "interrupted"
                 )
@@ -191,6 +178,7 @@ def _observe_response(response: httpx2.Response, call: LogicalCall) -> None:
             )
             return body
         except ModelExchangeCaptureError:
+            response.close()
             raise _CaptureAbort() from None
         finally:
             if original_iter_bytes is None:
@@ -203,6 +191,68 @@ def _observe_response(response: httpx2.Response, call: LogicalCall) -> None:
                 response.read = original_read
 
     response.read = record_read
+
+
+@contextmanager
+def _observe_stream(events: Any, remaining: Callable[[], float]) -> Iterator[None]:
+    """Tee only bytes consumed by the SDK. A terminal event need not coincide with EOF."""
+    response = getattr(events, "response", None)
+    if not isinstance(response, (httpx2.Response, httpx.Response)):
+        yield
+        return
+    call = active_call.get()
+    body = bytearray()
+    observed = 0
+    state = "interrupted"
+    raw = response.iter_raw
+    decoded = response.iter_bytes
+    original = {key: vars(response).get(key) for key in ("iter_raw", "iter_bytes")}
+
+    def bounded_raw(chunk_size=None):
+        for chunk in raw(chunk_size):
+            remaining()
+            if response.num_bytes_downloaded > MAX_RESPONSE_BYTES:
+                raise ModelError("Responses stream exceeds wire size limit")
+            yield chunk
+
+    def bounded_bytes(chunk_size=None):
+        nonlocal state, observed
+        try:
+            for chunk in decoded(chunk_size):
+                remaining()
+                observed += len(chunk)
+                if observed > MAX_RESPONSE_BYTES:
+                    raise ModelError("Responses stream exceeds decoded size limit")
+                if call is not None:
+                    body.extend(chunk)
+                yield chunk
+        except (httpx2.DecodingError, httpx.DecodingError):
+            state = "decoding_failed"
+            raise ModelError("Responses stream decoding failed") from None
+
+    response.iter_raw = bounded_raw
+    response.iter_bytes = bounded_bytes
+    try:
+        remaining()
+        yield
+        remaining()
+        state = "received"
+    finally:
+        for key, value in original.items():
+            if value is None:
+                vars(response).pop(key, None)
+            else:
+                setattr(response, key, value)
+        response.close()
+        if call is not None:
+            call.response(
+                state,
+                response.status_code,
+                response.headers.get("content-encoding"),
+                bytes(body) if state == "received" else None,
+                observed_bytes=observed or None,
+                wire_bytes=response.num_bytes_downloaded or None,
+            )
 
 
 def _requests_stream(body: bytes) -> bool:
@@ -242,16 +292,15 @@ class ExchangeHTTPClient(openai.DefaultHttpxClient):
             except Exception:
                 call.response("not_received")
                 raise
-            _observe_response(response, call)
-            if (
-                "text/event-stream" in response.headers.get("content-type", "").lower()
-                or _requests_stream(body)
-            ):
-                # A streamed body is never `read()` by the SDK; read it here so the exchange
-                # is recorded whole (even when a gateway omits Content-Type on SSE streams).
-                # The SDK then iterates the buffered events.
-                response.read()
-            return response
+            try:
+                # Successful SSE is recorded as the SDK consumes events in _observe_stream.
+                # HTTP errors still go through the SDK's normal response.read().
+                if not (response.is_success and _requests_stream(body)):
+                    _observe_response(response, call)
+                return response
+            except BaseException:
+                response.close()
+                raise
         except ModelExchangeCaptureError:
             raise _CaptureAbort() from None
 
@@ -306,7 +355,12 @@ class OpenAICompatClient:
             )
         )
         self._sleep = sleep
-        self._responses = ResponsesAdapter(config, copy.deepcopy(response_format))
+        self._responses = ResponsesAdapter(
+            config, copy.deepcopy(response_format), error_text=self._error_text
+        )
+        self._observer: ContextVar[Callable[[], Any] | None] = ContextVar(
+            "openai_compat_send_observer", default=None
+        )
 
     def close(self) -> None:
         """Close the SDK client only when this instance created it."""
@@ -364,7 +418,7 @@ class OpenAICompatClient:
         try:
             token = self._access_token()
         except openai_oauth.OAuthError as exc:
-            raise ModelError(str(exc), retryable=exc.retryable) from None
+            raise ModelError(self._error_text(str(exc)), retryable=exc.retryable) from None
         if not isinstance(token, str) or not token:
             raise ModelError("OpenAI OAuth access token is unavailable")
         with self._token_lock:
@@ -397,43 +451,75 @@ class OpenAICompatClient:
         SDK HTTP client (not `ExchangeHTTPClient`) never calls the check; the gate still spans
         the SDK call.
         """
-        token = _send_observer.set((self, on_send))
+        token = self._observer.set(on_send)
         try:
             yield
         finally:
-            _send_observer.reset(token)
+            self._observer.reset(token)
 
     @contextmanager
-    def _sending(self) -> Iterator[None]:
+    def _sending(self, remaining: Callable[[], float]) -> Iterator[None]:
         """Report the send to this client's observer and run it inside the observer's gate."""
-        observer = _send_observer.get()
-        gate = observer[1]() if observer is not None and observer[0] is self else None
+        observer = self._observer.get()
+        try:
+            gate = observer() if observer is not None else None
+        except Exception as exc:
+            raise _SendRefused(exc) from None
         with gate if gate is not None else nullcontext() as check:
-            # Bind None explicitly so a nested send never inherits the enclosing check.
-            http_client = getattr(self._client, "_client", None) if gate is not None else None
-            token = _handoff_check.set(
-                (http_client, check) if callable(check) and http_client is not None else None
-            )
+
+            def handoff(request: httpx2.Request) -> None:
+                if callable(check):
+                    check()
+                request.extensions["timeout"] = httpx2.Timeout(remaining()).as_dict()
+
+            http_client = getattr(self._client, "_client", None)
+            token = _handoff_check.set((http_client, handoff))
             try:
                 yield
-            except _HandoffRefused as refused:
-                if gate is None:
-                    raise
-                raise refused.reason from None
             finally:
                 _handoff_check.reset(token)
 
     def _send(self, payload: dict[str, Any]) -> Any:
+        deadline = current_deadline()
+        now = deadline.now if deadline is not None else time.monotonic
+        # Every local step of the attempt spends the same provider/request budget.
+        # Check the ambient phase separately so time spent in preflight is counted once.
+        timeout = self._config.timeout_s
+        if deadline is not None and deadline.request_timeout_s is not None:
+            timeout = min(timeout, deadline.request_timeout_s)
+        timed = (
+            deadline is not None
+            or self._oauth
+            or self._observer.get() is not None
+            or active_call.get() is not None
+        )
+        end = now() + timeout if timed else None
         options = self._request_options(payload)
-        if not self._oauth:
-            with self._sending():
-                return self._client.responses.create(**options)
-        # Asked for on every attempt, so a token that expired mid-run is refreshed here.
-        headers = {"Authorization": f"Bearer {self._bearer()}"}
-        with self._sending():
-            return self._responses.completed(
-                self._client.responses.create(**options, extra_headers=headers)
-            )
+
+        def remaining() -> float:
+            budget = effective_timeout(timeout)
+            assert budget is not None
+            if end is not None:
+                budget = min(budget, end - now())
+            if budget <= 0:
+                raise ModelError("OpenAI request timeout", retryable=True)
+            return budget
+
+        if self._oauth:
+            options = {**options, "extra_headers": {"Authorization": f"Bearer {self._bearer()}"}}
+            remaining()
+        with self._sending(remaining):
+            left = remaining()
+            if left < self._config.timeout_s:
+                options = {**options, "timeout": left}
+            try:
+                response = self._client.responses.create(**options)
+                if self._oauth:
+                    with _observe_stream(response, remaining):
+                        return self._responses.completed(response)
+                return response
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                raise ModelError("Malformed Responses JSON") from None
 
     def complete(
         self,
@@ -453,21 +539,24 @@ class OpenAICompatClient:
         )
         started = time.monotonic()
         for attempt in range(self._config.max_retries + 1):
+            failure = None
             try:
                 response = self._send(payload)
                 return self._responses.normalize(response, time.monotonic() - started)
+            except _SendRefused as refused:
+                raise refused.reason from None
             except _CaptureAbort:
                 raise ModelExchangeCaptureError() from None
             except ModelError as exc:
                 if not exc.retryable or attempt == self._config.max_retries:
                     raise
-                self._backoff(attempt)
             except (
                 openai.APIConnectionError,
                 openai.APITimeoutError,
                 openai.RateLimitError,
                 openai.InternalServerError,
             ) as exc:
+                effective_timeout(None)
                 if _api_error_code(exc) == _PLAN_LIMIT_CODE:
                     raise ModelError(
                         f"{self._error_text(exc)} (ChatGPT plan usage limit reached; see "
@@ -476,7 +565,7 @@ class OpenAICompatClient:
                     ) from exc
                 if attempt == self._config.max_retries:
                     raise ModelError(self._error_text(exc), retryable=True) from exc
-                self._backoff(attempt, exc)
+                failure = exc
             except openai.APIError as exc:
                 message = self._error_text(exc)
                 status = getattr(exc, "status_code", None)
@@ -488,34 +577,33 @@ class OpenAICompatClient:
                 if status == 408:
                     if attempt == self._config.max_retries:
                         raise ModelError(message, retryable=True) from exc
-                    self._backoff(attempt, exc)
-                    continue
-                if status not in {401, 403, 404, 429} and not (
+                    failure = exc
+                elif status not in {401, 403, 404, 429} and not (
                     isinstance(status, int) and status >= 500
                 ):
                     code = _api_error_code(exc)
-                    provider_message = exc.message.lower()
+                    provider_message = exc.message.lower() if isinstance(exc.message, str) else ""
                     if code in _CONTEXT_LIMIT_CODES or (
                         (isinstance(exc, openai.BadRequestError) or status == 400)
                         and code in {None, "invalid_request_error"}
                         and any(pattern in provider_message for pattern in _CONTEXT_LIMIT_MESSAGES)
                     ):
                         raise ModelContextLimitError(message, provider_code=code) from None
-                raise ModelError(message, retryable=False) from exc
+                if status != 408:
+                    raise ModelError(message, retryable=False) from exc
+            self._backoff(attempt, failure)
         raise ModelError("max_retries must be nonnegative")
 
-    def _error_text(self, exc: openai.APIError) -> str:
+    def _error_text(self, exc: openai.APIError | str) -> str:
         text = str(exc)
         keys = {self._config.api_key}
-        if isinstance(key := getattr(self._client, "api_key", None), str) and key:
+        if isinstance(key := getattr(getattr(self, "_client", None), "api_key", None), str) and key:
             keys.add(key)
         with self._token_lock:
             keys.update(self._tokens)
         if (call := active_call.get()) is not None:
             keys.update(call.capture.redaction_keys)
-        for key in sorted(filter(None, keys), key=len, reverse=True):
-            text = text.replace(key, "[redacted]")
-        return text
+        return _bounded_error(text, tuple(keys))
 
     def _request_options(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Payload plus a per-request `timeout` when an ambient deadline clips it.
@@ -542,12 +630,7 @@ class OpenAICompatClient:
         retry_after = _retry_after_seconds(exc)
         if retry_after is not None:
             delay = min(max(delay, retry_after), cap)
-        deadline = current_deadline()
-        if deadline is not None:
-            remaining = deadline.remaining()
-            if remaining is not None and remaining <= delay:
-                raise DeadlineExceeded(f"{deadline.label} deadline leaves no time to retry")
-        self._sleep(delay)
+        _wait_for_retry(delay, self._sleep)
 
 
 def _retry_after_seconds(exc: Exception | None) -> float | None:
