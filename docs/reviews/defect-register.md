@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-13 23:50 KST (UTC+09:00)
+수정 일시: 2026-12-14 02:20 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2617,6 +2617,14 @@ Linux, Python 3.12.14, pytest 9.2.0에서 신규 `tests/test_bola_post_gate_writ
 조회 후 가드가 바인딩과 사례 경로를 다시 대조하지 않아 전송을 허용했고, 바인딩 교체 뒤에도 이전 프록시 통과권이 유효했다(P1). 바인딩마다 통과권을 보관하고 조회 결과를 적용하는 잠금 안에서 바인딩과 경로를 다시 검사하도록 수정했다. 경로 키가 원문 표기를 사용해 동등한 관찰 경로에 일반 쓰기를 허용한 문제(P1)도 수정했다. 경로 분류에는 HTTPX 전송 표기와 퍼센트 인코딩 정규화를 적용한다. 정확 승인은 계속 원래 URL과 준비 요청 다이제스트를 대조한다. 티켓 조회에서 URL 사용자 정보가 정규화 과정에 빠져 다른 URL과 일치하던 문제도 차단했다.
 
 Linux, Python 3.12.14, pytest 9.2.0에서 바인딩·승격 4건과 경로 표기 3건, 티켓의 사용자 정보 거부 단언은 각 수정 전 실패했다. 수정 후 `.venv/bin/python -m pytest -o addopts='' -q tests/test_bola_post_gate_write_policy.py tests/test_bola_stage_tool_scope.py tests/test_worker_profiles.py` 80건이 통과했다. 같은 명령으로 `tests/test_bola_post_gate.py`, `tests/test_proxy_default_port.py`, `tests/test_proxy.py`, `tests/test_write_policy.py`, `tests/test_write_policy_multipart.py`, `tests/test_bola_post_review_book.py` 276건이 통과했다. Ruff 0.17.5는 검토 대상 Python 파일에서 통과했고 저장소 전체 검사에서는 해당 파일 밖에 209건이 남았다. 검증 범위는 로컬 테스트까지다. 실제 제공자·외부 대상 실행과 Claude의 독립 설계·구현 검토는 수행하지 않았다.
+
+### 12월 14일 — Iter58b · 요청 본문 `bytes` 표현 차이로 Judge가 정상 인용을 `snapshot_mismatch`로 제외함
+
+실행 `758938ff`에서 내용이 같은 인용 2건이 `snapshot_mismatch`로 제외되었다. 원인: 도구 HTTP 클라이언트(`tools/builtin/common/http.py`)는 요청 본문을 `state: captured`로 기록하면서 `bytes`를 남기지 않는다. 트래픽 저장소(`TrafficStore.append` → `public_transaction`, 본문 상한 있음)는 `redact_traffic_record`에서 남긴 텍스트의 UTF-8 길이를 `bytes`로 채운다. 반면 워커가 스냅샷용으로 만드는 사본(`TransactionStore.records` → `public_transaction`, 상한 없음)에는 숫자가 없었다. Judge(`judge_cli._section_conflicts`)는 크기 예외를 적용할 때 스냅샷 쪽에도 정수 `bytes`를 요구하므로 두 정상 사본을 서로 다른 캡처로 판정했다.
+
+수정: `public_transaction`이 `bytes`가 없는 `captured` 본문에 남긴 텍스트의 UTF-8 길이를 채운다. 이 함수는 두 사본이 공유하는 투영이므로, 새 실행에서는 두 사본의 값이 같다. 이미 기록된 값(응답 본문의 캡처 크기)은 바꾸지 않는다. `mask_record`는 바꾸지 않았으므로 보관된 행을 다시 투영해도 저장된 표현과 공개 사본 해시가 그대로다. 보관된 이전 스냅샷에는 Judge가 `bytes` 키가 아예 없는 경우를 기존 조건(저장 캡처의 값이 저장 텍스트 크기이고 양쪽 모두 잘리지 않음)에서만 허용한다. 값이 있는데 정수가 아니거나 음수이면 계속 충돌이다. 본문 텍스트·상태·잘림 표시·헤더·상태 코드·URL·메서드·`execution`·소유자 식별자 차이도 계속 `snapshot_mismatch`이다. 선택 규칙이 바뀌었으므로 `SELECTION_POLICY`를 `judge-selection-7`로 올렸다.
+
+Linux, Python 3.12.14, pytest 9.2.0에서 `tests/test_judge_snapshot_binding.py`의 신규 사례는 수정 전 트리에서 17건 실패했다(정렬된 사본 비교, 레거시 사본 허용, 정책 문자열). 수정 후 `.venv/bin/python -m pytest -o addopts='' -q tests/test_judge.py tests/test_judge_snapshot_binding.py tests/test_redaction*.py`는 1921건 통과했다. 전체 `tests`는 92건 실패했으며, 실패한 파일들을 수정 전 트리에서 다시 실행해 같은 92건이 실패함을 확인했다(신규 실패 0건). 변경 파일은 Ruff 0.17.5 검사를 통과했다. 실행 `758938ff`의 보관 DB로 Judge를 다시 돌리는 확인과 실제 제공자 호출, Claude의 독립 설계·구현 검토는 수행하지 않았다.
 
 ## 나중에 고칠 항목
 

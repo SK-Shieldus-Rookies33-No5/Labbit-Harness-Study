@@ -146,6 +146,7 @@ def public_transaction(
     safe = redact_traffic_record(
         record, max_body_bytes=max_body_bytes, extra_secrets=extra_secrets
     )
+    _record_captured_body_bytes(safe)
     if isinstance(safe.get("request"), dict):
         request = safe["request"]
         # A stored citation carries the original writer's opaque reference.
@@ -153,6 +154,28 @@ def public_transaction(
         if not (reference_copy and same_recorded_context(request, request)):
             safe["request"] = projected_arguments(request, "" if reference_copy else run_id)
     return safe
+
+
+def _record_captured_body_bytes(record: dict) -> None:
+    """Give a captured body without a byte count the size of the text it keeps.
+
+    Some capture paths (the tool HTTP client's request body) record no ``bytes``.
+    The bounded traffic writer then stores the kept text's UTF-8 length while the
+    unbounded copy (a finding snapshot) had no number at all, so two honest copies
+    of one capture disagreed in shape (Iter58b, run 758938ff). Filling the same
+    value here, at the one projection both copies share, makes them agree. A count
+    already present is the captured size and is left alone; ``mask_record`` is not
+    changed, so re-projecting an archived row keeps its stored bytes."""
+    for name in ("request", "response"):
+        section = record.get(name)
+        body = section.get("body") if isinstance(section, dict) else None
+        if (
+            isinstance(body, dict)
+            and body.get("state") == "captured"
+            and "bytes" not in body
+            and isinstance(body.get("text"), str)
+        ):
+            body["bytes"] = len(body["text"].encode("utf-8", errors="replace"))
 
 
 def public_record_digest(record: dict) -> str:
