@@ -26,9 +26,11 @@ from base_harness.tools.auth import AuthContextStore, sanitize_login_recipe
 from base_harness.tools.builtin.common import browser_login as module
 from base_harness.tools.builtin.common.auth_handoff import (
     LOGIN_RECIPE_HINT,
+    LOGIN_RECIPE_STORAGE_NOTE,
     NO_CONTEXT_MESSAGE,
     HostGetSender,
     auth_context_handoff_tool,
+    login_recipe_text,
 )
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
@@ -264,3 +266,43 @@ def test_sanitizer_drops_secret_bearing_or_foreign_fields_and_needs_the_form():
     assert sanitize_login_recipe(
         {**FORM, "user_selector": "#user-" + PASSWORD}, origin=ORIGIN, forbidden=forbidden,
     ) == {}
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+def test_query_and_fragment_values_never_reach_the_recipe_or_a_hint(monkeypatch):
+    """Review P1 on 24fe1c7: a page or login URL query/fragment may hold a nonce, token or
+    account value of the login that worked; another account's refusal must not show it."""
+    kit = Kit(monkeypatch)
+    secrets = ("nonce-Q1", "acct-ref-77", "frag-T0K3N", "state-XYZ")
+    assert not kit.log_in(
+        "test1",
+        page_url=ORIGIN + "/?next=/a&nonce=nonce-Q1&acct=acct-ref-77#frag-T0K3N",
+        url=ORIGIN + "/api/session?state=state-XYZ#frag-T0K3N",
+    ).is_error
+    recipe = kit.auth.login_recipe("run", ORIGIN)
+    assert recipe["page_url"] == ORIGIN + "/"
+    assert recipe["url"] == ORIGIN + "/api/session"
+    kit.auth.invalidate("login-worker-test1")
+    message = kit.handoff_refusal("acquire", "test1")
+    failed = kit.log_in("test2", user_selector="#guess")
+    assert module.LOGIN_RECIPE_FAILURE_HINT in failed.content
+    for text in (message, failed.content):
+        for secret in secrets:
+            assert secret not in text
+
+
+def test_a_recipe_without_storage_fields_says_what_to_derive():
+    text = login_recipe_text({k: v for k, v in FORM.items() if k != "storage_key"})
+    assert text.endswith(LOGIN_RECIPE_STORAGE_NOTE.format(fields="storage_key"))
+    assert LOGIN_RECIPE_STORAGE_NOTE.split("{", 1)[0] not in login_recipe_text(FORM)
+
+
+@pytest.mark.parametrize("char", ["\u202e", "\u2066", "\u200b", "\x7f", "\x1b", "\u2028",
+                                  "\U000e0041", "\ue000"])
+def test_display_control_characters_are_escaped_in_the_hint(char):
+    recipe = {**FORM, "submit_selector": f"button{char}[type=submit]"}
+    text = login_recipe_text(recipe)
+    assert char not in text
+    assert json.loads(text) == recipe  # still the recorded value once parsed

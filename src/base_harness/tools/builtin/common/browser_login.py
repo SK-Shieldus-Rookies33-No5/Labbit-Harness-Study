@@ -1102,8 +1102,8 @@ _STORE_CONTEXT_EXISTS = "account context already exists;"
 # this run with other form arguments. Fixed text around the store's sanitized recipe.
 LOGIN_RECIPE_FAILURE_HINT = (
     "; a browser_login already succeeded on this origin in this run with these non-secret "
-    "form arguments, so retry with them exactly (only the credentials and context_id are "
-    "yours): "
+    "form arguments (URLs without query or fragment), so retry with them (only the "
+    "credentials and context_id are yours): "
 )
 
 

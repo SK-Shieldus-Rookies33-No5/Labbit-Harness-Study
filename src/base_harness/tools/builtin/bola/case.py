@@ -829,9 +829,9 @@ _ATTESTATION_NEXT_CHECKS = {
 # requests again under the same two accounts, logging in again or re-verifying the same
 # transactions cannot change them, so the REVIEW says so instead of inviting a retry loop.
 # Every other reason names something the worker can still supply (a control, a publication,
-# fresh requests under the current credential, other arguments). SUSPECTED_UNCONFIRMED is
-# terminal only for a 2xx cross answer without the owner's object: a 401 may be an expired
-# requester token and another status a transient failure, which fresh requests can change.
+# fresh requests under the current credential, other arguments). Even these are terminal only
+# over final answers (`FINAL_ANSWER_STATUSES`), and SUSPECTED_UNCONFIRMED only for a 200 cross
+# read without the owner's object: a 202, 401, 429 or 5xx can change on fresh requests.
 TERMINAL_ATTESTATION_REASONS = frozenset({
     "AUTHORIZED_ACCESS",
     "CHAIN_DISAGREES",
@@ -867,12 +867,22 @@ def _host_principals_distinct(auth_store: AuthContextStore, left: str, right: st
     return all(principals) and principals[0] != principals[1]
 
 
-def _cross_status(records: list[dict]) -> int | None:
-    try:
-        status = records[2]["response"]["status"]
-    except (IndexError, KeyError, TypeError):
-        return None
-    return status if type(status) is int else None
+# Answers that are the target's final word on a request: a read (200) or an authorization
+# denial (403/404). 202 (pending), 401 (unauthenticated, perhaps an expired token), 429 and 5xx
+# (transient) are not, so a case citing one is never called terminal.
+FINAL_ANSWER_STATUSES = frozenset({200, 403, 404})
+
+
+def _cited_statuses(records: list[dict]) -> tuple[int | None, ...]:
+    """The response status of each of the three cited requests (None when unreadable)."""
+    statuses: list[int | None] = []
+    for record in records[:3]:
+        try:
+            status = record["response"]["status"]
+        except (KeyError, TypeError):
+            status = None
+        statuses.append(status if type(status) is int else None)
+    return tuple(statuses)
 
 
 def _retry_hints(
@@ -881,20 +891,27 @@ def _retry_hints(
     """BUG-30 next checks of a read REVIEW: whether a retry can change it at all.
 
     Hints only: never a verdict, reason code or attestation change. The reason is a host
-    enum value, never model text."""
+    enum value, never model text.
+
+    - HOST_DISTINCT_HINT (do not log in or publish again) only when both baselines were read
+      (200) and no cited request was refused as unauthenticated (401): a 401 can be an expired
+      token, which a new login does fix.
+    - TERMINAL_RETRY_HINT only for a TERMINAL_ATTESTATION_REASONS reason over three final
+      answers (FINAL_ANSWER_STATUSES); SUSPECTED_UNCONFIRMED only for a 200 cross read."""
     hints: list[str] = []
     attestation = (finding.collection or {}).get(READ_ATTESTATION_KEY)
     reason = attestation.get("reason") if isinstance(attestation, dict) else None
-    if host_distinct and reason != "PRINCIPAL_UNVERIFIED":
+    statuses = _cited_statuses(records)
+    if (
+        host_distinct and reason != "PRINCIPAL_UNVERIFIED"
+        and len(statuses) == 3 and statuses[:2] == (200, 200) and 401 not in statuses
+    ):
         hints.append(HOST_DISTINCT_HINT)
-    status = _cross_status(records)
     if (
         isinstance(attestation, dict) and attestation.get("status") == "not_attested"
         and reason in TERMINAL_ATTESTATION_REASONS
-        and (
-            reason != "SUSPECTED_UNCONFIRMED"
-            or (status is not None and 200 <= status < 300)
-        )
+        and len(statuses) == 3 and all(status in FINAL_ANSWER_STATUSES for status in statuses)
+        and (reason != "SUSPECTED_UNCONFIRMED" or statuses[2] == 200)
     ):
         hints.append(TERMINAL_RETRY_HINT.format(reason=reason))
     return tuple(hints)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from test_bola_read_attestation import ATTESTATION, Bank, Case, not_attested, outcome
 
 from base_harness.tools.builtin.bola.case import (
@@ -85,12 +86,35 @@ def test_public_resource_is_terminal():
     ]
 
 
-def test_a_requester_401_is_not_terminal_fresh_requests_may_change_it():
-    """Paired: a 401 cross answer may be an expired requester token, so no 'do not retry'."""
+def test_a_requester_401_is_not_terminal_and_does_not_discourage_a_new_login():
+    """Review P1 on 989e962: a 401 cross answer may be an expired requester token, which a new
+    login does fix, so neither 'do not retry' nor 'do not log in again' is said."""
     finding = Case(Bank(401), attestation=True).finding()
     assert not_attested(finding) == "SUSPECTED_UNCONFIRMED"
     assert terminal_hints(finding) == []
-    assert HOST_DISTINCT_HINT in finding.next_checks
+    assert HOST_DISTINCT_HINT not in finding.next_checks
+
+
+@pytest.mark.parametrize("status", [202, 429, 500, 503])
+def test_a_pending_or_transient_cross_answer_is_never_terminal(status):
+    """Review P1 on 989e962: a mocked 202 pending answer got 'do not retry'. A pending,
+    throttled or failed answer can change on fresh requests, whatever reason it yields."""
+    case = Case(Bank(200), attestation=True)
+    case.record("cross")["response"]["status"] = status
+    case.record("cross")["response"]["body"].update(text=json.dumps({"state": "pending"}))
+    finding = case.finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert finding.collection[ATTESTATION]["status"] == "not_attested"
+    assert terminal_hints(finding) == []
+
+
+def test_a_transient_baseline_answer_suppresses_every_retry_hint():
+    case = Case(Bank(200, anonymous=200), attestation=True)
+    assert terminal_hints(case.finding())  # final answers: terminal (public resource)
+    case.record("own")["response"]["status"] = 202
+    finding = case.finding()
+    assert terminal_hints(finding) == []
+    assert HOST_DISTINCT_HINT not in finding.next_checks
 
 
 def test_a_missing_anonymous_control_stays_actionable():

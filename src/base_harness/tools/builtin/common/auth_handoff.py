@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from copy import deepcopy
@@ -197,9 +198,14 @@ def _ensure_refusal(refusal: str) -> str:
 # context ID.
 LOGIN_RECIPE_HINT = (
     ". A browser_login already succeeded on this origin in this run with these non-secret "
-    "form arguments; reuse them exactly, adding only this account's own credentials "
-    "(user_id and password, or credential_id) and a new context_id: "
+    "form arguments (URLs without query or fragment); reuse them, adding this account's own "
+    "credentials (user_id and password, or credential_id) and a new context_id: "
 )
+# Appended after the recipe when it holds no storage field (the sanitizer dropped it).
+LOGIN_RECIPE_STORAGE_NOTE = (
+    "; {fields} not recorded: derive it from the observed sessionStorage.setItem write"
+)
+_RECIPE_STORAGE_FIELDS = ("storage_key", "token_field")
 
 
 def _no_context(
@@ -216,8 +222,29 @@ def _no_context(
 
 
 def login_recipe_text(recipe: Mapping[str, Any]) -> str:
-    """The recipe as one stable JSON object (sorted keys), as browser_login arguments."""
-    return json.dumps(dict(recipe), sort_keys=True, ensure_ascii=False)
+    """The recipe as one stable JSON object (sorted keys), as browser_login arguments, then
+    which storage field it lacks, if any.
+
+    Control, format (bidi), separator and private-use characters are written as JSON `\\u`
+    escapes, so a selector cannot reorder or hide the surrounding text where it is displayed;
+    the JSON still parses to the recorded value."""
+    text = "".join(
+        _json_escape(char) if unicodedata.category(char) in _ESCAPED_CATEGORIES else char
+        for char in json.dumps(dict(recipe), sort_keys=True, ensure_ascii=False)
+    )
+    missing = [name for name in _RECIPE_STORAGE_FIELDS if name not in recipe]
+    if missing:
+        text += LOGIN_RECIPE_STORAGE_NOTE.format(fields=" and ".join(missing))
+    return text
+
+
+def _json_escape(char: str) -> str:
+    """One character as JSON `\\u` escapes (a surrogate pair outside the BMP)."""
+    return json.dumps(char, ensure_ascii=True)[1:-1]
+
+
+# Cc, Cf (bidi controls among them), Zl, Zp, Co, Cs: never shown raw in a recipe hint.
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cs"})
 
 
 def _refusal(exc: Exception) -> str:

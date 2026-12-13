@@ -534,7 +534,8 @@ def sanitize_login_recipe(
     """The allowlisted, non-secret part of a `browser_login` call, or {} when nothing usable
     remains.
 
-    Only `LOGIN_RECIPE_STRING_FIELDS` and the activation selector list are kept; a field whose
+    Only `LOGIN_RECIPE_STRING_FIELDS` and the activation selector list are kept, `url` and
+    `page_url` reduced to origin and path (no query, fragment or user info); a field whose
     value is not a bounded string (list of at most three strings), holds any `forbidden` value
     (the login's credentials and token, every configured credential) or, for `url` and
     `page_url`, is not on `origin`, is dropped. Without both URLs and the three form selectors
@@ -561,10 +562,15 @@ def sanitize_login_recipe(
         value = kept.get(name)
         try:
             same_origin = isinstance(value, str) and _origin(value) == origin
+            path = urlsplit(value).path if same_origin else ""
         except (AuthContextError, ValueError):
             same_origin = False
         if not same_origin:
             kept.pop(name, None)
+            continue
+        # Origin and path only: a query or fragment may carry a nonce, token or account
+        # value of the login that worked, which another account's refusal must never show.
+        kept[name] = origin + (path or "/")
     required = ("url", "page_url", "user_selector", "password_selector", "submit_selector")
     if not all(name in kept for name in required):
         return {}
