@@ -142,6 +142,114 @@ def test_read_rejects_corruption_before_last_line(tmp_path: Path) -> None:
         read_events(path)
 
 
+def test_physical_lines_preserve_unicode_separators(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    value = "a\u2028b\u2029c\u0085d"
+    path.write_bytes(('\r\n{"seq":1}\n \t\n{"text":"' + value + '"}\r\n{"seq":3}').encode())
+    assert read_events(path) == [{"seq": 1}, {"text": value}, {"seq": 3}]
+
+
+@pytest.mark.parametrize("cut", [1, 2])
+def test_only_unterminated_final_utf8_truncation_is_recoverable(tmp_path, cut):
+    path = tmp_path / "events.jsonl"
+    prefix = b'{"seq":1}\r\n{"seq":2}\n'
+    incomplete = prefix + b'{"text":"' + "한".encode()[:cut]
+    path.write_bytes(incomplete)
+    assert read_events(path) == [{"seq": 1}, {"seq": 2}]
+    for suffix in (b"\n", b'\r\n{"seq":4}\n', b"\xff"):
+        path.write_bytes(incomplete + suffix)
+        with pytest.raises(UnicodeDecodeError, match="line 3"):
+            read_events(path)
+
+
+def test_unterminated_json_prefixes_and_corruption_are_distinct(tmp_path):
+    path = tmp_path / "events.jsonl"
+    prefix = b'{"seq":1}\n'
+    complete = br'{"data":[true,false,null,-3.25e-10,"\u1234"]}'
+    for end in range(1, len(complete)):
+        path.write_bytes(prefix + complete[:end])
+        assert read_events(path) == [{"seq": 1}]
+    for bad in (b'{"seq":\n', b'{"seq":trX', b'{"seq":}', b'{"seq":1}{"seq":2}'):
+        path.write_bytes(prefix + bad)
+        with pytest.raises(json.JSONDecodeError, match="physical line 2"):
+            read_events(path)
+
+
+@pytest.mark.parametrize("tail", [b"", b'{"seq":2}', b'{"seq":', b'{"text":"\xed\x95'])
+def test_reopen_preserves_boundary_and_raw_tail(tmp_path, tail):
+    path = tmp_path / "events.jsonl"
+    prefix = b'{"seq":1}\n'
+    path.write_bytes(prefix + tail)
+    with JsonlEventLog(path, "r", clock=clock) as log:
+        log.emit(EventType.RUN_END)
+    expected = [{"seq": 1}]
+    if tail == b'{"seq":2}':
+        expected.append({"seq": 2})
+    assert read_events(path) == [*expected, {
+        "seq": 1, "ts": NOW.isoformat(), "run_id": "r", "event": "run_end", "data": {},
+    }]
+    fragments = list(tmp_path.glob(f"events.jsonl.tail-{len(prefix)}-*"))
+    assert [p.read_bytes() for p in fragments] == (
+        [tail] if tail and not tail.endswith(b"}") else []
+    )
+
+
+def test_reopen_never_discards_terminated_corruption(tmp_path):
+    path = tmp_path / "events.jsonl"
+    corrupt = b'{"seq":\n{"seq":2}\n'
+    path.write_bytes(corrupt)
+    with JsonlEventLog(path, "r") as log:
+        log.emit(EventType.RUN_END)
+    assert path.read_bytes().startswith(corrupt)
+    with pytest.raises(json.JSONDecodeError, match="line 1"):
+        read_events(path)
+
+
+def test_repair_requires_exclusive_writer(tmp_path, capsys):
+    path = tmp_path / "events.jsonl"
+    with JsonlEventLog(path, "r") as owner, JsonlEventLog(path, "other") as other:
+        other.emit(EventType.RUN_START)
+        owner.emit(EventType.RUN_END)
+    assert "warning" in capsys.readouterr().err
+    assert [row["run_id"] for row in read_events(path)] == ["r"]
+
+
+def test_failed_tail_backup_keeps_original_and_disables_append(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "events.jsonl"
+    original = b'{"seq":1}\n{"text":"' + b"x" * 9000
+    path.write_bytes(original)
+
+    def fail_sync(_fd):
+        raise OSError("full")
+
+    monkeypatch.setattr("base_harness.audit.jsonl.os.fsync", fail_sync)
+    with JsonlEventLog(path, "r") as log:
+        log.emit(EventType.RUN_END)
+    assert "warning" in capsys.readouterr().err
+    assert path.read_bytes() == original
+
+
+def test_failed_write_needs_reopen_before_append(tmp_path, monkeypatch):
+    path = tmp_path / "events.jsonl"
+    with JsonlEventLog(path, "r") as log:
+        stream = log._file
+        write = stream.write
+
+        def torn_write(line):
+            write(line[:4])
+            raise OSError("full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(stream, "write", torn_write)
+            log.emit(EventType.RUN_START)
+        log.emit(EventType.RUN_END)
+        assert stream.closed
+    assert path.read_bytes() == b'{"se'
+    with JsonlEventLog(path, "r") as reopened:
+        reopened.emit(EventType.RUN_END)
+    assert [row["event"] for row in read_events(path)] == ["run_end"]
+
+
 def test_memory_parity(tmp_path: Path) -> None:
     memory = MemoryEventLog("r", clock=clock)
     assert isinstance(memory, EventSink)
