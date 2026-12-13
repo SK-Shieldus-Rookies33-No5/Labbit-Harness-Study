@@ -286,3 +286,20 @@ def test_a_deeply_nested_rejected_draft_never_fails_the_next_request(withheld, d
         assert '{"a": {"a":' in _contents(second)
     else:  # the same, but 350,000 replayed chars exceed MAX_REPLAY_GROWTH
         assert modes == [SHAPE_SNAPSHOT, SHAPE_SNAPSHOT, SHAPE_SNAPSHOT]
+
+
+def test_a_lone_surrogate_in_an_accepted_reply_falls_back_to_a_snapshot():
+    """Review 3 P1: a rewritten reply that cannot be sent as UTF-8 is never replayed."""
+    body = json.dumps({
+        "action": "continue", "summary": f"follow up {MARKER}",
+        "intents": [_intent_dict("n1", task="probe SURROGATE once", max_steps=1)],
+    }).replace("SURROGATE", "\\ud800")
+    assert body.isascii()  # the reply itself is plain, sendable JSON text
+    model = ReplayModel([_text(body), _decision(2, "two")], rounds=ROUNDS)
+    events = Events()
+    _drive(model, _suspended(2), events)
+    second = model.calls[1]
+    assert [s["mode"] for s in events.shapes()] == [SHAPE_SNAPSHOT, SHAPE_SNAPSHOT]
+    assert [m.role for m in second.messages] == ["system", "user"]
+    for message in second.messages:
+        message.content.encode("utf-8")  # every message of the request is sendable

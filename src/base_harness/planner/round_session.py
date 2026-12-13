@@ -528,7 +528,10 @@ def _withheld_reply(
                 decision[key] = WITHHELD_TEXT
     try:
         reply = _json(_scrub(decision, needles))
-    except (ValueError, RecursionError):
+        # `\ud800` in the model's JSON decodes to a lone surrogate that `ensure_ascii=False`
+        # writes raw: a request holding it cannot be sent as UTF-8.
+        reply.encode("utf-8")
+    except (ValueError, RecursionError):  # UnicodeEncodeError is a ValueError
         return None
     return None if _carries(Message("assistant", reply), needles) else reply
 
