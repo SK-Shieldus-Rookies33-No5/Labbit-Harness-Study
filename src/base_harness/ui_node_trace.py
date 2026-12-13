@@ -8,9 +8,9 @@ Node trace
     What one Intent Graph node did, turn by turn: the model's reasoning, its text and the tool
     calls it asked for. Sources, in order of preference:
 
-    * `private/model_exchanges.sqlite3`, only its `normalized_response` column (the client's
-      parsed, already key-redacted response). Request bodies, raw response bodies and their
-      redaction maps are never selected.
+    * `private/model_exchanges.sqlite3`, the normalized, already key-redacted response and
+      attempt metadata. A worker turn needs an explicit exchange_seq or a logical_call_id
+      with attempt. Request bodies, raw responses and redaction maps are never selected.
     * `workers/<intent_id>/<worker_run_id>.events.jsonl`, the worker's own event log: the
       `model_response` turns and the status of each tool call. Tool result bodies are never
       returned.
@@ -35,16 +35,15 @@ import re
 import sqlite3
 import stat
 from collections import Counter
-from collections.abc import Iterable, Mapping
-from contextlib import closing
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from base_harness.discovery_release import trace_decision_content, trace_restricted
 from base_harness.judge import public_omission_counts
 from base_harness.model.exchanges import (
     ExchangeArchiveNotClosedError,
-    ExchangeSchemaError,
     open_closed_exchange_db,
 )
 from base_harness.redaction import MASK, sanitize_output, sanitize_output_text
@@ -60,6 +59,13 @@ MAX_ARGUMENT_CHARS = 4_000  # one tool call's formatted arguments
 MAX_TOOL_CALLS_PER_TURN = 32
 MAX_TURNS = 200  # per trace, across all workers of a node
 MAX_TRACE_CHARS = 1_000_000  # all returned text of one trace
+MAX_TRACE_BYTES = 2 << 20  # UTF-8 JSON, including structure and escaping
+MAX_WORKERS = 256
+MAX_ROUNDS = 512
+MAX_ROUND_INTENTS = 256
+MAX_EXCHANGE_BYTES = 1 << 20
+MAX_EXCHANGE_TOTAL_BYTES = 16 << 20
+MAX_LOG_TOTAL_BYTES = 32 << 20
 MAX_WORKER_LOG_BYTES = 16 << 20
 MAX_JUDGE_BYTES = 8 << 20
 MAX_JUDGE_ITEMS = 200
@@ -82,17 +88,36 @@ class TraceReadError(Exception):
 
 
 class _Budget:
-    """Total characters left for the trace; once spent every later text is cut to empty."""
+    """Charge complete JSON items as well as projected text and raw input."""
 
     def __init__(self, limit: int) -> None:
         self.left = limit
         self.exhausted = False
+        self.reasons: set[str] = set()
+        self.log_left = MAX_LOG_TOTAL_BYTES
+        # Envelope, limits, source statuses and bounded omission/reason fields.
+        self.bytes_left = MAX_TRACE_BYTES - 4096
+
+    def accept(self, item: dict, *, reserve: int = 0) -> bool:
+        try:
+            size = len(json.dumps(item, ensure_ascii=False, allow_nan=False).encode()) + 2 + reserve
+        except ValueError:
+            self.reasons.add("invalid_json")
+            self.exhausted = True
+            return False
+        if size > self.bytes_left:
+            self.reasons.add("response_bytes")
+            self.exhausted = True
+            return False
+        self.bytes_left -= size
+        return True
 
     def take(self, text: str) -> str:
         if len(text) <= self.left:
             self.left -= len(text)
             return text
         self.exhausted = True
+        self.reasons.add("text_budget")
         kept = text[: max(self.left, 0)]
         self.left = 0
         return kept
@@ -131,12 +156,9 @@ def _token(value: object, limit: int = 64) -> str:
     return ""
 
 
-def _read_regular(base: Path, parts: Iterable[str], limit: int) -> tuple[bytes, bool] | None:
-    """Bytes of base/parts and whether they were cut at limit; no component is followed.
-
-    None when any component is absent. A component that is a symlink, or a final entry that is
-    not a regular file, raises OSError: the caller reports such a file as unreadable.
-    """
+@contextmanager
+def _open_regular(base: Path, parts: Iterable[str]) -> Iterator[BinaryIO | None]:
+    """Open a regular file without following any component, or yield None if absent."""
     names = list(parts)
     fds: list[int] = []
     try:
@@ -145,13 +167,21 @@ def _read_regular(base: Path, parts: Iterable[str], limit: int) -> tuple[bytes, 
             fds.append(os.open(name, _DIR, dir_fd=fds[-1]))
         fd = os.open(names[-1], _FILE, dir_fd=fds[-1])
     except FileNotFoundError:
-        return None
+        yield None
+        return
     finally:
         for opened in fds:
             os.close(opened)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("not a regular file")
+        yield stream
+
+
+def _read_regular(base: Path, parts: Iterable[str], limit: int) -> tuple[bytes, bool] | None:
+    with _open_regular(base, parts) as stream:
+        if stream is None:
+            return None
         data = stream.read(limit + 1)
     return data[:limit], len(data) > limit
 
@@ -160,7 +190,7 @@ def _read_regular(base: Path, parts: Iterable[str], limit: int) -> tuple[bytes, 
 
 
 def _tool_call(
-    raw: object, results: Mapping[str, dict[str, Any]], budget: _Budget,
+    raw: object, result: dict[str, Any] | None, budget: _Budget,
     withheld_call_ids: frozenset[str],
 ) -> dict | None:
     if not isinstance(raw, Mapping):
@@ -177,13 +207,15 @@ def _tool_call(
     else:
         formatted = str(arguments)
     text, cut = _clip(formatted, MAX_ARGUMENT_CHARS)
+    display_id, id_cut = _clip(call_id, 128)
     call: dict[str, Any] = {
-        "id": _clip(call_id, 128)[0],
+        "id": display_id,
         "name": _token(raw.get("name"), 128) or "(unknown)",
         "arguments": budget.take(text),
         "arguments_truncated": cut or budget.exhausted,
     }
-    result = results.get(call_id)
+    if id_cut:
+        call["id_truncated"] = True
     if result is not None:
         call.update(result)
     return call
@@ -199,7 +231,7 @@ def _turn(
     response: Mapping[str, Any],
     *,
     source: str,
-    results: Mapping[str, dict[str, Any]],
+    results: Mapping[int, dict[str, Any]],
     budget: _Budget,
     extra: Mapping[str, Any],
     withheld_call_ids: frozenset[str] = frozenset(),
@@ -211,32 +243,43 @@ def _turn(
     content, content_cut = _clip(message.get("content"), MAX_TEXT_CHARS)
     calls = [
         call
-        for raw in calls_in[:MAX_TOOL_CALLS_PER_TURN]
-        if (call := _tool_call(raw, results, budget, withheld_call_ids)) is not None
+        for i, raw in enumerate(calls_in[:MAX_TOOL_CALLS_PER_TURN])
+        if (call := _tool_call(raw, results.get(i), budget, withheld_call_ids)) is not None
     ]
+    model, model_cut = _clip(response.get("model"), 128)
     turn: dict[str, Any] = {
         **extra,
         "source": source,
         "finish_reason": _token(response.get("finish_reason")),
-        "model": _clip(response.get("model"), 128)[0],
+        "model": model,
         "latency_s": _number(response.get("latency_s")),
         "usage": _usage(response.get("usage")),
         "reasoning": budget.take(reasoning),
         "content": budget.take(content),
         "tool_calls": calls,
-        "omitted_tool_calls": max(len(calls_in) - MAX_TOOL_CALLS_PER_TURN, 0),
+        "omitted_tool_calls": len(calls_in) - len(calls),
     }
-    turn["truncated"] = reasoning_cut or content_cut or budget.exhausted
+    cuts = {
+        "reasoning": reasoning_cut,
+        "content": content_cut,
+        "model": model_cut,
+        "tool_calls": bool(turn["omitted_tool_calls"]),
+        "arguments": any(call["arguments_truncated"] for call in calls),
+        "call_id": any(call.get("id_truncated") for call in calls),
+    }
+    budget.reasons.update(key for key, cut in cuts.items() if cut)
+    turn["truncated"] = any(cuts.values()) or budget.exhausted
     return turn
 
 
-def _call_ids(response: Mapping[str, Any]) -> frozenset[str]:
+def _call_keys(response: Mapping[str, Any]) -> list[tuple[Any, Any]]:
     calls = _message(response).get("tool_calls")
-    return frozenset(
-        call["id"]
-        for call in (calls if isinstance(calls, list) else [])
-        if isinstance(call, Mapping) and isinstance(call.get("id"), str) and call["id"]
-    )
+    if not isinstance(calls, list):
+        return []
+    return [
+        (call.get("id"), call.get("name")) if isinstance(call, dict) else (None, None)
+        for call in calls[:MAX_TOOL_CALLS_PER_TURN]
+    ]
 
 
 def _content(response: Mapping[str, Any]) -> str:
@@ -259,189 +302,345 @@ def _withheld_note_call_ids(response: Mapping[str, Any], notes_enabled: bool) ->
     return frozenset(hidden)
 
 
-def _worker_log(
-    run_dir: Path, intent_id: str, worker_run_id: str
-) -> tuple[list[dict], bool] | None:
-    """Events of one worker's own log, or None when the run kept no such log."""
-    read = _read_regular(
-        run_dir, ("workers", intent_id, f"{worker_run_id}.events.jsonl"), MAX_WORKER_LOG_BYTES
-    )
-    if read is None:
-        return None
-    data, cut = read
-    events = []
-    for line in data.splitlines():
+class _Exchanges:
+    """A bounded window over the closed archive. Only fetch bodies for selected turns."""
+
+    def __init__(self, run_dir: Path, budget: _Budget) -> None:
+        self.db: sqlite3.Connection | None = None
+        self.budget = budget
+        self.remaining = MAX_EXCHANGE_TOTAL_BYTES
+        self.used: set[int] = set()
+        self.status = "unavailable"
+        self.stop: int | None = None
+        private = run_dir / _EXCHANGES[0]
+        path = private / _EXCHANGES[1]
+        try:
+            if not stat.S_ISDIR(private.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
+                budget.reasons.add("exchange_unavailable")
+                return
+            self.db = open_closed_exchange_db(path)
+            # The 5,001st normalized row is a sentinel, even if the phase changes there.
+            sentinel = self.db.execute(
+                "SELECT seq FROM attempts WHERE normalized_response IS NOT NULL "
+                "ORDER BY seq LIMIT 1 OFFSET ?", (MAX_EXCHANGE_ROWS,),
+            ).fetchone()
+            if sentinel is not None:
+                self.stop = sentinel[0]
+                budget.reasons.add("exchange_rows")
+            self.status = "read"
+        except FileNotFoundError:
+            self.status = "absent"
+        except ExchangeArchiveNotClosedError:
+            self.status = "not_closed"
+            budget.reasons.add("exchange_not_closed")
+        except (OSError, RuntimeError, sqlite3.Error):
+            self._failed()
+
+    def _failed(self) -> None:
+        self.status = "unavailable"
+        self.budget.reasons.add("exchange_unavailable")
+        self.close()
+
+    def close(self) -> None:
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+    def _read(self, seq: int) -> dict[str, Any] | None:
+        assert self.db is not None
+        # The length check runs in SQLite before any BLOB crosses into Python.
+        row = self.db.execute(
+            "SELECT phase, attempt, disposition, typeof(normalized_response), "
+            "length(normalized_response) FROM attempts WHERE seq=?", (seq,),
+        ).fetchone()
+        if row is None or row[3] != "blob" or not _count(row[1]):
+            self.budget.reasons.add("exchange_invalid")
+            return None
+        phase, attempt, disposition, _, size = row
+        if size > min(self.remaining, MAX_EXCHANGE_BYTES):
+            self.budget.reasons.add("exchange_bytes")
+            return None
+        self.remaining -= size
+        body, = self.db.execute(
+            "SELECT normalized_response FROM attempts WHERE seq=?", (seq,),
+        ).fetchone()
+        try:
+            response = json.loads(body)
+            if (not isinstance(response, dict)
+                    or not isinstance(response.get("message", {}), dict)
+                    or not isinstance(_message(response).get("tool_calls", []), list)):
+                raise ValueError
+        except (ValueError, RecursionError):
+            self.budget.reasons.add("exchange_invalid")
+            return None
+        return {
+            "phase": _token(phase), "attempt": attempt, "disposition": _token(disposition),
+            "response": response,
+        }
+
+    def worker(self, data: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Never infer ownership from text, tool IDs, or a worker log's own event seq."""
+        if self.db is None:
+            return None
+        seq = data.get("exchange_seq")
+        logical, attempt = data.get("logical_call_id"), data.get("attempt")
+        try:
+            if seq is None:
+                if not isinstance(logical, str) or not logical or not _count(attempt):
+                    return None
+                row = self.db.execute(
+                    "SELECT seq FROM attempts WHERE logical_call_id=? AND attempt=?",
+                    (logical, attempt),
+                ).fetchone()
+                if row is None:
+                    return None
+                seq = row[0]
+            if not _count(seq) or seq in self.used or (self.stop is not None and seq >= self.stop):
+                return None
+            identity = self.db.execute(
+                "SELECT logical_call_id, attempt FROM attempts WHERE seq=? AND phase='worker'",
+                (seq,),
+            ).fetchone()
+            if (
+                identity is None
+                or (logical is not None and logical != identity[0])
+                or (attempt is not None and _count(attempt) != identity[1])
+            ):
+                return None
+            self.used.add(seq)
+            return self._read(seq)
+        except (OverflowError, UnicodeError):
+            self.budget.reasons.add("worker_log_invalid")
+            return None
+        except sqlite3.Error:
+            self._failed()
+            return None
+
+    def planner(self) -> Iterator[dict[str, Any]]:
+        if self.db is None:
+            return
+        try:
+            count = 0
+            for seq, in self.db.execute(
+                "SELECT seq FROM attempts WHERE normalized_response IS NOT NULL "
+                "AND phase GLOB 'planner_*' AND seq <= ? ORDER BY seq",
+                (self.stop - 1 if self.stop is not None else 2**63 - 1,),
+            ):
+                if count == MAX_TURNS:
+                    self.budget.reasons.add("turns")
+                    break
+                if (row := self._read(seq)) is not None:
+                    count += 1
+                    yield row
+        except sqlite3.Error:
+            self._failed()
+
+
+class _TurnResults:
+    """Match results inside one model response, in call order for repeated IDs."""
+
+    def __init__(self, response: dict) -> None:
+        self.step = response.get("step")
+        self.indices: dict[str, list[int]] = {}
+        self.active: dict[str, int] = {}
+        self.results: dict[int, dict] = {}
+        self.calls = response.get("tool_calls") or []
+        for i, call in enumerate(self.calls):
+            cid = call.get("id") if isinstance(call, dict) else None
+            if not isinstance(cid, str) or not cid:
+                continue
+            if i < MAX_TOOL_CALLS_PER_TURN:
+                self.indices.setdefault(cid, []).append(i)
+            else:
+                # An occurrence outside the visible window makes an ID ambiguous.
+                self.indices.pop(cid, None)
+
+    def observe(self, kind: str, data: dict) -> None:
+        cid = data.get("call_id")
+        if not isinstance(cid, str) or cid not in self.indices:
+            return
+        if "step" in data and data["step"] != self.step:
+            return
+        indices = self.indices[cid]
+        if kind == "tool_call":
+            # Only explicit, non-overlapping calls disambiguate duplicate IDs.
+            index = next((i for i in indices if i not in self.results), None)
+            if cid in self.active or index is None:
+                del self.indices[cid]
+            else:
+                self.active[cid] = index
+            return
+        index = self.active.pop(cid, None)
+        if index is None:
+            if len(indices) != 1 or indices[0] in self.results:
+                for i in indices:
+                    self.results.pop(i, None)
+                del self.indices[cid]
+                return
+            index = indices[0]
+        name = self.calls[index].get("name")
+        if data.get("name", name) != name:
+            del self.indices[cid]
+            return
+        self.results[index] = {
+            "status": _token(data.get("status")) or "unknown",
+            "duration_ms": _number(data.get("duration_ms")),
+            "result_truncated": data.get("truncated") is True,
+        }
+
+
+def _worker_responses(
+    stream: BinaryIO, worker: dict[str, Any], budget: _Budget, turns_left: int,
+) -> Iterator[tuple[dict, dict, bool]]:
+    """Keep just one response and its result window, ending at the next response."""
+    remaining = min(MAX_WORKER_LOG_BYTES, budget.log_left)
+    current = None
+    window = _TurnResults({})
+    notes_enabled = False
+    worker["worker_log"] = "read"
+    while line := stream.readline(remaining + 1):
+        remaining -= len(line)
+        budget.log_left -= len(line)
+        if remaining < 0:
+            budget.reasons.add("worker_log_bytes")
+            worker["worker_log"] = "truncated"
+            break
         try:
             event = json.loads(line)
+            if (
+                not isinstance(event, dict)
+                or not isinstance(event.get("data"), dict)
+                or not isinstance(event.get("event"), str)
+                or event.get("run_id", worker["worker_run_id"]) != worker["worker_run_id"]
+                or (event["event"] == "model_response"
+                    and not isinstance(event["data"].get("tool_calls", []), list))
+            ):
+                raise ValueError
         except (ValueError, RecursionError):
-            continue  # a line cut at the read limit, or the half-written tail of a live run
-        if isinstance(event, dict) and isinstance(event.get("data"), dict):
-            events.append(event)
-    return events, cut
-
-
-def _tool_results(events: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """call_id -> status of the call; tool result bodies are not part of a trace."""
-    results: dict[str, dict[str, Any]] = {}
-    for event in events:
-        if event.get("event") != "tool_result":
+            budget.reasons.add("worker_log_invalid" if line.endswith(b"\n") else "worker_log_tail")
+            worker["worker_log"] = "truncated"
+            window.indices.clear()
             continue
-        data = event["data"]
-        call_id = data.get("call_id")
-        if isinstance(call_id, str):
-            results[call_id] = {
-                "status": _token(data.get("status")) or "unknown",
-                "duration_ms": _number(data.get("duration_ms")),
-                "result_truncated": data.get("truncated") is True,
-            }
-    return results
-
-
-def _exchange_rows(run_dir: Path) -> tuple[str, list[dict[str, Any]]]:
-    """(status, attempts with a normalized response). Only redacted columns are selected."""
-    private = run_dir / _EXCHANGES[0]
-    path = private / _EXCHANGES[1]
-    try:
-        if not stat.S_ISDIR(private.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
-            return "unavailable", []
-    except FileNotFoundError:
-        return "absent", []
-    except OSError:
-        return "unavailable", []
-    try:
-        with closing(open_closed_exchange_db(path)) as db:
-            rows = db.execute(
-                "SELECT seq, attempt, phase, normalized_response, disposition FROM attempts "
-                "WHERE normalized_response IS NOT NULL ORDER BY seq LIMIT ?",
-                (MAX_EXCHANGE_ROWS,),
-            ).fetchall()
-    except ExchangeArchiveNotClosedError:
-        return "not_closed", []
-    except (OSError, RuntimeError, ExchangeSchemaError, sqlite3.Error):
-        return "unavailable", []
-    out = []
-    for seq, attempt, phase, body, disposition in rows:
-        try:
-            response = json.loads(bytes(body))
-        except (ValueError, TypeError, RecursionError):
-            continue
-        if isinstance(response, dict):
-            out.append({
-                "seq": seq,
-                "attempt": _count(attempt),
-                "phase": _token(phase),
-                "disposition": _token(disposition),
-                "response": response,
-            })
-    return "read", out
-
-
-def _match_exchange(
-    logged: Mapping[str, Any], exchanges: list[dict[str, Any]], used: set[int]
-) -> dict[str, Any] | None:
-    """The worker exchange that produced one logged model_response.
-
-    Tool call ids identify a response; one without calls is matched by its exact, non-empty
-    text. Nothing else is trusted to link the two records, so an unmatched turn is shown from
-    the worker log instead.
-    """
-    ids, content = _call_ids(logged), _content(logged)
-    for exchange in exchanges:
-        if exchange["seq"] in used or exchange["phase"] != "worker":
-            continue
-        response = exchange["response"]
-        if ids and _call_ids(response) == ids:
-            return exchange
-        if not ids and content and not _call_ids(response) and _content(response) == content:
-            return exchange
-    return None
-
-
-def _public_skeleton(events: Iterable[Mapping[str, Any]], worker_run_id: str) -> dict[str, Any]:
-    """Counts of the worker's public event kinds: all an archive without logs still holds."""
-    counts: Counter[str] = Counter()
-    first = last = ""
-    for event in events:
-        if event.get("worker_run_id") != worker_run_id or event.get("event") != "worker_event":
-            continue
-        data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
-        inner = data.get("worker_event") if isinstance(data.get("worker_event"), Mapping) else {}
-        if inner.get("event") in _WORKER_PUBLIC_KINDS:
-            counts[inner["event"]] += 1
-        ts = event.get("ts") if isinstance(event.get("ts"), str) else ""
-        first = first or ts
-        last = ts or last
-    return {
-        **{kind: counts[kind] for kind in _WORKER_PUBLIC_KINDS},
-        "first_ts": _clip(first, 64)[0],
-        "last_ts": _clip(last, 64)[0],
-    }
+        kind, data = event["event"], event["data"]
+        if kind == "run_note_delivered":
+            notes_enabled = True
+        elif kind == "run_note_rejected" and current is not None:
+            # Some legacy logs name neither the rejected call nor the note tool.
+            notes_enabled = True
+            if not _withheld_note_call_ids(current, True):
+                for call in current.get("tool_calls") or ():
+                    if isinstance(call, dict):
+                        call["note_arguments_withheld"] = True
+        elif kind == "run_end":
+            worker["stop_reason"] = _token(data.get("stop_reason"))
+            window.indices.clear()
+        elif kind == "model_response":
+            if current is not None:
+                yield current, window.results, notes_enabled
+                turns_left -= 1
+                if not turns_left or budget.exhausted:
+                    if not turns_left:
+                        budget.reasons.add("turns")
+                    worker["worker_log"] = "truncated"
+                    return
+            current = data
+            window = _TurnResults(data)
+        elif kind in ("tool_call", "tool_result"):
+            window.observe(kind, data)
+    if current is not None:
+        yield current, window.results, notes_enabled
 
 
 def _worker_trace(
-    run_dir: Path,
-    node: tuple[str, str, int | None],
-    public_events: list[Mapping[str, Any]],
-    exchanges: list[dict[str, Any]],
-    used: set[int],
-    budget: _Budget,
-    turns_left: int,
-) -> dict[str, Any]:
-    intent_id, worker_run_id, round_index = node
-    trace: dict[str, Any] = {
-        "intent_id": intent_id,
-        "worker_run_id": worker_run_id,
-        "round_index": round_index,
-        "public": _public_skeleton(public_events, worker_run_id),
-        "worker_log": "absent",
-        "stop_reason": "",
-        "turns": [],
-        "omitted_turns": 0,
-    }
+    run_dir: Path, trace: dict[str, Any], exchanges: _Exchanges, budget: _Budget, turns_left: int,
+) -> None:
+    parts = ("workers", trace["intent_id"], f"{trace['worker_run_id']}.events.jsonl")
     try:
-        logged = _worker_log(run_dir, intent_id, worker_run_id)
+        with _open_regular(run_dir, parts) as stream:
+            if stream is None:
+                return
+            responses = _worker_responses(stream, trace, budget, turns_left)
+            for data, results, notes_enabled in responses:
+                extra: dict[str, Any] = {"step": _count(data.get("step")) or None}
+                withheld = _withheld_note_call_ids(data, notes_enabled)
+                exchange = exchanges.worker(data)
+                response = data
+                source = "worker_log"
+                if exchange is not None:
+                    response = exchange.pop("response")
+                    if _call_keys(data) != _call_keys(response):
+                        results = {}
+                    extra.update(exchange)
+                    source = "model_exchanges"
+                    withheld |= _withheld_note_call_ids(_message(response), notes_enabled)
+                elif exchanges.status == "read":
+                    extra["exchange_match"] = "unconfirmed"
+                turn = _turn(
+                    response, source=source, results=results, budget=budget, extra=extra,
+                    withheld_call_ids=withheld,
+                )
+                if not budget.accept(turn):
+                    trace["worker_log"] = "truncated"
+                    break
+                trace["turns"].append(turn)
     except OSError:
         trace["worker_log"] = "unreadable"
-        return trace
-    if logged is None:
-        return trace
-    events, cut = logged
-    trace["worker_log"] = "truncated" if cut else "read"
-    results = _tool_results(events)
-    responses = [event["data"] for event in events if event.get("event") == "model_response"]
-    # Earlier opt-in logs kept raw calls. A masked tool name in those logs cannot rule
-    # out a note. Carry the decision by call ID to the matched private exchange as well.
-    notes_enabled = any(event.get("event") == "run_note_delivered" for event in events)
+        budget.reasons.add("worker_log_unreadable")
+    if trace["worker_log"] in ("truncated", "unreadable"):
+        trace["omitted_turns"] = None
+
+
+def _worker_nodes(
+    events: Iterable[Mapping[str, Any]], intent_id: str | None, worker_run_id: str | None,
+    budget: _Budget,
+) -> list[dict[str, Any]]:
+    nodes: dict[tuple[str, str], dict[str, Any]] = {}
+    known_intent = False
     for event in events:
-        if event.get("event") == "run_end":
-            trace["stop_reason"] = _token(event["data"].get("stop_reason"))
-    trace["omitted_turns"] = max(len(responses) - turns_left, 0)
-    for data in responses[:turns_left]:
-        extra: dict[str, Any] = {"step": _count(data.get("step")) or None}
-        withheld = _withheld_note_call_ids(data, notes_enabled)
-        exchange = _match_exchange(data, exchanges, used)
-        if exchange is None:
-            trace["turns"].append(
-                _turn(data, source="worker_log", results=results, budget=budget, extra=extra,
-                      withheld_call_ids=withheld)
-            )
+        intent, worker = event.get("intent_id"), event.get("worker_run_id")
+        if intent_id is not None and intent == intent_id:
+            known_intent = True
+        if not (isinstance(intent, str) and isinstance(worker, str)):
             continue
-        used.add(exchange["seq"])
-        # An exchange is matched by call ID. Check its tool name too when a provider
-        # reused an ID for a different call.
-        withheld |= _withheld_note_call_ids(_message(exchange["response"]), notes_enabled)
-        extra.update(
-            phase=exchange["phase"], attempt=exchange["attempt"],
-            disposition=exchange["disposition"],
-        )
-        trace["turns"].append(_turn(
-            exchange["response"], source="model_exchanges", results=results, budget=budget,
-            extra=extra, withheld_call_ids=withheld,
-        ))
-    return trace
+        if intent_id not in (None, intent) or worker_run_id not in (None, worker):
+            continue
+        if not (PUBLIC_ID_RE.fullmatch(intent) and PUBLIC_ID_RE.fullmatch(worker)):
+            continue
+        key = intent, worker
+        if key not in nodes:
+            if len(nodes) >= MAX_WORKERS:
+                budget.reasons.add("workers")
+                continue
+            index = event.get("round_index")
+            nodes[key] = {
+                "intent_id": intent, "worker_run_id": worker,
+                "round_index": index if type(index) is int else None,
+                "public": {**dict.fromkeys(_WORKER_PUBLIC_KINDS, 0), "first_ts": "", "last_ts": ""},
+                "worker_log": "absent", "stop_reason": "", "turns": [], "omitted_turns": 0,
+            }
+        if event.get("event") != "worker_event":
+            continue
+        public = nodes[key]["public"]
+        data = event.get("data")
+        inner = data.get("worker_event") if isinstance(data, Mapping) else None
+        if isinstance(inner, Mapping) and inner.get("event") in _WORKER_PUBLIC_KINDS:
+            public[inner["event"]] += 1
+        if ts := event.get("ts"):
+            public["first_ts"] = public["first_ts"] or ts
+            public["last_ts"] = ts
+    if not nodes and not (known_intent and worker_run_id is None):
+        raise TraceReadError("node_not_found", "no such node in this run")
+    for node in nodes.values():
+        for field in ("first_ts", "last_ts"):
+            node["public"][field], cut = _clip(node["public"][field], 64)
+            if cut:
+                budget.reasons.add("timestamp")
+    return list(nodes.values())
 
 
-def _planner_round(response: Mapping[str, Any], rounds: list[dict[str, Any]]) -> int | None:
+def _planner_round(
+    response: Mapping[str, Any], rounds: Mapping[frozenset[str], int | None],
+) -> int | None:
     """The one round whose published decision names exactly the intents this response proposed."""
     try:
         decision = json.loads(_content(response))
@@ -450,11 +649,12 @@ def _planner_round(response: Mapping[str, Any], rounds: list[dict[str, Any]]) ->
     intents = decision.get("intents") if isinstance(decision, dict) else None
     if not isinstance(intents, list):
         return None
-    proposed = {item.get("id") for item in intents if isinstance(item, Mapping)}
+    if not all(isinstance(i, Mapping) and isinstance(i.get("id"), str) for i in intents):
+        return None
+    proposed = frozenset(item["id"] for item in intents)
     if not proposed:
         return None
-    matches = [r["round_index"] for r in rounds if set(r["intent_ids"]) == proposed]
-    return matches[0] if len(matches) == 1 else None
+    return rounds.get(proposed)
 
 
 def _restricted_response(response: Mapping[str, Any], public_state: Any) -> Mapping[str, Any]:
@@ -467,8 +667,8 @@ def _restricted_response(response: Mapping[str, Any], public_state: Any) -> Mapp
 
 
 def _planner_trace(
-    public_events: list[Mapping[str, Any]],
-    exchanges: list[dict[str, Any]],
+    public_events: Iterable[Mapping[str, Any]],
+    exchanges: _Exchanges,
     budget: _Budget,
     public_state: Any,
 ) -> dict[str, Any]:
@@ -476,40 +676,60 @@ def _planner_trace(
     for event in public_events:
         if event.get("event") != "planner_decision":
             continue
+        if len(rounds) == MAX_ROUNDS:
+            budget.reasons.add("rounds")
+            break
         data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
         ids = data.get("intent_ids") if isinstance(data.get("intent_ids"), list) else []
         round_index = event.get("round_index")
-        rounds.append({
-            "round_index": round_index if isinstance(round_index, int) else None,
+        summary, cut = _clip(data.get("summary"), MAX_TEXT_CHARS)
+        if cut:
+            budget.reasons.add("summary")
+        if len(ids) > MAX_ROUND_INTENTS:
+            budget.reasons.add("round_intents")
+        item = {
+            "round_index": round_index if type(round_index) is int else None,
             "action": _token(data.get("action")),
-            "summary": budget.take(_clip(data.get("summary"), MAX_TEXT_CHARS)[0]),
-            "intent_ids": [i for i in ids if isinstance(i, str) and PUBLIC_ID_RE.fullmatch(i)],
-        })
-    planner = [row for row in exchanges if row["phase"].startswith("planner_")]
-    # Rule D is not decided again here: while the run's public state reports a withheld
-    # discovery, or cannot be read, a decision text is shown only where that state shows it.
+            "summary": budget.take(summary),
+            "intent_ids": [i for i in ids[:MAX_ROUND_INTENTS]
+                           if isinstance(i, str) and PUBLIC_ID_RE.fullmatch(i)],
+        }
+        if not budget.accept(item):
+            break
+        rounds.append(item)
+        if budget.exhausted:
+            break
+    # Incomplete round membership cannot establish a unique match.
+    matching: dict[frozenset[str], int | None] = {}
+    if not {"rounds", "round_intents"} & budget.reasons:
+        for item in rounds:
+            key = frozenset(item["intent_ids"])
+            matching[key] = None if key in matching else item["round_index"]
     restricted = trace_restricted(public_state)
-    turns = [
-        _turn(
-            _restricted_response(row["response"], public_state) if restricted
-            else row["response"],
-            source="model_exchanges", results={}, budget=budget,
-            extra={
-                "phase": row["phase"],
-                "attempt": row["attempt"],
-                "disposition": row["disposition"],
-                "round_index": _planner_round(row["response"], rounds),
-            },
-        )
-        for row in planner[:MAX_TURNS]
-    ]
-    return {"rounds": rounds, "turns": turns, "omitted_turns": max(len(planner) - MAX_TURNS, 0)}
+    turns = []
+    if not budget.exhausted:
+        for row in exchanges.planner():
+            response = row.pop("response")
+            row["round_index"] = _planner_round(response, matching)
+            turn = _turn(
+                _restricted_response(response, public_state) if restricted else response,
+                source="model_exchanges", results={}, budget=budget, extra=row,
+            )
+            if not budget.accept(turn):
+                break
+            turns.append(turn)
+            if budget.exhausted:
+                break
+    incomplete = budget.exhausted or any(
+        r.startswith("exchange_") or r == "turns" for r in budget.reasons
+    )
+    return {"rounds": rounds, "turns": turns, "omitted_turns": None if incomplete else 0}
 
 
 def read_node_trace(
     run_dir: Path,
     run_id: str,
-    public_events: list[Mapping[str, Any]],
+    public_events: Iterable[Mapping[str, Any]],
     *,
     intent_id: str | None = None,
     worker_run_id: str | None = None,
@@ -537,68 +757,57 @@ def read_node_trace(
     if scope == "worker" and intent_id is None and worker_run_id is None:
         raise TraceReadError("invalid_query_param", "intent_id or worker_run_id is required")
 
-    # (intent, worker) -> round, in the order the run started them.
-    nodes: dict[tuple[str, str], int | None] = {}
-    known_intent = False
-    for event in public_events:
-        intent, worker = event.get("intent_id"), event.get("worker_run_id")
-        if intent_id is not None and intent == intent_id:
-            known_intent = True
-        if not (isinstance(intent, str) and isinstance(worker, str)):
-            continue
-        if not (PUBLIC_ID_RE.fullmatch(intent) and PUBLIC_ID_RE.fullmatch(worker)):
-            continue
-        if intent_id not in (None, intent) or worker_run_id not in (None, worker):
-            continue
-        round_index = event.get("round_index")
-        nodes.setdefault((intent, worker), round_index if isinstance(round_index, int) else None)
-    if scope == "worker" and not nodes and not (known_intent and worker_run_id is None):
-        raise TraceReadError("node_not_found", "no such node in this run")
-
     budget = _Budget(MAX_TRACE_CHARS)
-    status, exchanges = _exchange_rows(run_dir)
     result: dict[str, Any] = {
         "schema": TRACE_SCHEMA,
         "run_id": run_id,
         "scope": scope,
         "intent_id": intent_id,
         "worker_run_id": worker_run_id,
-        "sources": {"public_events": True, "model_exchanges": status, "worker_log": []},
+        "sources": {"public_events": True, "worker_log": []},
         "limits": {
             "max_turns": MAX_TURNS,
             "max_text_chars": MAX_TEXT_CHARS,
             "max_argument_chars": MAX_ARGUMENT_CHARS,
             "max_trace_chars": MAX_TRACE_CHARS,
+            "max_trace_bytes": MAX_TRACE_BYTES,
+            "max_workers": MAX_WORKERS,
+            "max_rounds": MAX_ROUNDS,
+            "max_round_intents": MAX_ROUND_INTENTS,
         },
         "planner": None,
         "workers": [],
     }
-    if scope == "planner":
-        planner = _planner_trace(public_events, exchanges, budget, public_state)
-        result["planner"] = planner
-        result["truncated"] = (
-            budget.exhausted
-            or planner["omitted_turns"] > 0
-            or any(turn["truncated"] for turn in planner["turns"])
-        )
-        return result
-
-    used: set[int] = set()
-    turns = 0
-    for (intent, worker), round_index in nodes.items():
-        trace = _worker_trace(
-            run_dir, (intent, worker, round_index), public_events, exchanges, used, budget,
-            max(MAX_TURNS - turns, 0),
-        )
-        turns += len(trace["turns"])
-        result["workers"].append(trace)
-    result["sources"]["worker_log"] = sorted({t["worker_log"] for t in result["workers"]})
-    result["truncated"] = budget.exhausted or any(
-        trace["omitted_turns"]
-        or trace["worker_log"] == "truncated"
-        or any(turn["truncated"] for turn in trace["turns"])
-        for trace in result["workers"]
+    nodes = (
+        _worker_nodes(public_events, intent_id, worker_run_id, budget) if scope == "worker" else []
     )
+    with closing(_Exchanges(run_dir, budget)) as exchanges:
+        if scope == "planner":
+            result["planner"] = _planner_trace(public_events, exchanges, budget, public_state)
+        else:
+            left = MAX_TURNS
+            for node in nodes:
+                if not left or budget.log_left <= 0 or budget.exhausted:
+                    if not left:
+                        budget.reasons.add("turns")
+                    if budget.log_left <= 0:
+                        budget.reasons.add("worker_log_bytes")
+                    break
+                # The stop reason (a token <=64), status and omission count can grow.
+                if not budget.accept(node, reserve=96):
+                    break
+                _worker_trace(run_dir, node, exchanges, budget, left)
+                left -= len(node["turns"])
+                result["workers"].append(node)
+            if "workers" in budget.reasons:
+                result["omitted_workers"] = None
+            elif len(result["workers"]) < len(nodes):
+                result["omitted_workers"] = len(nodes) - len(result["workers"])
+            result["sources"]["worker_log"] = sorted({t["worker_log"] for t in result["workers"]})
+        result["sources"]["model_exchanges"] = exchanges.status
+    result["truncated"] = bool(budget.reasons)
+    if budget.reasons:
+        result["partial_reasons"] = sorted(budget.reasons)
     return result
 
 

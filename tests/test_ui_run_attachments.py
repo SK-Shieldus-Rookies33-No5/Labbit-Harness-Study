@@ -709,3 +709,54 @@ def test_start_schema_migrates_old_rows_and_preserves_replay_status(local):
                 assert svc._store.get_start("alice", request)["attachment_fingerprint"] == "none-v1"
             assert client.get("/runs/fixture-old", headers=OWNER_A).json()["attachments"] == []
         assert not fake.calls
+
+
+def test_empty_attachments_cannot_create_a_private_reservation(tmp_path):
+    empty = Attachments.parse([])
+    nonce = "a" * 32
+    reservation = AttachmentReservation(tmp_path, "run", nonce, empty.fingerprint(nonce))
+    reservation.run_dir.mkdir()
+    with pytest.raises(ValueError, match="empty"):
+        reservation.write(empty)
+    assert list(reservation.run_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_attachment_restore_at_name_and_total_byte_limits(tmp_path, mixed):
+    import base64
+
+    name = "한" * 85
+    first = b"x" * (1 << 20)
+    second = b"%PDF-" + b"y" * (len(first) - 5)
+    raw = [
+        {"name": name, "text": first.decode()},
+        {"name": "b", "text": second.decode()},
+    ]
+    if mixed:
+        raw[1] = {"name": "b", "media_type": "application/pdf",
+                  "data_base64": base64.b64encode(second).decode()}
+    with pytest.raises(ValueError):
+        Attachments.parse([{**raw[0], "name": name + "x"}])
+    with pytest.raises(ValueError):
+        Attachments.parse([*raw, {"name": "c", "text": "!"}])
+    parsed = Attachments.parse(raw)
+    nonce = "b" * 32
+    fingerprint = parsed.fingerprint(nonce)
+    (tmp_path / "run").mkdir()
+    AttachmentReservation(tmp_path, "run", nonce, fingerprint).write(parsed)
+    restored = AttachmentReservation.from_row(tmp_path, {
+        "attachment_run_id": "run", "attachment_nonce": nonce,
+        "attachment_fingerprint": fingerprint,
+    })
+    summaries = restored.read()
+    private = restored.run_dir / f".ui-attachments-{nonce}"
+    manifest = json.loads((private / "manifest.json").read_bytes())
+    assert manifest["version"] == (2 if mixed else 1)
+    assert len(summaries) == 2
+    for i, data in enumerate((first, second)):
+        assert summaries[i]["name"] == raw[i]["name"]
+        assert summaries[i]["size_bytes"] == len(data)
+        assert (private / ".documents" / f"d0{i+1}").read_bytes() == data
+        assert manifest["items"][i]["sha256"] == sha256(data).hexdigest()
+    if mixed:
+        assert restored.read_pdf("d02") == second

@@ -216,6 +216,8 @@ class AttachmentReservation:
             yield run
 
     def write(self, attachments: Attachments) -> None:
+        if not attachments.pins:
+            raise ValueError("cannot reserve empty attachments")
         if attachments.fingerprint(self.nonce) != self.fingerprint:
             raise ValueError("attachment reservation mismatch")
         with _directory(self.out_dir) as out, _directory(self.run_id, parent=out) as run:
