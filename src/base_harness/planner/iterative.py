@@ -136,7 +136,10 @@ from base_harness.worker_profiles import (
     planner_profile_field,
     tool_free,
 )
-from base_harness.xss_workflow import CHAIN_OPTIONAL_TOOLS, CHAIN_TOOLS
+from base_harness.xss_workflow import (
+    chain_allowed_tools,
+    chain_permission_tools,
+)
 
 from .bola_queue import (
     distinct_bola_candidates,
@@ -3131,32 +3134,19 @@ def _decision_errors_message(errors: list[str]) -> str:
     return text
 
 
-# Support tools every declared XSS chain keeps next to its chain set. xss_capability_plan /
-# xss_capability_summary are deliberately excluded: that is a separate bounded capability
-# flow (xss-prove skill), not part of any verification chain; a planner wanting it leaves
-# xss_chain undeclared and the worker receives the whole xss_proof profile.
-# http_request (read-only, approval-gated) is kept so a chain worker can make the GET reads the
-# planner maps to it (source page, display page) whatever the chain's own set lists.
-_XSS_CHAIN_SUPPORT_TOOLS = frozenset({
-    "xss_probe_feedback", "http_extract", "report_finding", "http_request",
-})
-
-
 def _stamp_xss_chain_tools(item: IntentTask, catalog: ToolCatalog) -> IntentTask:
     """Narrow a declared XSS chain intent to that chain's tools (harness-owned stamping).
 
     delayed_fire stamps nothing so the worker keeps the whole xss_proof profile, including
-    the xss_fire_* tools.
+    the xss_fire_* tools. The stamped set is `chain_allowed_tools` in this registry, the same
+    closed set dispatch and `xss_workflow_issue` enforce.
     """
-    chain_tools = CHAIN_TOOLS.get(item.xss_chain, frozenset())
-    if not chain_tools:
+    allowed = chain_allowed_tools(item.xss_chain)
+    if not allowed:
+        # Undeclared, delayed_fire, or an unknown name (the schema enum rejects it; dispatch
+        # refuses it): nothing to stamp.
         return item
-    names = set(catalog.names())
-    optional = CHAIN_OPTIONAL_TOOLS.get(item.xss_chain, frozenset())
-    return replace(
-        item,
-        tools=tuple(sorted((chain_tools | optional | _XSS_CHAIN_SUPPORT_TOOLS) & names)),
-    )
+    return replace(item, tools=tuple(sorted(allowed & set(catalog.names()))))
 
 
 # Static retry hints of intent-lineage mode (design 2.4 and 4.2). Each is fixed host text: it
@@ -3510,10 +3500,15 @@ def validate_decision_payload(
         for identifier in ids:
             stamped_item = stamped_by_id.get(identifier)
             if stamped_item is not None and requests[index]["tool"] not in stamped_item.tools:
+                # Name the chain's own permission tools so the retry can fix the grant instead
+                # of guessing (run 0acb0156 R15 mapped xss_send_planned_post to stored_post).
                 errors.append(
                     f"permission request {index} ({requests[index]['tool']}) is outside the "
                     f"tools of xss_chain {stamped_item.xss_chain} for intent "
-                    f"{named(position_of[identifier], identifier)}"
+                    f"{named(position_of[identifier], identifier)}; that chain's permission "
+                    "tools are " + ", ".join(
+                        chain_permission_tools(stamped_item.xss_chain, stamped_item.tools)
+                    )
                 )
 
     def floored(item: IntentTask) -> bool:

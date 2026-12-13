@@ -13,7 +13,13 @@ from dataclasses import replace
 from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
-from base_harness.types import ExplorationState, IntentTask, ObjectiveSpec, PlannerDecision
+from base_harness.types import (
+    PERMISSION_REQUEST_TOOLS,
+    ExplorationState,
+    IntentTask,
+    ObjectiveSpec,
+    PlannerDecision,
+)
 
 XSS_FIRE_PROBE_RE = re.compile(r"__xss_fire_[0-9a-f]{32}\Z")
 
@@ -105,8 +111,13 @@ _POST_REFLECTED_CORE = frozenset({
 # Reflected form POST with a tool-built marker, or with an approved raw http_send marker.
 _POST_FORM_REQUIRED = _POST_REFLECTED_CORE | {"http_request", "xss_send_marker_post"}
 _POST_RAW_REQUIRED = _POST_REFLECTED_CORE | {"http_send"}
+# Stored POST writes with the plain approved http_send request that xss_probe_plan(mode=stored)
+# returns as its probe's request_tool (BUG-32). xss_send_marker_post / xss_send_planned_post are
+# reflected POST replay tools: they need a same-worker text/html POST response that reflects the
+# marker, so they can never carry a stored write and stay in _REFLECTED_DOM_PROOF_TOOLS.
+STORED_POST_WRITE_TOOL = "http_send"
 _POST_STORED_REQUIRED = frozenset({
-    "http_request", "http_send", "xss_probe_plan",
+    "http_request", STORED_POST_WRITE_TOOL, "xss_probe_plan",
     "xss_browser_observe_stored_generic", "xss_verify_stored_generic",
 })
 _NICKNAME_STORED_REQUIRED = frozenset({
@@ -133,10 +144,17 @@ CHAIN_TOOLS: dict[str, frozenset[str]] = {
     }),
     "delayed_fire": frozenset(),
 }
+# A stored write usually runs as a logged-in user: without auth_context_handoff a stamped stored
+# worker cannot acquire the account context the planner names (run 0acb0156 r11/r15/r16 each
+# ended REVIEW "no means to acquire the auth context"). Optional, so an anonymous stored write
+# still runs where the profile lacks it.
+_STORED_AUTH_TOOLS = frozenset({"auth_context_handoff"})
+STORED_CHAINS = frozenset({"stored_post", "stored_nickname_post", "stored_get"})
 # Tools a chain uses when the run registered them but can run without. Stamped next to the
 # chain's own set; never part of the availability check.
 CHAIN_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
     "api_spa_get": frozenset({"xss_js_discover_inputs"}),
+    **{chain: _STORED_AUTH_TOOLS for chain in sorted(STORED_CHAINS)},
 }
 # delayed_fire stamps no tools (the worker keeps the whole xss_proof profile), but it can only
 # run when the managed fire collector registered these tools for the run.
@@ -278,7 +296,12 @@ def xss_chain_availability_issue(
 def without_unavailable_xss_chains(
     decision: PlannerDecision, available_tools: Collection[str] | None = None
 ) -> tuple[PlannerDecision, tuple[tuple[str, str], ...]]:
-    """Drop intents whose declared xss_chain cannot run; keep every other intent.
+    """Drop intents whose declared xss_chain cannot run as declared; keep every other intent.
+
+    A chain cannot run when a tool it needs is unregistered, or when the intent breaks the
+    chain contract (`chain_contract_issue`: an unknown chain name, a listed tool or a mapped
+    permission outside the chain). Both are checked here, before permission review, so an
+    unusable grant on a declared chain never reaches the operator in any objective (BUG-32).
 
     For a run whose objective is not `xss_execution`, an unavailable chain is one unschedulable
     intent, not a reason to stop the run: the remaining intents (and permission requests mapped
@@ -289,7 +312,14 @@ def without_unavailable_xss_chains(
     dropped: list[tuple[str, str]] = []
     current = decision
     while True:
-        issue = xss_chain_availability_issue(current, available_tools)
+        issue = xss_chain_availability_issue(current, available_tools) or next(
+            (
+                (item.id, "xss_chain_unavailable", detail)
+                for item in current.intents
+                if (detail := chain_contract_issue(current, item)) is not None
+            ),
+            None,
+        )
         if issue is None:
             break
         intent_id, _reason, detail = issue
@@ -314,6 +344,111 @@ def without_unavailable_xss_chains(
         replace(current, permission_requests=tuple(requests), permission_intents=mapping),
         tuple(dropped),
     )
+
+
+class UnknownXssChainError(ValueError):
+    """A non-empty xss_chain that names no known chain reached dispatch (fail closed)."""
+
+
+# Support tools every stamped chain worker keeps next to its chain set. xss_capability_plan /
+# xss_capability_summary are deliberately excluded: that is a separate bounded capability flow
+# (xss-prove skill), not part of any verification chain; a planner wanting it leaves xss_chain
+# undeclared and the worker receives the whole xss_proof profile. http_request (read-only,
+# approval-gated) lets a chain worker make the GET reads the planner maps to it.
+CHAIN_SUPPORT_TOOLS = frozenset({
+    "xss_probe_feedback", "http_extract", "report_finding", "http_request",
+})
+
+
+def chain_allowed_tools(chain: str) -> frozenset[str] | None:
+    """Every tool a declared chain's worker may ever hold; None when nothing is stamped.
+
+    None for an undeclared chain and for delayed_fire, whose worker keeps the whole xss_proof
+    profile. Otherwise the chain's own, optional and support tools: the closed set that
+    stamping, dispatch and validation all use, so a stored chain never reaches a
+    reflected/DOM proof tool whatever an intent lists (BUG-32).
+
+    An unknown non-empty name is never unrestricted: it allows nothing (empty set), and
+    `chain_worker_tools` refuses to dispatch it.
+    """
+    if not chain:
+        return None
+    if chain not in CHAIN_TOOLS:
+        return frozenset()
+    chain_tools = CHAIN_TOOLS[chain]
+    if not chain_tools:
+        return None
+    return chain_tools | CHAIN_OPTIONAL_TOOLS.get(chain, frozenset()) | CHAIN_SUPPORT_TOOLS
+
+
+def chain_worker_tools(chain: str, tools: Sequence[str]) -> tuple[str, ...]:
+    """The tool list a declared chain intent is dispatched with (fail-closed).
+
+    An empty list would hand the worker its whole profile (`effective_tools`), so a declared
+    chain never dispatches empty: an unstamped (directly built or replayed) intent gets the
+    chain's allowed set, and a supplied list keeps only the tools inside that set. The profile
+    and the run registry narrow the result further. Without a stamped chain `tools` is
+    returned unchanged. An unknown non-empty chain raises `UnknownXssChainError`: there is no
+    tool list that keeps it off the whole profile, so it is never dispatched.
+    """
+    if chain and chain not in CHAIN_TOOLS:
+        raise UnknownXssChainError(f"unknown xss_chain {chain!r}")
+    allowed = chain_allowed_tools(chain)
+    if allowed is None:
+        return tuple(tools)
+    kept = tuple(name for name in tools if name in allowed)
+    return kept or tuple(sorted(allowed))
+
+
+def chain_permission_tools(chain: str, tools: Sequence[str] = ()) -> tuple[str, ...]:
+    """The permission tools a declared chain's worker holds, sorted (empty for delayed_fire).
+
+    Empty for an unknown chain as well: its worker holds nothing.
+    """
+    if not chain_allowed_tools(chain):
+        return ()
+    held = set(chain_worker_tools(chain, tuple(tools)))
+    return tuple(sorted(held & PERMISSION_REQUEST_TOOLS))
+
+
+def chain_contract_issue(decision: PlannerDecision, intent: IntentTask) -> str | None:
+    """Why a declared-chain intent lists, or is granted, a tool outside its chain.
+
+    The planner parser stamps and checks the live path; this holds a decision built without the
+    parser (or replayed) to the same contract. A listed tool outside `chain_allowed_tools`
+    would be silently dropped at dispatch, and a grant mapped for it is unusable, so both are
+    rejected rather than trusted. None when the intent keeps to its chain.
+    """
+    if intent.xss_chain and intent.xss_chain not in CHAIN_TOOLS:
+        return (
+            f"unknown xss_chain {intent.xss_chain!r}; declare one of "
+            f"{', '.join(CHAIN_TOOLS)} or omit xss_chain"
+        )
+    allowed = chain_allowed_tools(intent.xss_chain)
+    if allowed is None:
+        return None
+    hint = (
+        " (a stored write is the http_send request xss_probe_plan returns; "
+        "xss_send_marker_post, xss_send_planned_post and xss_browser_probe_post are "
+        "reflected POST tools)"
+        if intent.xss_chain in STORED_CHAINS else ""
+    )
+    extra = sorted(set(intent.tools) - allowed)
+    if extra:
+        return (
+            f"intent tools {', '.join(extra)} are outside xss_chain {intent.xss_chain}; "
+            "the harness stamps a chain's tools, so list none" + hint
+        )
+    permitted = chain_permission_tools(intent.xss_chain, intent.tools)
+    for index, request in enumerate(decision.permission_requests):
+        tool = request.get("tool")
+        if intent.id in decision.permission_intents.get(index, ()) and tool not in permitted:
+            return (
+                f"permission request {index} ({tool}) is outside the tools of xss_chain "
+                f"{intent.xss_chain}; that chain's permission tools are {', '.join(permitted)}"
+                + hint
+            )
+    return None
 
 
 def xss_workflow_issue(
@@ -635,4 +770,10 @@ def xss_workflow_issue(
                 "XSS verification needs a mapped, queryless GET permission for the exact "
                 "target path with max_calls >= 2 (marker and probe)",
             )
+    # Last, so a chain's more specific reason above wins: a grant mapped to a declared chain
+    # and its intent tools must stay inside that chain (the planner parser's rule, BUG-32).
+    for original in decision.intents:
+        outside = chain_contract_issue(decision, original)
+        if outside is not None:
+            return original.id, "xss_workflow_plan", outside
     return None

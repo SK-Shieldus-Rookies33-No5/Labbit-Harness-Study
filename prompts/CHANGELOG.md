@@ -7,6 +7,18 @@
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
 
+## 2026-12-13 (Iter48 BUG-32) 저장형 POST 체인의 쓰기 도구와 `xss_send_planned_post` 구분
+
+근거: 실행 `bank-full-checklist-basalt-qwen4-c1-coverage-0acb0156`과 Orca 작업 `task_fef8f47739ca`. 15라운드 플래너가 `stored_post` 의도에 `xss_send_planned_post` POST 승인을 매핑해 `permission request 5 (xss_send_planned_post) is outside the tools of xss_chain stored_post`로 거부됐고, 20라운드 플래너는 체인 없이 `xss_send_planned_post`로 저장형 쓰기를 시키려 했다. 플래너 추론에는 "stored_post 체인 도구: ... xss_send_planned_post ..."라는 추측이 남아 있다. `xss_send_planned_post`는 마커를 반사한 같은 워커의 text/html POST 응답이 있어야 하는 반사형 전용 도구라 저장형 쓰기를 보낼 수 없다. 스크립트 시험(`tests/test_xss_stored_post_chain.py`)으로만 확인했고 실제 제공자 모델이 새 문장을 따르는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/xss_guidance.md` Stored POST | 저장형 쓰기는 `xss_probe_plan`(stored)이 돌려주는 `http_send` 요청이고, `xss_send_marker_post`·`xss_send_planned_post`·`xss_browser_probe_post`는 반사형 POST 도구라 저장형 체인 워커에 없으니 요청하지 말라는 항목, 저장형 체인 워커는 프로필에 있으면 `auth_context_handoff`를 받으므로 쓰기 전에 `ensure`할 계정을 지정하라는 문장 | 플래너가 체인 도구를 추측해 쓸 수 없는 승인을 요청했다 |
+| `prompts/worker/layers/xss.md` 저장형 POST | "승인된 POST 쓰기 1회"를 "계획의 `request_arguments`로 보내는 승인된 `http_send` POST 1회(`xss_send_planned_post`는 반사형 전용)"로 바꿨다 | 쓰기 도구를 명시한다 |
+| `xss_verify_stored_flow` CSRF 중단 안내(코드) | 대체 경로를 `기존 다단계 저장형 절차(xss_send_planned_post)`에서 `(xss_probe_plan stored 모드 → 승인된 http_send)`로 고쳤다 | 저장형에 쓸 수 없는 도구를 가리켰다 |
+| `stored_post` 체인 승인 거부 문구(코드) | `... is outside the tools of xss_chain X ...` 뒤에 `that chain's permission tools are http_request, http_send`처럼 그 체인이 받는 승인 도구 목록을 덧붙인다 | 재시도가 추측 없이 승인을 고치게 한다 |
+| 검토 반영(`gpt-6.2-astra` P2) `prompts/planner/xss_guidance.md`·`prompts/worker/layers/xss.md`·`xss_verify_stored_flow` CSRF 안내 | 저장형 체인별 쓰기를 나눠 적었다: `stored_post`는 `xss_probe_plan`(stored)의 `http_send`와 generic 관찰·검증, `stored_nickname_post`는 닉네임 JSON 필드로의 `http_send`와 `xss_browser_observe`·`xss_verify_stored`(`xss_probe_plan` 없음), `stored_get`은 운영자가 구성한 저장형 GET 쓰기만(`http_send` 요청 금지). CSRF 토큰 등 워커가 옮겨야 하는 값이 필요한 쓰기는 계획·재전송할 수 없으니 `REVIEW`로 남기라는 전제를 플래너·워커·CSRF 중단 안내에 되살렸다 | 첫 수정이 세 저장형 체인을 하나로 뭉뚱그리고 CSRF 전제를 대체 경로 안내에서 지웠다 |
+
 ## 2026-12-13 (Iter45) `ensure` 권한 매핑 안내와 비-`rows` SQLi 엔드포인트의 `sqlmap_sqli_scan` 경로
 
 근거: 실행 `bank-full-checklist-basalt-qwen4-c1-coverage-11023254`와 Orca 작업 `task_ee23b9d49319`. (1) 13라운드 `test2_context_publish`의 `ensure`가 `/api/users/me` 승인이 두 의도에 공유 매핑됐는데도 `PERMISSION_OTHER_INTENT`로 막혔다(공유 승인이 묶이지 않은 채 남아 다른 의도에 묶인 이전 승인에 가려진 코드 결함, 이번에 함께 고쳤다). 5라운드 `login_test2_retry`는 4라운드 로그인이 실제로 성공했는데 `account context already exists` 다음에 `acquire`·직접 신원 GET·`publish`를 섞었다. (2) `sqli_proof` 워커 4개가 `items`·`groups`·`relatedInquiries` 응답에서 `PROFILE_CONTRACT_MISMATCH`로 멈추고 `sqlmap_sqli_scan`을 부르지 않았다. 스크립트 시험(`tests/test_auth_ensure.py`, `tests/test_sqli_scope.py`)으로만 확인했고 실제 제공자 모델이 새 문장을 따르는지는 검증하지 않았다.
