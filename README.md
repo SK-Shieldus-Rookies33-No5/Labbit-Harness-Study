@@ -793,7 +793,7 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 |---|---|---|
-| `planner_prompt_mode` | `default`(기본)·`compact_schema` | 실험 검증이 읽어 `ObjectiveSpec`에 고정하고 `ExperimentConfig.objective_options()`로 `run_plan`과 `ui_jobs`(시작·복구)에 같은 값을 넘긴다. `compact_schema`이면 `planner.iterative.compact_system_prompt`가 `prompts/planner/iterative_system_compact.md`(2,078바이트, 기존 13,483바이트)와 `prompts/planner/compact/*.md` 조각으로 system 프롬프트를 만든다. 조각은 스펙(문맥 모드·`required_work`·`requirements`·`core_compat`)과 실행 프로필이 받는 도구로만 고르므로 실행 내내 같은 바이트다(접두 캐시·`cross_round_delta` 유지). 회차마다 바뀌는 상태는 사용자 입력에만 있다. 결정 스키마는 공백 없이 직렬화하고, `requirements`가 있으면 `requirement_ids`·`requirement_closures[].id`를 `U1..Un` enum으로 좁힌다(검증기도 같은 스키마를 쓴다). 켜진 실행은 `spec_shape_digest`에 묶인다 |
+| `planner_prompt_mode` | `default`(기본)·`compact_schema` | 실험 검증이 읽어 `ObjectiveSpec`에 고정하고 `ExperimentConfig.objective_options()`로 `run_plan`과 `ui_jobs`(시작·복구)에 같은 값을 넘긴다. `compact_schema`이면 `planner.iterative.compact_system_prompt`가 `prompts/planner/iterative_system_compact.md`(2,235바이트, 기존 13,483바이트)와 `prompts/planner/compact/*.md` 조각으로 system 프롬프트를 만든다. 조각은 스펙(문맥 모드·`required_work`·`requirements`·`core_compat`)과 실행 프로필이 받는 도구로만 고르므로 실행 내내 같은 바이트다(접두 캐시·`cross_round_delta` 유지). 회차마다 바뀌는 상태는 사용자 입력에만 있다. 결정 스키마는 공백 없이 직렬화하고, `requirements`가 있으면 `requirement_ids`·`requirement_closures[].id`를 `U1..Un` enum으로 좁힌다(검증기도 같은 스키마를 쓴다). 켜진 실행은 `spec_shape_digest`에 묶인다 |
 
 ### 커버리지 정산 계약 (1a단계)
 

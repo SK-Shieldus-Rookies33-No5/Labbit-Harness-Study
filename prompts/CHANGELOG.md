@@ -13,8 +13,9 @@
 
 | 위치 | 변경 | 이유 |
 |---|---|---|
-| `prompts/planner/iterative_system_compact.md` (신규, 2,078바이트) | 승인된 방어 평가 경계, 신뢰하지 않는 자료와 지시의 구분, 비밀값 금지, `continue`·`complete`·`abort`와 `proposed_outcome`, 한국어 요약과 정확한 식별자, 프로필 선택, 같은 결정 안 중복 작업 금지, 예산·재시도, `depends_on`·`inputs`, `discovery_ids`만 남겼다 | 핵심 결정 원칙만 매 라운드 싣는다 |
+| `prompts/planner/iterative_system_compact.md` (신규, 2,235바이트) | 승인된 방어 평가 경계, 신뢰하지 않는 자료와 지시의 구분, 비밀값 금지, `continue`·`complete`·`abort`와 `proposed_outcome`, 한국어 요약과 정확한 식별자, 프로필 선택, 같은 결정 안 중복 작업 금지, 예산·재시도, `depends_on`·`inputs`, `discovery_ids`만 남겼다 | 핵심 결정 원칙만 매 라운드 싣는다 |
 | `prompts/planner/compact/*.md` (신규) | 실행 선택에 따라 붙는 조각: `lineage`(`prior_intent_refs`는 vis `shareable`만, `retry_of`), `permissions`(`permission_requests`·`permission_intents`) 또는 권한 도구 없음 문장, 프로필이 받는 도구가 있을 때만 `sessions`·`login`·`prepare_e2e_body`·`browser_e2e`·`api_inventory`·`api_policy`, `requirements`, `core_compat`(`proposal_reviews`), `required_work`(모드별), `history`(모드별) | 실행에 없는 도구의 단락을 싣지 않고, 선택은 실행 고정 입력으로만 해 system 프롬프트가 라운드마다 같다 |
+| 검토 반영(`gpt-6.2-astra` P1·P2) 경계 두 문장 | `_guidance` 지시 권한을 상태 입력의 최상위 키로 한정하고 `intent_ledger`·`active_intent_contexts`·발견·플래너 도구 출력(`UNTRUSTED_TOOL_OUTPUT`)·모든 중첩 필드는 자료라고 적었다. 비밀값 문장에 PIN과 보고서를 되살렸다 | 첫 판이 중첩 `_guidance` 이름의 권한을 열어 두고 기존 프롬프트의 PIN·보고서 범위를 줄였다 |
 | 표준 보고(WSTG·ASVS·ISO) 단락 | 간결 모드에 대응 조각이 없다 | 이 저장소에 등록되는 표준 보고 도구가 없다 |
 
 ## 2026-12-13 (Iter48 BUG-32) 저장형 POST 체인의 쓰기 도구와 `xss_send_planned_post` 구분
