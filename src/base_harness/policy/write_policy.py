@@ -1113,6 +1113,34 @@ class WritePolicyLedger:
                 return None  # burned: a key hit with another request
             return ticket.entry
 
+    def holds_ticket(
+        self, worker_run_id: str, call_id: str, method: str, url: str,
+    ) -> bool:
+        """Whether this key has a live, unredeemed ticket for this method and canonical URL.
+
+        Read-only: it neither charges, redeems nor burns the ticket. The observed-route POST
+        gate asks it to recognise a call the write policy already screened and charged."""
+        if (
+            not isinstance(worker_run_id, str) or not worker_run_id
+            or not isinstance(call_id, str) or not call_id
+            or not isinstance(method, str) or not isinstance(url, str)
+        ):
+            return False
+        try:
+            canonical = canonical_write_url(url)
+        except ValueError:
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            ticket = self._tickets.get((worker_run_id, call_id))
+            return (
+                ticket is not None
+                and ticket.expires_at > self._clock()
+                and ticket.method == method.upper()
+                and ticket.url == canonical
+            )
+
     def release(self, worker_run_id: str, call_id: str) -> bool:
         """Drop the call's unredeemed ticket (the call is over, or it never reached a send).
         The spend stays charged (I2). True when a ticket was dropped."""

@@ -30,6 +30,20 @@ ROOT = (
 # Kept as `_ID`: ui_jobs reads `worker_profiles._ID` directly.
 _ID = WORKER_PROFILE_ID_RE
 
+# BOLA pin/seed tools that succeed only inside the stage the planner harness opened and
+# stamped onto one candidate-bound intent (planning `_DISCOVERY_STAGE_TOOLS` and
+# `_LIST_COLLECTION_TOOLS`). Outside it every call ends `stage_not_open` or
+# `candidate_not_selected`, so a profile-derived tool set never offers them; a stamped set
+# (non-empty requested tools) still does. Their own host checks are unchanged.
+STAGE_STAMPED_TOOLS = frozenset({
+    "bola_pin_account_list",
+    "bola_seed_account_list",
+    "bola_seed_account_detail",
+    "bola_seed_account_transactions",
+    "bola_seed_inquiry_list",
+    "bola_pin_inquiry_family",
+})
+
 
 @dataclass(frozen=True, slots=True)
 class SelectionCard:
@@ -81,16 +95,18 @@ class WorkerProfileDefinition:
 
         Empty `requested_tools` (the planner path: the planner never selects tools) derives
         the profile's `allowed_tools` intersected with the registry, in profile order; an
-        unrestricted profile gets every available name. Non-empty `requested_tools` (harness-
-        stamped narrowing, or direct callers) is intersected with both.
+        unrestricted profile gets every available name. Either derived set leaves out
+        `STAGE_STAMPED_TOOLS`. Non-empty `requested_tools` (harness-stamped narrowing, or
+        direct callers) is intersected with both.
         """
         available_names = tuple(available)
         available_set = set(available_names)
         if requested_tools:
             return tuple(name for name in self.tools_for(requested_tools) if name in available_set)
-        if self.allowed_tools is None:
-            return available_names
-        return tuple(name for name in self.allowed_tools if name in available_set)
+        derived = available_names if self.allowed_tools is None else tuple(
+            name for name in self.allowed_tools if name in available_set
+        )
+        return tuple(name for name in derived if name not in STAGE_STAMPED_TOOLS)
 
 
 @dataclass(frozen=True, slots=True)

@@ -232,6 +232,16 @@ def _xss_reference_login_tool(spec: ToolSpec | None) -> ToolSpec | None:
     )
 
 
+def _observed_post_policy_writer(intent: IntentTask) -> bool:
+    """Whether this intent's write-policy-charged POSTs may reach observed BOLA POST routes.
+
+    A route is guarded once any worker's ordinary POST to it is observed. A BOLA worker (the
+    bola_idor profile, or any intent bound to a BOLA candidate) still needs an exact
+    operator-reviewed grant there, so it cannot replay the source as a cross-account write.
+    Every other worker keeps the write policy's own deny, budget, body and account checks."""
+    return intent.profile_id != "bola_idor" and not intent.bola_candidate_id
+
+
 def _task_tooling(
     snapshot: CapabilitySnapshot,
     profile: WorkerProfileDefinition,
@@ -548,6 +558,7 @@ class _LoopIntentWorker:
         source_pin_callback: Callable[[str, str, str], None] | None = None,
         observed_post_registry: ObservedPostRegistry | None = None,
         observed_post_gate: BolaPostGate | None = None,
+        observed_post_write_admission: Callable[[str, str, str, str], bool] | None = None,
         bola_list_registry: BolaListReceiptRegistry | None = None,
         bola_family_registry: BolaFamilyReceiptRegistry | None = None,
         bola_discovery_registry: AccountDiscoverySeedRegistry | None = None,
@@ -615,6 +626,9 @@ class _LoopIntentWorker:
         self._source_pin_callback = source_pin_callback
         self._observed_post_registry = observed_post_registry
         self._observed_post_gate = observed_post_gate
+        # (worker_run_id, call_id, method, url) -> the run's write-policy ledger holds this
+        # call's ticket. None (no write policy) keeps every observed POST route exact-grant only.
+        self._observed_post_write_admission = observed_post_write_admission
         self._bola_list_registry = bola_list_registry
         self._bola_family_registry = bola_family_registry
         self._bola_discovery_registry = bola_discovery_registry
@@ -808,6 +822,18 @@ class _LoopIntentWorker:
                     self._observed_post_registry.bind_selected_candidate(
                         worker_run_id, intent.bola_candidate_id
                     )
+                if (
+                    self._observed_post_gate is not None
+                    and self._observed_post_write_admission is not None
+                    and _observed_post_policy_writer(intent)
+                ):
+                    admission = self._observed_post_write_admission
+                    self._observed_post_gate.bind_policy_writer(
+                        worker_run_id,
+                        lambda call_id, method, url: admission(
+                            worker_run_id, call_id, method, url
+                        ),
+                    )
                 known_secrets = _WorkerSecrets(
                     self._store,
                     worker_run_id,
@@ -944,6 +970,8 @@ class _LoopIntentWorker:
                 self._bola_list_registry.clear_selected_candidate(worker_run_id)
             if self._observed_post_registry is not None:
                 self._observed_post_registry.clear_selected_candidate(worker_run_id)
+            if self._observed_post_gate is not None:
+                self._observed_post_gate.release_policy_writer(worker_run_id)
             self._store.discard(worker_run_id)
 
         if intent.inputs:
@@ -995,7 +1023,7 @@ class _LoopIntentWorker:
         if self._observed_post_gate is not None:
             for candidate in summary.discovered_bola_candidates:
                 if candidate.method == "POST" and candidate.source_kind == "observed_post":
-                    self._observed_post_gate.guard_url(candidate.url)
+                    self._observed_post_gate.guard_observed_url(candidate.url)
         return WorkerExecutionArtifact(
             intent_id=intent.id,
             worker_run_id=worker_run_id,

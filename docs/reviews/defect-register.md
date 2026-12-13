@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-13 21:49 KST (UTC+09:00)
+수정 일시: 2026-12-13 23:40 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2595,6 +2595,16 @@ Linux, Python 3.12.14, pytest 9.2.0에서 신규 편집 테스트는 수정 전 
 후속 커밋에서 작업 서버(`UiJobService._prepare_run`)가 만드는 `Harness`에 `frontier_coverage_gate`, `passive_http_verify`, `auth_token_tamper`를 `run-plan`과 같은 값으로 넘긴다. 이전에는 실험 파일에 선언해도 UI 시작·복구 실행에 플래너 게이트와 두 검증 도구가 빠졌다. 두 검증 도구의 산출물 폴더는 `Harness`가 실행 폴더 아래에 정하므로 별도 인자는 없다. 새 회귀 테스트는 실제 시작 API로 실행한 뒤 같은 실행의 `experiment.effective.json`으로 복구 재구성(`_rebuild_for_recovery`)을 거쳐, 두 경로의 전달 인자와 생성된 `Harness` 보유값이 실험 파일을 읽은 값과 같은지 확인한다(선언·미선언 대조). 또 `run_plan.py`와 `ui_jobs.py`의 `Harness(...)`·`PolicyConfig(...)` 키워드를 AST로 비교해, CLI 키워드는 UI가 전달하거나 사유가 적힌 미지원 목록(CLI 전용 플래그, `contract_checks_unsupported`, `checklist_pdf_unsupported`, 정책의 `write_policy_unsupported`)에 있어야 한다. `write_policy` 거부는 바꾸지 않았다.
 
 같은 환경에서 신규 테스트 3건은 `ui_jobs.py` 수정 전 실패, 수정 후 통과했다. `.venv/bin/python -m pytest -o addopts='' -q tests/test_ui_jobs*.py tests/test_run_plan*.py tests/test_server*.py tests/test_ui_job_edit_guards.py tests/test_oracle_ui_jobs.py tests/test_ui_recovery.py tests/test_enh06_recovery.py`는 169건 통과, 1건 건너뜀, 1건 실패(위와 같은 `checklist_pdf_invalid_path`)였다. Ruff는 테스트 파일에서 통과했고 `ui_jobs.py`의 E501 26건은 수정 전과 같으며 변경 줄에는 없다. 스크립트 모델로 확인했으며 실제 제공자 호출과, 검증 도구가 대상에 실제 요청을 보내는 실행은 검증하지 않았다.
+
+### 12월 13일 — Iter57a · 관찰된 POST 경로가 `write_policy.allow` 쓰기를 막고, 단계 전용 BOLA 도구가 일반 워커에 노출됨
+
+실행 `3d8b3180`(R37–R39)·`ac1ed2ac`(R19)에서 `write_policy.allow` 경로(`/api/inquiries`, `/api/document-center/consultations`)로 보낸 `http_send` POST가 `BOLA_POST_EXACT_GRANT_REQUIRED`로 끝났다. 원인: 어느 워커든 식별자가 든 POST가 성공하면 `app_summary`가 `observed_post` 후보를 만들고, `app_worker`가 그 URL을 실행 전체의 `BolaPostGate`에 `guard_url`로 영구 등록했다. 이후 그 경로의 POST는 워커의 프로필과 상관없이 정확 승인(`ExactPostGrant`)을 요구했다. 정책 가드는 이미 W1–W9 검사를 통과시키고 쓰기 예산 1건을 차감한 뒤였으므로, 요청은 보내지 않고 예산만 소모했다(수정 전 재현: `approval_ref=WRITE-POLICY-0`, 전송 0건, 차감 1건).
+
+수정: 관찰로 생긴 경로는 `guard_observed_url`로 따로 등록한다. 사례 경로(생성자·`guard_url`)는 지금처럼 항상 정확 승인을 요구한다. `app_worker`는 BOLA가 아닌 intent(`bola_idor` 프로필이 아니고 `bola_candidate_id`도 없는 경우)의 워커만 `bind_policy_writer`로 등록하고, 워커가 끝나면 해제한다. 관찰된 경로에서 승인이 없는 호출은 실행의 `WritePolicyLedger.holds_ticket`이 같은 워커·호출·메서드·정규화 URL의 유효한 티켓을 확인한 경우에만 통과한다. 이 조회는 티켓을 소비하지 않는다. 통과한 호출은 `_used`에 기록되고, 프록시는 같은 준비 요청 다이제스트를 한 번만 받아들인다. BOLA 워커, 사례 경로, 티켓이 없는 호출, 정책이 거부한 쓰기(본문·거부 목록·`allow` 밖 경로)는 그대로 거부된다. 대화형 `http_send` 승인만 있고 쓰기 정책 티켓이 없는 POST(W7 계정이 아닌 문맥 등)도 계속 정확 승인을 요구한다.
+
+실행 `35442604`(R17)·`ac1ed2ac`(R7)에서는 교차 계정 GET 200을 본 일반 `bola_idor` 워커가 `bola_seed_inquiry_list`·`bola_pin_account_list` 등을 호출해 `stage_not_open`·`candidate_not_selected`로 끝났다. 원인: 플래너는 도구를 고르지 않으므로(`tools: []`) 워커 도구가 프로필 전체에서 파생되었다. 플래너가 연 단계에서 후보 intent에 찍어 줄 때만 성공하는 핀·시드 도구 6개도 함께 노출되었다. 이제 `WorkerProfileDefinition.resolve_tools`는 파생 집합에서 `STAGE_STAMPED_TOOLS`를 뺀다. 하네스가 찍은 단계 집합(`_DISCOVERY_STAGE_TOOLS`, `_LIST_COLLECTION_TOOLS`)에는 그대로 남는다. 일반 워커는 `bola_verify_case`를 그대로 받으므로 시드 영수증 없이 읽기 사례를 검증할 수 있다. 단계 검토·후보 선택·이중 주체 검사 자체는 바꾸지 않았다.
+
+Linux, Python 3.12.14, pytest 9.2.0에서 신규 `tests/test_bola_post_gate_write_policy.py`(9건)와 `tests/test_bola_stage_tool_scope.py`(4건)가 통과했다. 신규 기호에 의존하므로 수정 전 트리에서는 수집 단계에서 실패하며, 같은 시나리오를 수정 전 코드에서 스크립트로 재현했다. BOLA·쓰기 정책·프로필·플래너·앱 관련 36개 파일, 1077건 중 2건이 실패했다(`test_bola_route_ownership.py::test_completed_stage_without_receipt_does_not_reissue_or_widen_access`, `test_intent_lineage_live_host.py::test_worker_acquires_reference_login_by_planner_alias_without_username`). 두 건은 수정 전 트리에서도 같은 이유로 실패한다. 변경 파일은 Ruff 0.17.5 검사를 통과했다. 스크립트 모델과 모의 전송으로만 확인했으며, 실제 프록시를 거친 `bank.ctype.cloud` 실행과 실제 제공자 호출은 검증하지 않았다.
 
 ## 나중에 고칠 항목
 

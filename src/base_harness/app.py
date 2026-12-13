@@ -3480,6 +3480,11 @@ class Harness:
             worker_profile_models=bound_profile_models,
             observed_post_registry=run_post_registry,
             observed_post_gate=run_post_gate,
+            # A non-BOLA worker's POST the write policy already screened and charged is not
+            # refused just because another worker's POST to that route was observed first.
+            observed_post_write_admission=(
+                run_write_ledger.holds_ticket if run_write_ledger is not None else None
+            ),
             bola_list_registry=run_list_registry,
             bola_family_registry=run_family_registry,
             bola_discovery_registry=combined_discovery_registry,

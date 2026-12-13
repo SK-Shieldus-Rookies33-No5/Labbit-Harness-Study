@@ -166,6 +166,12 @@ class BolaPostGate:
     ) -> None:
         self._urls = frozenset(guarded_urls)
         self._routes = frozenset(_route_key(url) for url in self._urls)
+        # Case routes (constructor, `guard_url`) always need an exact grant. A route only
+        # guarded because a worker's ordinary POST was observed (`guard_observed_url`) also
+        # admits a non-BOLA worker's call that the run's write policy already charged.
+        self._strict_routes = self._routes
+        self._policy_writers: dict[str, Callable[[str, str, str], bool]] = {}
+        self._policy_passes: dict[tuple[str, str], str] = {}
         self._lock = Lock()
         self._grants: dict[tuple[str, str], ExactPostGrant] = {}
         self._issued_at: dict[tuple[str, str], str] = {}
@@ -225,6 +231,73 @@ class BolaPostGate:
         with self._lock:
             self._urls = self._urls | {url}
             self._routes = self._routes | {_route_key(url)}
+            self._strict_routes = self._strict_routes | {_route_key(url)}
+
+    def guard_observed_url(self, url: str) -> None:
+        """Guard a route seen in a worker's ordinary successful POST (an observed_post lead).
+
+        Grants can target it like any guarded URL. Unlike a case route, a call without a
+        grant still passes when the sending worker is bound with `bind_policy_writer` and
+        its admission callback confirms the run's write policy charged this exact call."""
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            raise ValueError("invalid observed POST URL")
+        with self._lock:
+            self._urls = self._urls | {url}
+            self._routes = self._routes | {_route_key(url)}
+
+    def bind_policy_writer(
+        self, worker_run_id: str, admitted: Callable[[str, str, str], bool],
+    ) -> None:
+        """Let one non-BOLA worker send write-policy-charged POSTs to observed routes.
+
+        `admitted(call_id, method, url)` must be True only for a call the run's write-policy
+        ledger reserved for this worker; it is asked once per tool-channel call."""
+        if not worker_run_id or not callable(admitted):
+            raise ValueError("policy writer needs a worker and an admission callback")
+        with self._lock:
+            self._policy_writers[worker_run_id] = admitted
+
+    def release_policy_writer(self, worker_run_id: str) -> None:
+        with self._lock:
+            self._policy_writers.pop(worker_run_id, None)
+            for key in [key for key in self._policy_passes if key[0] == worker_run_id]:
+                del self._policy_passes[key]
+
+    def _policy_write_pass(
+        self, channel: str, key: tuple[str, str], method: str, url: str, digest: str,
+    ) -> bool:
+        """An observed-only route admits a write-policy-charged call of a bound worker.
+
+        The tool channel asks the worker's admission callback and remembers the prepared
+        digest; the proxy channel then admits only that same request, once. A call that
+        already holds or used an exact grant never takes this path."""
+        route = _route_key(url)
+        with self._lock:
+            if route in self._strict_routes or key in self._grants:
+                return False
+            if channel == "proxy":
+                if self._policy_passes.get(key) != digest:
+                    return False
+                del self._policy_passes[key]
+                return True
+            if key in self._used:
+                return False
+            admitted = self._policy_writers.get(key[0])
+        if admitted is None:
+            return False
+        try:
+            allowed = admitted(key[1], method.upper(), url) is True
+        except Exception:
+            allowed = False
+        if not allowed:
+            return False
+        with self._lock:
+            if key in self._grants or key in self._used:
+                return False
+            self._used.add(key)
+            self._policy_passes[key] = digest
+        return True
 
     def grant_cross_pair(
         self, cross: ExactPostGrant, restore: ExactPostGrant
@@ -267,6 +340,8 @@ class BolaPostGate:
             return False
         digest = prepared_request_digest(method, url, header_pairs, body)
         audit: tuple[ExactPostGrant, tuple[str, str, str], tuple[str, str]] | None = None
+        if self._policy_write_pass(channel, key, method, url, digest):
+            return True
         with self._lock:
             missing = key not in self._grants
         if missing and channel == "tool" and self._source_grant_reviewer is not None:
