@@ -907,6 +907,10 @@ class ExplorationEngine:
         # first message then carries the whole restored state).
         pi_export = None
         if constraints.context_mode == CONTEXT_MODE_PI_COMPACTION:
+            # Round numbers alone cannot distinguish a prior run under the same ID.
+            planner_reset = getattr(self._planner, "pi_transcript_reset", None)
+            if callable(planner_reset):
+                planner_reset(effective_run_id)
             planner_export = getattr(self._planner, "pi_transcript_export", None)
             planner_restore = getattr(self._planner, "pi_transcript_restore", None)
             if callable(planner_export):

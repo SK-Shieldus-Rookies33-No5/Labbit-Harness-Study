@@ -221,6 +221,7 @@ LOOP_CLASSES: Mapping[str, str] = {
     # Iter53: the planner's pi_compaction conversation is its own participant (`pi_transcript`);
     # these are its export and restore callables.
     "pi_export": "-",
+    "planner_reset": "-",
     "planner_export": "-",
     "planner_restore": "-",
 }

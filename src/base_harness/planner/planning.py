@@ -1012,6 +1012,10 @@ class Planner:
         """The pi_compaction conversations of this planner (Iter53)."""
         return self._pi_transcripts
 
+    def pi_transcript_reset(self, run_id: str) -> None:
+        """Drop any previous run's transcript, including pending decisions."""
+        self._pi_transcripts.reset(run_id)
+
     def pi_transcript_export(self, run_id: str) -> dict[str, Any] | None:
         """The run's pi_compaction conversation for a round checkpoint (None: none kept)."""
         return self._pi_transcripts.export(run_id)

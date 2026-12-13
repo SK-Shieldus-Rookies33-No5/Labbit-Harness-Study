@@ -725,7 +725,8 @@ class Withholding:
     """What a planner request built from the current state must not show (Iter43 rule D).
 
     `needles` are rule D's needles (the shown text and note of every unreleased record), `ids`
-    the discovery IDs of those records. A message of the conversation was built from an
+    the discovery IDs of those records. Include the source identifiers in the match, since a
+    summary can quote them independently of their discovery row. A message was built from an
     earlier state, so it may still carry a record withdrawn since (or withheld by a resume):
     every message is scrubbed with the current withholding whenever it is sent. A discovery
     row naming a withheld ID is withheld whole, so its source metadata goes with it.
@@ -756,8 +757,13 @@ class Withholding:
             record for summary in state.summaries for record in summary.discoveries
             if record.discovery_id not in withheld_ids
         ]
+        sources = {
+            source for record in withheld for source in (
+                record.source_intent_id, record.source_worker_run_id, record.source_call_id
+            ) if source
+        }
         return cls(
-            needles=frozenset(release_needles(withheld)),
+            needles=frozenset(sources.union(release_needles(withheld))),
             ids=frozenset(i for i in withheld_ids if i),
             released=frozenset(
                 {*release_needles(shown), *(r.discovery_id for r in shown if r.discovery_id)}
@@ -777,10 +783,8 @@ def _unescaped(text: str) -> str:
         return text
     decoded = _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
     decoded = _SIMPLE_ESCAPE.sub(lambda m: _SIMPLE_ESCAPES.get(m.group(1), m.group(1)), decoded)
-    try:  # join escaped surrogate pairs
-        return decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
-    except UnicodeDecodeError:
-        return decoded
+    # Join valid pairs even if an unrelated escape is a lone surrogate.
+    return decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
 
 
 def _hits(text: str, terms: frozenset[str]) -> bool:
@@ -809,7 +813,10 @@ class _KeyWithheld(Exception):
 
 
 def _withheld_row(value: Any, ids: frozenset[str]) -> bool:
-    return isinstance(value, dict) and value.get("discovery_id") in ids
+    if not ids or not isinstance(value, dict) or "discovery_id" not in value:
+        return False
+    identifier = value["discovery_id"]
+    return not isinstance(identifier, str) or _hits(identifier, ids)
 
 
 def _scrub_value(value: Any, withholding: Withholding) -> Any:
@@ -842,12 +849,20 @@ def _carries(value: Any, withholding: Withholding) -> bool:
     return False
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # A normal JSON decode discards earlier values, but replay sends the original bytes.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise _KeyWithheld
+    return obj
+
+
 def _parsed_json(content: str) -> Any:
     """The JSON object or array of `content` (an outer code fence removed), else None."""
     match = _FENCE.match(content)
     for text in (content, match.group("body")) if match else (content,):
         try:
-            value = json.loads(text)
+            value = json.loads(text, object_pairs_hook=_unique_object)
         except (ValueError, RecursionError):
             continue
         if isinstance(value, (dict, list)):
@@ -874,10 +889,13 @@ def scrub_text(
     terms = withholding.terms
     if not terms:
         return content
-    value = _parsed_json(content)
+    try:
+        value = _parsed_json(content)
+    except _KeyWithheld:
+        return WITHHELD_TEXT
     if value is not None:
         if not _carries(value, withholding):
-            return content
+            return WITHHELD_TEXT if _hits(content, terms) else content
         try:
             scrubbed = _json(_scrub_value(value, withholding))
         except (_KeyWithheld, RecursionError):
@@ -1276,7 +1294,8 @@ MAX_RUNS = 8
 @dataclass(slots=True)
 class _RunSlot:
     state: PiTranscriptState = field(default_factory=PiTranscriptState)
-    epoch: int = 0
+    # A replaced or evicted slot must never reuse a still-running round's identity.
+    epoch: object = field(default_factory=object)
 
 
 class PiRound:
@@ -1288,7 +1307,7 @@ class PiRound:
     """
 
     def __init__(
-        self, owner: PlannerPiTranscripts, run_id: str, epoch: int, draft: RoundDraft,
+        self, owner: PlannerPiTranscripts, run_id: str, epoch: object, draft: RoundDraft,
         messages: list[Message], summary_requests: int = 0,
     ) -> None:
         self._owner = owner
@@ -1323,9 +1342,9 @@ class PlannerPiTranscripts:
         self._lock = threading.Lock()
         self._runs: dict[str, _RunSlot] = {}  # least recently planned first
 
-    def _current(self, run_id: str, epoch: int) -> _RunSlot | None:
+    def _current(self, run_id: str, epoch: object) -> _RunSlot | None:
         slot = self._runs.get(run_id)
-        return slot if slot is not None and slot.epoch == epoch else None
+        return slot if slot is not None and slot.epoch is epoch else None
 
     def _slot(self, run_id: str) -> _RunSlot:
         slot = self._runs.pop(run_id, None) or _RunSlot()
@@ -1340,13 +1359,18 @@ class PlannerPiTranscripts:
             slot = self._runs.get(run_id)
             return None if slot is None else slot.state.to_dict()
 
+    def reset(self, run_id: str) -> None:
+        """Forget an unrelated run before the first checkpoint or a restore attempt."""
+        with self._lock:
+            self._runs.pop(run_id, None)
+
     def restore(self, run_id: str, data: Mapping[str, Any]) -> None:
         """Replace the run's state with a checkpointed one (ValueError when invalid)."""
         state = PiTranscriptState.from_dict(data)
         with self._lock:
             slot = self._slot(run_id)
             slot.state = state
-            slot.epoch += 1
+            slot.epoch = object()
 
     def state(self, run_id: str) -> PiTranscriptState | None:
         """The live state (tests and diagnostics)."""
@@ -1394,7 +1418,7 @@ class PlannerPiTranscripts:
                 # A new run under a reused run ID (or a conversation of another run): start
                 # again, so no earlier history is sent.
                 slot.state = PiTranscriptState()
-            slot.epoch += 1
+            slot.epoch = object()
             epoch = slot.epoch
             state = slot.state
             state.settle(decisions)

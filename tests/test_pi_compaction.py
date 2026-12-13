@@ -620,7 +620,10 @@ def test_rule_d_withholds_a_sent_text_from_every_later_request(monkeypatch) -> N
 
 
 @pytest.mark.skipif(not private_files.platform_supported(), reason="private store")
-def test_checkpoint_saves_and_a_resume_restores_the_conversation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("transcript", ["valid", "missing", "invalid"])
+def test_checkpoint_saves_and_a_resume_restores_the_conversation(
+    tmp_path: Path, transcript: str,
+) -> None:
     from test_enh06_checkpoint_contract import _writer
 
     from base_harness.run_checkpoint import CheckpointSupport
@@ -658,9 +661,19 @@ def test_checkpoint_saves_and_a_resume_restores_the_conversation(tmp_path: Path)
     assert [e.round_index for e in restored.entries] == [1, 1]  # round 1 committed
     assert restored.pending is not None and restored.pending.draft.round_index == 2
 
+    if transcript == "missing":
+        del states[checkpoint.PI_TRANSCRIPT]
+    elif transcript == "invalid":
+        states[checkpoint.PI_TRANSCRIPT].collections["state"] = []
     plan = checkpoint.ResumePlan("run", 2, 3, states)
     resumed_model = PiModel([go(3), go(4)])
     resumed_planner = Planner(resumed_model, ToolRegistry())
+    # An unrelated run may already occupy this ID and have the same round numbers.
+    stale = PiTranscriptState(entries=[
+        pc.TranscriptEntry("user", '{"old":"PRIVATE-PRIOR-RUN"}', 1),
+        pc.TranscriptEntry("assistant", "{}", 1),
+    ])
+    resumed_planner.pi_transcript_restore("run", stale.to_dict())
     store = TransactionStore()
     store.register_run_secrets("run")
     engine = ExplorationEngine(resumed_planner, FakeWorker())
@@ -669,8 +682,11 @@ def test_checkpoint_saves_and_a_resume_restores_the_conversation(tmp_path: Path)
         mark_resumed=lambda: store.mark_run_secret_coverage_incomplete("run", CoverageGap.RESUMED),
     )
     engine.run(objective, run_id="run", resume=plan)
-    # The resumed round 3 reads the same conversation the live run sent in round 3.
-    assert resumed_model.calls[0] == live_third
+    if transcript == "valid":
+        assert resumed_model.calls[0] == live_third
+    else:
+        assert len(resumed_model.calls[0]) == 2
+        assert all("PRIVATE-PRIOR-RUN" not in m.content for m in resumed_model.calls[0])
 
 
 def test_a_store_without_the_participant_still_restores_and_legacy_compat_is_unchanged() -> None:
@@ -880,7 +896,7 @@ def test_a_withdrawn_or_restored_discovery_never_replays_and_returns_when_releas
     decision = planner.decide(objective, state)
     state = replace(state, round_index=1, decisions=(decision,),
                     summaries=(_summary_of(decision.intents[0], 1, discoveries=(record,)),))
-    planner.decide(objective, state)
+    second = planner.decide(objective, state)
     shown = model.calls[1][-1].content
     assert "disc-7f3a" in shown and "call-source-91" in shown  # paired: released is shown
 
@@ -889,14 +905,15 @@ def test_a_withdrawn_or_restored_discovery_never_replays_and_returns_when_releas
     resumed_model = PiModel([go(3), go(4)])
     resumed = Planner(resumed_model, ToolRegistry())
     resumed.pi_transcript_restore("r", json.loads(json.dumps(exported)))
-    state = replace(state, round_index=2, decisions=(*state.decisions, decision),
+    state = replace(state, round_index=2, decisions=(*state.decisions, second),
                     discovery_release=DiscoveryReleaseState(suspended=True))
-    resumed.decide(objective, state)
+    third = resumed.decide(objective, state)
+    assert len(resumed_model.calls[0]) == 6  # both earlier turns were actually replayed
     sent = json.dumps([m.content for m in resumed_model.calls[0]])
     for text in ("disc-7f3a", "hidden-admin-path", "call-source-91"):
         assert text not in sent
     # Released again: the row is sent again, since the copy the conversation holds is withheld.
-    state = replace(state, round_index=3, decisions=(*state.decisions, decision),
+    state = replace(state, round_index=3, decisions=(*state.decisions, third),
                     discovery_release=open_release)
     resumed.decide(objective, state)
     update = json.loads(resumed_model.calls[1][-1].content)
@@ -912,6 +929,30 @@ def test_a_discovery_row_is_withheld_whole_with_its_source_metadata() -> None:
     assert out == {"discoveries": ["[withheld]", {"discovery_id": "disc-2"}],
                    "unfollowed_discovery_ids": ["[withheld]", "disc-2"]}
     assert pc.scrub_text(content, pc.Withholding(ids=frozenset({"disc-9"}))) == content
+
+
+@pytest.mark.parametrize("identifier", ["disc%2D1", r"disc\u002d1", ["disc-1"]])
+def test_noncanonical_discovery_row_never_leaves_source_metadata(identifier) -> None:
+    content = json.dumps({"discovery_id": identifier, "source_call_id": "private-source"})
+    assert "private-source" not in pc.scrub_text(content, pc.Withholding(ids=frozenset({"disc-1"})))
+    assert pc.scrub_text(content, pc.Withholding()) == content
+
+
+def test_summary_cannot_replay_a_withdrawn_source_on_a_separate_line() -> None:
+    from base_harness.types import Discovery, DiscoveryReleaseState
+
+    record = Discovery("disc-1", "url", "private-value", "intent-17", "worker-23", "call-19")
+    planner = Planner(PiModel([go(1)]), ToolRegistry())
+    decision = planner.decide(spec(), ExplorationState(run_id="r"))
+    summary = _summary_of(decision.intents[0], 1, discoveries=(record,))
+    state = ExplorationState(run_id="r", summaries=(summary,),
+                             discovery_release=DiscoveryReleaseState(suspended=True))
+    text = "disc-1\nsource: call-19\nworker-23\nintent-17\nkeep"
+    transcript = PiTranscriptState(summary=text)
+    assert transcript.summary_text(pc.Withholding.from_state(state)) == (
+        "[withheld]\n[withheld]\n[withheld]\n[withheld]\nkeep"
+    )
+    assert transcript.summary_text() == text
 
 
 # (2) fenced or unicode-escaped records are withheld (fail closed).
@@ -932,6 +973,15 @@ def test_fenced_or_escaped_records_are_withheld() -> None:
         assert pc.scrub_text(text, pc.Withholding()) == text
     clean = '```json\n{"summary": "fine"}\n```'
     assert pc.scrub_text(clean, withholding) == clean
+    escaped = r"bad \ud800, private \ud83d\ude00"
+    assert pc.scrub_text(escaped, {"😀"}, structured=False) == "[withheld]"
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_shadowed_json_property_is_not_replayed_verbatim(structured: bool) -> None:
+    content = '```json\n' + r'{"note":"\u0050RIVATE","note":"ok"}' + '\n```'
+    assert pc.scrub_text(content, {"PRIVATE"}, structured=structured) == "[withheld]"
+    assert pc.scrub_text(content, set(), structured=structured) == content
 
 
 # (3) a fresh run under a reused run ID gets no earlier history.
@@ -947,6 +997,26 @@ def test_a_fresh_run_reusing_a_run_id_starts_a_new_conversation() -> None:
     stale = PiTranscriptState(entries=[pc.TranscriptEntry("user", "{}", 5),
                                        pc.TranscriptEntry("assistant", "{}", 5)])
     assert not pc._belongs(stale, (replace(go_decision(), round_index=1),))
+
+
+def test_evicted_round_cannot_attach_late_reply_to_reused_id() -> None:
+    transcripts = pc.PlannerPiTranscripts()
+
+    def start(run_id):
+        return transcripts.begin(
+            run_id, decisions=(), payload={}, round_index=1, system_prompt="s",
+            initial_content="{}", withholding=(), model=PiModel([]),
+            settings=PiCompactionSettings(),
+        )
+
+    stale = start("r")
+    for index in range(pc.MAX_RUNS):
+        start(str(index))
+    assert transcripts.export("r") is None
+    current = start("r")
+    current.accept("current", usage=None)
+    stale.accept("private", usage=None)
+    assert transcripts.export("r")["pending"]["assistant_content"] == "current"
 
 
 def go_decision():
