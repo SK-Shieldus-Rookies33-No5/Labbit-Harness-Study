@@ -329,18 +329,21 @@ def test_three_accounts_login_once_across_workers_and_refresh_safely(monkeypatch
     monkeypatch.setattr(auth_module.time, "monotonic", original_clock)
 
     # An object-level 401 is a BOLA denial and does not invalidate the session.
-    request_tool.handler(
+    denied = request_tool.handler(
         {"url": ORIGIN + "/object-denied", "auth_context_id": original["requester"]},
         ToolContext("worker-1", "object-denied"),
     )
-    request_tool.handler(
+    assert "HTTP/1.1 401 Unauthorized" in denied.content
+    identity = request_tool.handler(
         {"url": ORIGIN + "/api/users/me", "auth_context_id": original["requester"]},
         ToolContext("worker-1", "identity-still-valid"),
     )
-    assert not handoff.handler(
+    assert "HTTP/1.1 200 OK" in identity.content
+    acquired = handoff.handler(
         {"action": "acquire", "origin": ORIGIN, "account_id": "requester"},
         ToolContext("worker-11", "still-valid"),
-    ).is_error
+    )
+    assert json.loads(acquired.content)["auth_context_id"] == original["requester"]
     expired_accounts.add("requester")
     request_tool.handler(
         {"url": ORIGIN + "/api/users/me", "auth_context_id": original["requester"]},
