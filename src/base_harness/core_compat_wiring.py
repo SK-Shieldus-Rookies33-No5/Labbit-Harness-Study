@@ -250,6 +250,17 @@ def screen_proposals(raw: Any) -> tuple[dict[str, str], ...]:
     return tuple(kept)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _RunReview(ProposalReview):
+    """Keep raw IDs on the review itself. Validating a candidate must not reserve its IDs."""
+
+    originals: tuple[str, ...] = field(repr=False, metadata={"serialize": False})
+
+    @property
+    def binding_ids(self) -> tuple[str, ...]:
+        return self.originals
+
+
 def proposal_reviews_of(rows: Sequence[Mapping[str, Any]]) -> tuple[ProposalReview, ...]:
     """`ProposalReview`s of decision rows; raises `CoreCompatError` (position only)."""
     reviews: list[ProposalReview] = []
@@ -260,24 +271,71 @@ def proposal_reviews_of(rows: Sequence[Mapping[str, Any]]) -> tuple[ProposalRevi
             # A mapping, string or other iterable is not a list of intent IDs (round 2).
             raise CoreCompatError(f"proposal_reviews[{position}] is malformed")
         try:
-            reviews.append(ProposalReview(
+            originals = tuple(row.get("intent_ids", ()))
+            reviews.append(_RunReview(
                 proposal_id=row.get("proposal_id"),  # type: ignore[arg-type]
                 verdict=row.get("verdict"),  # type: ignore[arg-type]
                 reason=row.get("reason"),  # type: ignore[arg-type]
-                intent_ids=tuple(core_intent_alias(i) if type(i) is str else i
-                                 for i in row.get("intent_ids", ())),
+                intent_ids=tuple(core_intent_alias(i) for i in originals),
+                originals=originals,
             ))
         except (CoreCompatError, TypeError):
             raise CoreCompatError(f"proposal_reviews[{position}] is malformed") from None
     return tuple(reviews)
 
 
-def _intent_index(decisions: Iterable[PlannerDecision]) -> dict[str, IntentTask]:
-    index: dict[str, IntentTask] = {}
-    for decision in decisions:
-        for item in decision.intents:
-            index.setdefault(item.id, item)
-    return index
+def _history_index(
+    decisions: Sequence[PlannerDecision], summaries: Sequence[IntentExecutionSummary],
+) -> tuple[dict[tuple[int, str], IntentTask], dict[int, set[str]]]:
+    """Check the recorded order without sorting or renumbering any proposal.
+
+    The engine records each execution wave in decision order. Dependencies can move work
+    into later waves, and unstarted intents have no summary at all.
+    """
+    intents: dict[tuple[int, str], IntentTask] = {}
+    order: dict[tuple[int, str], int] = {}
+    previous = 0
+    for index, decision in enumerate(decisions):
+        rnd = decision.round_index
+        if type(rnd) is not int or rnd <= previous:
+            raise CoreCompatError(f"decisions[{index}].round_index is out of order")
+        previous = rnd
+        for pos, item in enumerate(decision.intents):
+            key = (rnd, item.id)
+            if key in intents:
+                raise CoreCompatError(f"decisions[{index}].intents[{pos}] repeats an intent")
+            intents[key] = item
+            order[key] = pos
+
+    ran: dict[int, set[str]] = {}
+    previous = 0
+    waves: dict[tuple[int, str], int] = {}
+    last_position: dict[int, tuple[int, int]] = {}
+    for index, summary in enumerate(summaries):
+        rnd = summary.round_index
+        where = f"summaries[{index}]"
+        if type(rnd) is not int or rnd < 1 or rnd < previous:
+            raise CoreCompatError(f"{where}.round_index is out of order")
+        previous = rnd
+        seen = ran.setdefault(rnd, set())
+        if summary.intent_id in seen:
+            raise CoreCompatError(f"{where} repeats an intent")
+        key = (rnd, summary.intent_id)
+        item = intents.get(key)
+        if item is not None:
+            deps = [(rnd, dep) for dep in item.depends_on if (rnd, dep) in intents]
+            if any(dep not in waves for dep in deps):
+                raise CoreCompatError(f"{where} is missing an earlier dependency summary")
+            wave = 1 + max((waves[dep] for dep in deps), default=-1)
+            waves[key] = wave
+            # Private document workers may run first during permission recovery.
+            # Their summaries cannot carry proposals and have no bearing on P numbering.
+            if proposal_eligible(item):
+                if (wave, order[key]) <= last_position.get(rnd, (-1, -1)):
+                    raise CoreCompatError(f"{where} is out of decision order")
+                last_position[rnd] = (wave, order[key])
+        seen.add(summary.intent_id)
+    return intents, ran
 
 
 ProposalFilter = Callable[[str, Mapping[str, str]], bool]
@@ -336,25 +394,33 @@ class RunProposalLedger(ProposalLedger):
         super().__init__()
         self.origins: dict[str, str] = {}
         self.queued: list[WorkerProposal] = []
+        self._aliases: dict[str, str] = {}
 
     def replay_review(self, review: ProposalReview, *, admitted: Collection[str]) -> None:
-        """Re-apply one recorded review without the per-decision completeness rule: a review
-        of a proposal that is not pending (screened out, still queued) is ignored, and an adopt
-        or reframe settles only when every intent it names was actually recorded (admitted and
-        dispatched); otherwise the proposal stays pending."""
-        if review.proposal_id not in {p.id for p in self.pending()}:
-            return
-        if review.verdict == "defer":
-            return
-        if review.verdict in ("adopt", "reframe") and (
-            not review.intent_ids or any(i not in admitted for i in review.intent_ids)
-        ):
-            return
-        self._state[review.proposal_id] = {  # noqa: SLF001 - same run, replay only
-            "status": _SETTLED_PROPOSAL[review.verdict],
-            "intent_ids": review.intent_ids,
-            "reason": review.reason,
-        }
+        """Compatibility entry point for a single recorded continue review."""
+        self._apply_reviews([review], action="continue", issued_intent_ids=admitted, replay=True)
+
+    def replay_decision(
+        self, decision: PlannerDecision, ran: Collection[str], *, missing_summaries: bool,
+        proposal_count: int,
+    ) -> None:
+        aliases = _decision_aliases(self, decision)
+        rows = decision.proposal_reviews
+        if len(rows) > MAX_PROPOSAL_REVIEWS:
+            raise CoreCompatError(
+                f"proposal_reviews holds more than {MAX_PROPOSAL_REVIEWS} reviews"
+            )
+        reviews = proposal_reviews_of(rows)
+        if missing_summaries:
+            for pos, review in enumerate(reviews):
+                if (re.fullmatch(PROPOSAL_ID_PATTERN, review.proposal_id)
+                        and int(review.proposal_id[1:]) > proposal_count):
+                    raise CoreCompatError(f"proposal_reviews[{pos}] is missing a proposal summary")
+        admitted = {core_intent_alias(i.id) for i in decision.intents if i.id in ran}
+        self._apply_reviews(
+            reviews, action=decision.action, issued_intent_ids=admitted, replay=True,
+        )
+        self._aliases.update(aliases)
 
     def drain(self) -> None:
         """Move queued proposals into the ledger, oldest first, while fewer than
@@ -363,15 +429,36 @@ class RunProposalLedger(ProposalLedger):
             self.submit(self.queued.pop(0))
 
 
-_SETTLED_PROPOSAL = {"adopt": "adopted", "reframe": "reframed", "reject": "rejected"}
-
-
 def core_intent_alias(intent_id: str) -> str:
     """`intent_id` itself when the core identifier grammar accepts it, else a stable digest
     alias (a base-harness ID may start with `_`; the core grammar refuses that)."""
     if _CORE_INTENT_ID.fullmatch(intent_id):
         return intent_id
     return "h" + hashlib.sha256(intent_id.encode("utf-8")).hexdigest()[:32]
+
+
+def _decision_aliases(ledger: ProposalLedger, decision: PlannerDecision) -> dict[str, str]:
+    """Require a one-to-one conversion, including references to dropped intents.
+
+    A digest alias is itself a legal harness ID. Never allow such a reference to
+    impersonate a different original, even if the original was the only one dispatched.
+    """
+    known = ledger._aliases if isinstance(ledger, RunProposalLedger) else {}
+    aliases: dict[str, str] = {}
+    issued = {item.id for item in decision.intents}
+    for pos, item in enumerate(decision.intents):
+        alias = core_intent_alias(item.id)
+        if known.get(alias, item.id) != item.id or aliases.setdefault(alias, item.id) != item.id:
+            raise CoreCompatError(f"intents[{pos}] has a conflicting core alias")
+    for pos, row in enumerate(decision.proposal_reviews):
+        ids = row.get("intent_ids") if isinstance(row, Mapping) else None
+        if not isinstance(ids, (tuple, list)):
+            continue  # reported as malformed by proposal_reviews_of
+        for original in ids:
+            if (type(original) is str and original not in issued
+                    and core_intent_alias(original) in aliases):
+                raise CoreCompatError(f"proposal_reviews[{pos}] has a conflicting core alias")
+    return aliases
 
 
 def proposal_ledger(
@@ -384,13 +471,13 @@ def proposal_ledger(
     it is submitted, so IDs never shift. A proposal is submitted only from an eligible origin
     (`proposal_eligible`) that `allowed` (the round's lineage disclosure screen) accepts. At most
     `MAX_PENDING_PROPOSALS` are pending; the rest queue in order. Each recorded decision's
-    reviews are re-applied after the proposals of every earlier round (`replay_review`), with
+    reviews are re-applied after the proposals of every earlier round (`replay_decision`), with
     the intents the decision actually recorded as the only issued ones: an adopt naming an
     intent the budget fit or admission dropped leaves its proposal pending. Raises
-    `CoreCompatError` only on a malformed recorded review.
+    `CoreCompatError` on ambiguous order, identity or invalid recorded reviews.
     """
     ledger = RunProposalLedger()
-    intents = _intent_index(decisions)
+    intents, ran = _history_index(decisions, summaries)
     counter = 0
     position = 0
 
@@ -401,7 +488,7 @@ def proposal_ledger(
         ):
             summary = summaries[position]
             position += 1
-            eligible = proposal_eligible(intents.get(summary.intent_id))
+            eligible = proposal_eligible(intents.get((summary.round_index, summary.intent_id)))
             for row in summary.proposals:
                 counter += 1
                 if not eligible or (allowed is not None and not allowed(summary.intent_id, row)):
@@ -414,18 +501,17 @@ def proposal_ledger(
                 ))
         ledger.drain()
 
-    for decision in decisions:
+    missing = False
+    for index, decision in enumerate(decisions):
         submit_through(decision.round_index)
-        if not decision.proposal_reviews:
-            continue
-        # Dispatched means recorded AND run: an intent the permission path denied, admission
-        # rejected or the run cancelled has no summary of its round (review round 2).
-        ran = {s.intent_id for s in summaries if s.round_index == decision.round_index}
-        admitted = {
-            core_intent_alias(item.id) for item in decision.intents if item.id in ran
-        }
-        for review in proposal_reviews_of(decision.proposal_reviews):
-            ledger.replay_review(review, admitted=admitted)
+        executed = ran.get(decision.round_index, set())
+        try:
+            ledger.replay_decision(decision, executed, missing_summaries=missing,
+                                   proposal_count=counter)
+        except CoreCompatError as exc:
+            message = str(exc).replace(" reviews[", " proposal_reviews[")
+            raise CoreCompatError(f"decisions[{index}]: {message}") from None
+        missing |= any(item.id not in executed for item in decision.intents)
         ledger.drain()
     submit_through(None)
     return ledger
@@ -440,6 +526,10 @@ def proposal_review_errors(
     rows = decision.proposal_reviews
     if len(rows) > MAX_PROPOSAL_REVIEWS:
         return [f"proposal_reviews holds more than {MAX_PROPOSAL_REVIEWS} reviews"]
+    try:
+        aliases = _decision_aliases(ledger, decision)
+    except CoreCompatError as exc:
+        return [str(exc)]
     errors: list[str] = []
     parsed: list[Any] = []
     malformed: set[int] = set()
@@ -453,7 +543,7 @@ def proposal_review_errors(
     action = PlannerAction(decision.action).value
     for message in ledger.validate_reviews(
         parsed, action=action,
-        issued_intent_ids={core_intent_alias(item.id) for item in decision.intents},
+        issued_intent_ids=aliases.keys(),
     ):
         if any(message.startswith(f"reviews[{p}] ") for p in malformed):
             continue

@@ -293,6 +293,11 @@ class ProposalReview:
         _text(self.reason, "reason", limit=MAX_TEXT_CHARS)
         _unique_ids(_str_tuple(self, "intent_ids"), "intent_ids", _INTENT_ID)
 
+    @property
+    def binding_ids(self) -> tuple[str, ...]:
+        """IDs in the issuing ledger's namespace, before any adapter conversion."""
+        return self.intent_ids
+
 
 _SETTLED_PROPOSAL = {"adopt": "adopted", "reframe": "reframed", "reject": "rejected"}
 
@@ -333,76 +338,86 @@ class ProposalLedger:
             for p in self.pending()
         ]
 
-    def _shape_errors(
-        self, reviews: Sequence[Any],
-    ) -> tuple[list[str], list[tuple[int, ProposalReview]]]:
+    def _review_plan(
+        self, reviews: Sequence[Any], *, action: str, issued_intent_ids: Collection[str],
+        replay: bool = False,
+    ) -> tuple[list[str], list[ProposalReview]]:
+        """Validate the entire batch before committing any transition.
+
+        Replay does not know the historical disclosure screen. Unavailable proposals (screened
+        or queued) and bindings to work that did not run cannot settle, but their reviews still
+        have to satisfy the shape, uniqueness and action rules.
+        """
+        if action not in ACTIONS:
+            return ["unknown decision action"], []
+        if isinstance(issued_intent_ids, (str, bytes)) or not isinstance(
+            issued_intent_ids, Collection,
+        ):
+            return ["issued_intent_ids must be a collection of intent IDs"], []
         errors: list[str] = []
-        valid: list[tuple[int, ProposalReview]] = []
+        transitions: list[ProposalReview] = []
         pending = {p.id for p in self.pending()}
+        issued = set(issued_intent_ids)
         seen: set[str] = set()
         for position, review in enumerate(reviews):
             where = f"reviews[{position}]"
             if not isinstance(review, ProposalReview):
                 errors.append(f"{where} is not a ProposalReview")
                 continue
-            if review.proposal_id not in pending:
-                errors.append(f"{where} names an unknown or already settled proposal")
-                continue
-            if review.proposal_id in seen:
+            pid = review.proposal_id
+            if pid in seen:
                 errors.append(f"{where} reviews a proposal a second time")
                 continue
-            seen.add(review.proposal_id)
+            seen.add(pid)
             linked = review.verdict in ("adopt", "reframe")
             if linked and not review.intent_ids:
                 errors.append(f"{where}: {review.verdict} must name the intents it became")
             elif not linked and review.intent_ids:
                 errors.append(f"{where}: {review.verdict} must not name intents")
+            elif linked and action != "continue":
+                errors.append(f"{where}: {review.verdict} is only allowed on continue")
+            elif review.verdict == "defer" and action == "complete":
+                errors.append(f"{where}: defer is not allowed on complete")
+            elif pid not in pending:
+                if not replay or pid in self._proposals:
+                    errors.append(f"{where} names an unknown or already settled proposal")
+            elif not issued.issuperset(review.intent_ids):
+                if not replay:
+                    errors.append(f"{where}: intent_ids must name intents issued in this decision")
             else:
-                valid.append((position, review))
-        for pid in sorted(pending - seen):
-            errors.append(f"pending proposal {pid} has no review")
-        return errors, valid
+                transitions.append(review)
+        if not replay:
+            for pid in sorted(pending - seen):
+                errors.append(f"pending proposal {pid} has no review")
+        return errors, transitions
 
     def validate_reviews(
         self, reviews: Sequence[Any], *, action: str, issued_intent_ids: Collection[str],
     ) -> list[str]:
-        """Every violation of `reviews` for a decision with `action` that issued
-        `issued_intent_ids`. Empty means the reviews may be applied."""
-        if action not in ACTIONS:
-            return ["unknown decision action"]
-        if isinstance(issued_intent_ids, (str, bytes)) or not isinstance(
-            issued_intent_ids, Collection,
-        ):
-            return ["issued_intent_ids must be a collection of intent IDs"]
-        errors, valid = self._shape_errors(reviews)
-        issued = set(issued_intent_ids)
-        for position, review in valid:
-            where = f"reviews[{position}]"
-            if review.verdict in ("adopt", "reframe"):
-                if action != "continue":
-                    errors.append(f"{where}: {review.verdict} is only allowed on continue")
-                if any(i not in issued for i in review.intent_ids):
-                    errors.append(f"{where}: intent_ids must name intents issued in this decision")
-            elif review.verdict == "defer" and action == "complete":
-                errors.append(f"{where}: defer is not allowed on complete")
+        """Empty means the reviews may be applied to the current pending set."""
+        errors, _ = self._review_plan(reviews, action=action, issued_intent_ids=issued_intent_ids)
         return errors
 
     def apply_reviews(
         self, reviews: Sequence[ProposalReview], *, action: str,
         issued_intent_ids: Collection[str] = (),
     ) -> None:
-        """Record the reviews of a decision with `action` that issued `issued_intent_ids`.
+        """Record a live decision atomically after validating every pending proposal."""
+        self._apply_reviews(reviews, action=action, issued_intent_ids=issued_intent_ids,
+                            replay=False)
 
-        The full `validate_reviews` gate runs first; on any violation nothing is recorded."""
-        errors = self.validate_reviews(
-            reviews, action=action, issued_intent_ids=issued_intent_ids,
+    def _apply_reviews(
+        self, reviews: Sequence[ProposalReview], *, action: str,
+        issued_intent_ids: Collection[str], replay: bool,
+    ) -> None:
+        errors, transitions = self._review_plan(
+            reviews, action=action, issued_intent_ids=issued_intent_ids, replay=replay,
         )
         _require(not errors, "invalid proposal reviews: " + "; ".join(errors))
-        _, valid = self._shape_errors(reviews)
-        for _, review in valid:
+        for review in transitions:
             self._state[review.proposal_id] = {
                 "status": _SETTLED_PROPOSAL.get(review.verdict, "pending"),
-                "intent_ids": review.intent_ids,
+                "intent_ids": review.binding_ids,
                 "reason": review.reason,
             }
 

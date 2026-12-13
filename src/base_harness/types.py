@@ -1676,6 +1676,10 @@ class PlannerDecision:
         default=(), metadata={"omit_default": True}
     )
 
+    def __post_init__(self) -> None:
+        if self.proposal_reviews or isinstance(self.proposal_reviews, list):
+            object.__setattr__(self, "proposal_reviews", _freeze_value(self.proposal_reviews))
+
 
 @dataclass(frozen=True, slots=True)
 class ToolActivitySummary:
@@ -2009,6 +2013,10 @@ class IntentExecutionSummary:
     proposals: tuple[dict[str, str], ...] = dc_field(
         default=(), metadata={"omit_default": True}
     )
+
+    def __post_init__(self) -> None:
+        if self.proposals or isinstance(self.proposals, list):
+            object.__setattr__(self, "proposals", _freeze_value(self.proposals))
 
 
 @dataclass(frozen=True, slots=True)
