@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from threading import Lock
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -31,8 +31,21 @@ _TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "resp
 OAUTH_TOOL_NAMESPACE = "base_harness"
 
 
+def _bounded_error(text: str, keys: Sequence[str]) -> str:
+    for key in sorted(filter(None, keys), key=len, reverse=True):
+        text = text.replace(key, "[redacted]")
+    return "".join(c if c.isprintable() else " " for c in text[:500])
+
+
 class ResponsesAdapter:
-    def __init__(self, config: ModelConfig, response_format: Mapping[str, Any] | None) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        response_format: Mapping[str, Any] | None,
+        *,
+        error_text: Callable[[str], str] | None = None,
+    ) -> None:
+        self._error_text = error_text or (lambda text: _bounded_error(text, (config.api_key,)))
         self._config = config
         self._response_format = response_format
         # ChatGPT plan usage accepts a narrower request than an API key does: streamed only,
@@ -173,34 +186,35 @@ class ResponsesAdapter:
         try:
             for event in events:
                 kind = getattr(event, "type", None)
+                if not isinstance(kind, str):
+                    raise ModelError("Malformed Responses event type")
                 if kind in _TERMINAL_EVENTS:
-                    return event.response
+                    response = getattr(event, "response", None)
+                    if response is None or getattr(response, "status", None) != kind.split(".")[1]:
+                        raise ModelError("Malformed Responses terminal event")
+                    return response
                 if kind == "error":
-                    code = getattr(event, "code", None) or "unknown"
-                    raise ModelError(
-                        f"Responses stream failed ({code})", retryable=code in _RETRYABLE_CODES
-                    )
+                    self._failure(getattr(event, "code", None))
         finally:
             if callable(close := getattr(events, "close", None)):
                 close()
         raise ModelError("Responses stream ended without a terminal event", retryable=True)
 
+    def _failure(self, code: Any) -> NoReturn:
+        provider_code = code.strip().lower() if isinstance(code, str) else None
+        detail = self._error_text(code) if isinstance(code, str) else "unknown"
+        message = f"Responses request failed ({detail})"
+        if provider_code in _CONTEXT_LIMIT_CODES:
+            raise ModelContextLimitError(message, provider_code=provider_code)
+        raise ModelError(message, retryable=provider_code in _RETRYABLE_CODES)
+
     def normalize(self, response: Any, latency_s: float) -> ModelResponse:
         status = getattr(response, "status", None)
         error = getattr(response, "error", None)
         if error is not None or status == "failed":
-            code = getattr(error, "code", "unknown")
-            provider_code = code.strip().lower() if isinstance(code, str) else None
-            if provider_code in _CONTEXT_LIMIT_CODES:
-                raise ModelContextLimitError(
-                    f"Responses request failed ({code})", provider_code=provider_code
-                )
-            raise ModelError(
-                f"Responses request failed ({code})",
-                retryable=code in _RETRYABLE_CODES,
-            )
-        if status not in {"completed", "incomplete"}:
-            raise ModelError(f"Unexpected Responses status: {status!r}")
+            self._failure(getattr(error, "code", None))
+        if not isinstance(status, str) or status not in {"completed", "incomplete"}:
+            raise ModelError("Unexpected Responses status")
         output = getattr(response, "output", None)
         if not isinstance(output, list):
             raise ModelError("Malformed Responses output: expected a list")
@@ -225,8 +239,11 @@ class ResponsesAdapter:
                         texts.append(_string(part, "refusal"))
                         refused = True
                     else:
-                        raise ModelError(f"Unsupported Responses content type: {part_type!r}")
+                        raise ModelError("Unsupported Responses content type")
             elif kind == "reasoning":
+                for field in ("summary", "content"):
+                    if not isinstance(getattr(item, field, None) or (), (list, tuple)):
+                        raise ModelError("Malformed Responses reasoning")
                 for summary in getattr(item, "summary", None) or ():
                     reasoning.append(_string(summary, "text"))
                 for part in getattr(item, "content", None) or ():
@@ -242,8 +259,8 @@ class ResponsesAdapter:
                         }
                     )
             else:
-                raise ModelError(f"Unsupported Responses output type: {kind!r}")
-        if status == "completed" and not texts and not calls:
+                raise ModelError("Unsupported Responses output type")
+        if status == "completed" and not any(texts) and not calls and not refused:
             raise ModelError("Responses output has no message or function calls")
         reason = FinishReason.TOOL_CALLS if calls else FinishReason.STOP
         if status == "incomplete":
@@ -260,31 +277,12 @@ class ResponsesAdapter:
         if calls and reasoning_items:
             with self._lock:
                 self._reasoning_items[tuple(call.id for call in calls)] = reasoning_items
-        usage = getattr(response, "usage", None)
-        counts = {
-            target: value
-            for source, target in (
-                ("input_tokens", "prompt_tokens"),
-                ("output_tokens", "completion_tokens"),
-                ("total_tokens", "total_tokens"),
-            )
-            if type(value := getattr(usage, source, None)) is int
-        }
-        # Cache reads/writes are parts of input_tokens; stated only when the provider counted
-        # some, so the usage of an uncached call keeps its three keys.
-        details = getattr(usage, "input_tokens_details", None)
-        for source, target in (
-            ("cached_tokens", "cached_tokens"),
-            ("cache_write_tokens", "cache_creation_tokens"),
-        ):
-            if type(value := getattr(details, source, None)) is int and value > 0:
-                counts[target] = value
         return ModelResponse(
             message=Message("assistant", "".join(texts), tuple(calls)),
             finish_reason=reason,
             model=getattr(response, "model", "") or "",
             latency_s=latency_s,
-            usage=counts,
+            usage=_usage(getattr(response, "usage", None)),
             reasoning="".join(reasoning),
         )
 
@@ -302,12 +300,46 @@ class ResponsesAdapter:
                 arguments = parsed
             else:
                 parse_error = "Tool arguments must be a JSON object"
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             parse_error = str(exc)
         with self._lock:
             call_id = raw_id if raw_id not in self._used_ids else f"call_{uuid4().hex}"
             self._used_ids.add(call_id)
         return ToolCall(call_id, name, arguments, raw, parse_error)
+
+
+def _usage(usage: Any) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    prompt = getattr(usage, "input_tokens", None)
+    output = getattr(usage, "output_tokens", None)
+    total = getattr(usage, "total_tokens", None)
+    if type(prompt) is int and prompt >= 0:
+        counts["prompt_tokens"] = prompt
+        # Both counts are included in input_tokens. Keep omitting zero cache counts.
+        details = getattr(usage, "input_tokens_details", None)
+        cache = {
+            target: value
+            for source, target in (
+                ("cached_tokens", "cached_tokens"),
+                ("cache_write_tokens", "cache_creation_tokens"),
+            )
+            if type(value := getattr(details, source, None)) is int and value > 0
+        }
+        if sum(cache.values()) <= prompt:
+            counts.update(cache)
+    if type(output) is int and output >= 0:
+        counts["completion_tokens"] = output
+    if "prompt_tokens" in counts and "completion_tokens" in counts:
+        if total is None or (type(total) is int and total == prompt + output):
+            counts["total_tokens"] = prompt + output
+    elif (
+        (prompt is None or "prompt_tokens" in counts)
+        and (output is None or "completion_tokens" in counts)
+        and type(total) is int
+        and total >= max(prompt or 0, output or 0)
+    ):
+        counts["total_tokens"] = total
+    return counts
 
 
 def _string(item: Any, key: str) -> str:

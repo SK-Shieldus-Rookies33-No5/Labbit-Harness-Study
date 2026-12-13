@@ -25,9 +25,10 @@ from uuid import uuid4
 import httpx
 
 from base_harness.config import ModelConfig, validate_prompt_cache_key
-from base_harness.deadline import DeadlineExceeded, current_deadline, effective_timeout
+from base_harness.deadline import current_deadline, effective_timeout
 from base_harness.errors import ConfigError, ModelContextLimitError, ModelError
 from base_harness.model.exchanges import active_call
+from base_harness.model.failover import _wait_for_retry
 from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
 
 DEFAULT_MAX_TOKENS = 16384
@@ -525,7 +526,11 @@ class AnthropicAdapter:
                     f"Unsupported Anthropic content type: {_bounded(kind, self._redact)}"
                 )
         stop = data.get("stop_reason")
-        if stop in {"end_turn", "stop_sequence", "tool_use", None}:
+        if not isinstance(stop, str) or not stop.strip():
+            raise ModelError("Malformed Anthropic response: expected a stop_reason")
+        if stop in {"end_turn", "stop_sequence", "tool_use"}:
+            if not calls and (stop == "tool_use" or not any(texts)):
+                raise ModelError("Malformed Anthropic response: no text or tool calls")
             reason = FinishReason.TOOL_CALLS if calls else FinishReason.STOP
         elif stop in {"max_tokens", "model_context_window_exceeded"}:
             reason = FinishReason.LENGTH
@@ -661,6 +666,7 @@ class AnthropicClient:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         started = time.monotonic()
         for attempt in range(self._config.max_retries + 1):
+            headers = None
             last = attempt == self._config.max_retries
             try:
                 data = self._send(body)
@@ -673,7 +679,6 @@ class AnthropicClient:
                 )
                 if last:
                     raise ModelError(message, retryable=True) from None
-                self._backoff(attempt, None)
             except httpx.HTTPError as exc:  # decoding errors: not worth retrying
                 message = "Anthropic HTTP error: " + _bounded(
                     f"{type(exc).__name__}: {exc}", self._redact, quote=False
@@ -684,32 +689,37 @@ class AnthropicClient:
                 if exc.status_code in _RETRYABLE_STATUSES or exc.status_code >= 500:
                     if last:
                         raise ModelError(message, retryable=True) from None
-                    self._backoff(attempt, exc.headers)
-                    continue
-                if 300 <= exc.status_code < 400:
+                    headers = exc.headers
+                elif 300 <= exc.status_code < 400:
                     # Never follow: a redirect could forward x-api-key to another origin.
                     raise ModelError(
                         f"Anthropic API returned redirect {exc.status_code}; redirects are "
                         "not followed",
                         retryable=False,
                     ) from None
-                if exc.status_code == 413:
+                elif exc.status_code == 413:
                     # Payload bytes over the request size limit, not a token-window error.
                     raise ModelError(
                         f"Anthropic request payload too large (HTTP 413): {message}",
                         retryable=False,
                     ) from None
-                lowered = message.lower()
-                if exc.status_code == 400 and any(
-                    pattern in lowered for pattern in _CONTEXT_LIMIT_MESSAGES
+                elif exc.status_code == 400 and any(
+                    pattern in message.lower() for pattern in _CONTEXT_LIMIT_MESSAGES
                 ):
                     raise ModelContextLimitError(message, provider_code=error_type) from None
-                raise ModelError(message, retryable=False) from None
+                else:
+                    raise ModelError(message, retryable=False) from None
+            # Cancellation during the wait must not inherit the previous transport exception.
+            self._backoff(attempt, headers)
         raise ModelError("max_retries must be nonnegative")
 
     # ------------------------------------------------------------------ transport
     def _send(self, body: bytes) -> Any:
+        deadline = current_deadline()
+        now = deadline.now if deadline is not None else time.monotonic
+        started = now()
         timeout = self._timeout()
+        end = started + timeout
         request = self._client.build_request(
             "POST",
             self._url,
@@ -730,10 +740,15 @@ class AnthropicClient:
             call.request(body)
             call.capture.check()
         try:
+            remaining = min(self._timeout(), end - now())
+            if remaining <= 0:
+                raise httpx.TimeoutException("Anthropic request timeout before send")
+            request.extensions["timeout"] = httpx.Timeout(remaining).as_dict()
             response = self._client.send(request, stream=True, follow_redirects=False)
         except Exception:
             if call is not None:
                 call.response("not_received")
+            self._timeout()
             raise
         try:
             status = response.status_code
@@ -748,19 +763,7 @@ class AnthropicClient:
                     retryable=False,
                 )
             try:
-                raw = _read_bounded(response, time.monotonic() + timeout, self._redact)
-            except _ResponseTooLarge as exc:
-                if call is not None:
-                    call.response(
-                        "interrupted",
-                        status,
-                        encoding,
-                        observed_bytes=exc.observed,
-                        wire_bytes=response.num_bytes_downloaded or None,
-                    )
-                raise ModelError(
-                    f"Anthropic response exceeds {MAX_RESPONSE_BYTES} bytes", retryable=False
-                ) from None
+                raw = _read_bounded(response, end, self._redact)
             except Exception as exc:
                 if call is not None:
                     call.response(
@@ -769,8 +772,18 @@ class AnthropicClient:
                         else "interrupted",
                         status,
                         encoding,
+                        observed_bytes=exc.observed if isinstance(exc, _ResponseTooLarge) else None,
                         wire_bytes=response.num_bytes_downloaded or None,
                     )
+                if not isinstance(exc, (_ResponseTooLarge, httpx.HTTPError)):
+                    raise
+                self._timeout()  # A spent phase takes precedence over the provider status.
+                if status >= 400:
+                    raise _HTTPStatusError(response, b"") from exc
+                if isinstance(exc, _ResponseTooLarge):
+                    raise ModelError(
+                        f"Anthropic response exceeds {MAX_RESPONSE_BYTES} bytes"
+                    ) from None
                 raise
             if call is not None:
                 call.response(
@@ -782,6 +795,7 @@ class AnthropicClient:
                 )
         finally:
             response.close()
+        self._timeout()
         if status >= 300:
             raise _HTTPStatusError(response, raw)
         try:
@@ -825,12 +839,7 @@ class AnthropicClient:
         retry_after = _retry_after_seconds(headers)
         if retry_after is not None:
             delay = min(max(delay, retry_after), cap)
-        deadline = current_deadline()
-        if deadline is not None:
-            remaining = deadline.remaining()
-            if remaining is not None and remaining <= delay:
-                raise DeadlineExceeded(f"{deadline.label} deadline leaves no time to retry")
-        self._sleep(delay)
+        _wait_for_retry(delay, self._sleep)
 
 
 # ---------------------------------------------------------------------- helpers
@@ -916,10 +925,15 @@ def _read_bounded(
     timeouts apply per chunk only) can be outrun by a compressed or slowly dripping body.
     """
 
+    deadline = current_deadline()
+    now = deadline.now if deadline is not None else time.monotonic
+
     def check_deadline() -> None:
-        if time.monotonic() > read_deadline:
+        effective_timeout(None)
+        if now() >= read_deadline:
             raise httpx.ReadTimeout("Anthropic response read exceeded the request timeout")
 
+    check_deadline()
     if response.is_stream_consumed:
         # Already read in full before this point (an in-memory transport or a hook): there
         # is nothing left to bound, only to check.
@@ -968,6 +982,7 @@ def _read_bounded(
                 emit(index + 1, piece)
     except zlib.error as exc:
         raise httpx.DecodingError(str(exc), request=response.request) from None
+    check_deadline()
     return bytes(out)
 
 
@@ -1126,16 +1141,10 @@ def _usage(usage: Any) -> dict[str, int]:
     written = count("cache_creation_input_tokens")
     output = count("output_tokens")
     counts: dict[str, int] = {}
-    if uncached is not None:
-        counts["prompt_tokens"] = uncached + (read or 0) + (written or 0)
     if output is not None:
         counts["completion_tokens"] = output
-    if uncached is not None and output is not None:
-        counts["total_tokens"] = counts["prompt_tokens"] + output
     if read is not None:
         counts["cached_tokens"] = read
-    if written is not None:
-        counts["cache_creation_tokens"] = written
     creation = usage.get("cache_creation")
     if isinstance(creation, dict):
         for source, target in (
@@ -1145,6 +1154,26 @@ def _usage(usage: Any) -> dict[str, int]:
             value = creation.get(source)
             if type(value) is int and value >= 0:
                 counts[target] = value
+    # Never count a partial breakdown as the entire write. Contradictory totals
+    # also make the prompt and its dependent total unknown.
+    parts = [
+        counts[k] for k in ("cache_creation_5m_tokens", "cache_creation_1h_tokens") if k in counts
+    ]
+    if written is None:
+        if "cache_creation_input_tokens" in usage:
+            return counts
+        if len(parts) == 2:
+            written = sum(parts)
+        elif creation:
+            return counts
+    elif sum(parts) > written or (len(parts) == 2 and sum(parts) != written):
+        return counts
+    if written is not None:
+        counts["cache_creation_tokens"] = written
+    if uncached is not None and (read is not None or "cache_read_input_tokens" not in usage):
+        counts["prompt_tokens"] = uncached + (read or 0) + (written or 0)
+        if output is not None:
+            counts["total_tokens"] = counts["prompt_tokens"] + output
     return counts
 
 
