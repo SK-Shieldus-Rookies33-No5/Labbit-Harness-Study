@@ -309,7 +309,18 @@ class RunInputs:
                 texts.extend(decoded)
                 exempt.extend(decoded)
             body = request.get("body")
-            raw = body.get("text") if isinstance(body, Mapping) else None
+            if not isinstance(body, Mapping):
+                complete = False
+                continue
+            raw = body.get("text")
+            # A retained prefix can establish reflection, but cannot rule it out.
+            if (
+                body.get("state") not in ("captured", "not_applicable")
+                or body.get("truncated") is not False
+                or body.get("text_lossy")
+                or not isinstance(raw, str)
+            ):
+                complete = False
             if not isinstance(raw, str) or not raw:
                 continue
             texts.append(raw)

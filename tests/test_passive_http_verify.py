@@ -733,29 +733,34 @@ def test_password_another_worker_wrote_is_reflected_paired_with_a_login(make_kit
         (Verdict.FAIL, "CREDENTIAL_VALUE_DISCLOSED")]
 
 
-def test_a_finished_worker_whose_records_are_gone_never_attests_a_disclosure(make_kit, tmp_path):
-    """M3 (review P1-2): a worker that wrote the password under `memo` and then finished is
+@pytest.mark.parametrize(("check", "value", "readback", "reason"), [
+    ("credential_value_disclosure", PASSWORD, {"memo": PASSWORD}, "CREDENTIAL_VALUE_DISCLOSED"),
+    ("debug_stack_trace_disclosure", JAVA_TRACE, {"trace": [JAVA_TRACE]}, "STACK_TRACE_DISCLOSED"),
+])
+def test_a_finished_worker_whose_records_are_gone_never_attests_a_disclosure(
+    make_kit, tmp_path, check, value, readback, reason,
+):
+    """M3 (review P1-2): a worker that wrote the value under `memo` and then finished is
     unbound and its raw records are discarded (app.py worker lifecycle). The readback must not
     FAIL as a fresh disclosure: the run's input history cannot be shown complete."""
     with_sink = make_kit()
     _attach_sink(with_sink, tmp_path / "finished")
     without_sink = make_kit()
     for kit in (with_sink, without_sink):
-        _respond(kit, "/api/memo", json={"memo": PASSWORD})
-        _store_write(kit, "w-1", ORIGIN + "/api/memo", {"memo": PASSWORD})
+        _respond(kit, "/api/memo", json=readback)
+        _store_write(kit, "w-1", ORIGIN + "/api/memo", {"memo": value})
         kit.traffic.unbind_worker(WRITER)
         kit.traffic.discard(WRITER)
-        result = _verify(kit, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
+        result = _verify(kit, check=check, url=ORIGIN + "/api/memo")
         assert [(f.verdict, f.reason_code) for f in result.findings] == [
             (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
         assert result.verifier_artifact_sha256  # graded and recorded, but no FAIL
     # Paired: the same readback in a run whose only capturing worker is this one is a FAIL.
     alone = make_kit()
     _attach_sink(alone, tmp_path / "alone")
-    _respond(alone, "/api/memo", json={"memo": PASSWORD})
-    fresh = _verify(alone, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
-    assert [(f.verdict, f.reason_code) for f in fresh.findings] == [
-        (Verdict.FAIL, "CREDENTIAL_VALUE_DISCLOSED")]
+    _respond(alone, "/api/memo", json=readback)
+    fresh = _verify(alone, check=check, url=ORIGIN + "/api/memo")
+    assert [(f.verdict, f.reason_code) for f in fresh.findings] == [(Verdict.FAIL, reason)]
 
 
 def test_several_live_workers_without_a_countable_sink_are_incomplete(make_kit):
@@ -787,6 +792,26 @@ def test_stack_trace_and_cookie_rows_through_the_tool(make_kit):
         result = _verify(kit, f"pv-{index}", check=check, url=ORIGIN + path)
         assert [(f.verdict, f.reason_code) for f in result.findings] == [expected], check
     assert "abc123" not in json.dumps([_artifacts(kit, f"pv-{i}") for i in (2, 3)], default=str)
+
+
+@pytest.mark.parametrize(("origin", "prior_text", "truncated", "expected"), [
+    (ORIGIN, "prefix", True, (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")),
+    (ORIGIN, JAVA_TRACE, True, (Verdict.REVIEW, "REFLECTED_RUN_INPUT")),
+    (ORIGIN, "complete", False, (Verdict.FAIL, "STACK_TRACE_DISCLOSED")),
+    ("https://other.test", "prefix", True, (Verdict.FAIL, "STACK_TRACE_DISCLOSED")),
+])
+def test_stack_trace_on_clean_get_checks_prior_input_to_its_origin(
+    make_kit, origin, prior_text, truncated, expected,
+):
+    kit = make_kit()
+    prior = record(url=origin + "/memo")
+    prior["request"].update(method="POST", body={
+        "state": "captured", "text": prior_text, "truncated": truncated,
+    })
+    kit.traffic.add(WORKER, prior)
+    _respond(kit, "/boom", 400, json={"trace": [JAVA_TRACE]})
+    result = _verify(kit, check="debug_stack_trace_disclosure", url=ORIGIN + "/boom")
+    assert [(f.verdict, f.reason_code) for f in result.findings] == [expected]
 
 
 @pytest.mark.parametrize(("review_query", "other_query"), [
