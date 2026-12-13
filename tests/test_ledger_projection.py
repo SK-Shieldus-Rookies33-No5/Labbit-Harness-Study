@@ -358,6 +358,48 @@ def test_recall_fails_closed_on_an_unreadable_row_or_a_forged_marker():
     assert StablePrefixProjector().recall(view, full, 7)            # no cache: view verified
 
 
+def _rollup(lo: int, hi: int, count: int = 1) -> dict[str, Any]:
+    return {"rollup": True, "rounds": [lo, hi], "count": count,
+            "end_counts": {"completed": count}, "fail": 0, "review": 0, "not_clean": 0,
+            "skipped": 0, "redacted": 0}
+
+
+@pytest.mark.parametrize("span", [[7, 7], [5, 8]])
+def test_recall_rejects_a_partial_round_beside_a_native_rollup(span):
+    projector, full, view = _folded_view()
+    partial = copy.deepcopy(full)
+    ledger = partial["intent_ledger"]
+    first = next(i for i, card in enumerate(ledger) if card.get("round") == 7)
+    ledger[first] = _rollup(*span)                                 # s7_0 now only counted
+    with pytest.raises(ValueError, match="covered by a rollup row"):
+        projector.recall(view, partial, 7)
+    # Paired allow case: a rollup of other rounds leaves round 7 recallable.
+    elsewhere = {**full, "intent_ledger": [_rollup(1, 3, 15)] + [
+        card for card in full["intent_ledger"] if card["round"] > 3]}
+    assert projector.recall(view, elsewhere, 7)[RECALLED_KEY]["cards"] == full_cards(full, 7)
+
+
+def test_recall_and_project_fail_closed_on_unreadable_rounds_spans():
+    projector, full, view = _folded_view()
+    for bad in (["7"], [7], [8, 7], "7-7", None):
+        broken = {**full, "intent_ledger": [{**_rollup(1, 1), "rounds": bad}]
+                  + full["intent_ledger"]}
+        with pytest.raises(ValueError, match="unreadable rounds"):
+            projector.recall(view, broken, 7)
+        out = StablePrefixProjector(threshold_bytes=1).project(
+            broken, current_round=PLAN, pinned_ids=PINS)
+        assert markers(out) == {}                                  # folds nothing
+
+
+@pytest.mark.parametrize("span", [[7, 7], [5, 8]])
+def test_project_does_not_fold_a_round_a_native_rollup_covers(span):
+    payload = unfolded(long_run(RUN), PLAN)
+    payload["intent_ledger"] = [_rollup(*span)] + payload["intent_ledger"]
+    out = StablePrefixProjector(threshold_bytes=1).project(
+        payload, current_round=PLAN, pinned_ids=PINS)
+    assert sorted(markers(out)) == [r for r in FOLDABLE if not span[0] <= r <= span[1]]
+
+
 def test_conflicting_requirement_progress_rows_keep_the_requirement_open():
     payload = unfolded(long_run(RUN), PLAN)
     for card in full_cards(payload, 7):

@@ -172,6 +172,20 @@ def _requirements_closed(card: Mapping[str, Any], closed: set[str]) -> bool:
     return all(type(i) is str and i in closed for i in linked)
 
 
+def _rollup_span(item: Mapping[str, Any]) -> range | None:
+    """The rounds a row with a `rounds` key (a rollup row or a marker) stands for; None for a
+    row without one. A `rounds` that is not an `[lo, hi]` pair of integers, lo <= hi, raises."""
+    if "rounds" not in item:
+        return None
+    span = item["rounds"]
+    if (
+        not isinstance(span, list) or len(span) != 2
+        or any(type(r) is not int for r in span) or span[0] > span[1]
+    ):
+        raise ValueError("ledger row holds unreadable rounds")
+    return range(span[0], span[1] + 1)
+
+
 def _intent_row(card: Mapping[str, Any], counts: Mapping[str, int]) -> dict[str, Any]:
     """`ledger_folding._fold_row` without the keys the marker already states."""
     row = _fold_row(card, counts)
@@ -215,12 +229,19 @@ class StablePrefixProjector:
     @staticmethod
     def _rounds(ledger: list[Any]) -> dict[int, list[int]]:
         """Ledger positions by round, for the rounds whose every item is a readable card (a
-        round that also holds a compact row or an unreadable card is never folded)."""
+        round that also holds a compact row, an unreadable card or a row whose `rounds` span
+        covers it is never folded; an unreadable `rounds` span folds nothing)."""
         by_round: dict[int, list[int]] = {}
         mixed: set[int] = set()
         for position, item in enumerate(ledger):
             if not isinstance(item, Mapping):
                 continue
+            try:
+                span = _rollup_span(item)
+            except ValueError:
+                return {}
+            if span is not None:
+                mixed.update(span)
             rnd = item.get("round")
             if type(rnd) is not int:
                 continue
@@ -376,6 +397,10 @@ class StablePrefixProjector:
         for item in full:
             if not isinstance(item, Mapping):
                 continue
+            span = _rollup_span(item)
+            if span is not None and round_index in span:
+                # A rollup row (or a marker) covering the round: its cards are not all here.
+                raise ValueError("recalled round is covered by a rollup row")
             if item.get("folded_round") == round_index or (
                 item.get("round") == round_index and type(item.get("round")) is int
             ):
