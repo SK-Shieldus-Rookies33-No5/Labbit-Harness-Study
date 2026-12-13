@@ -262,12 +262,12 @@ def _task_tooling(
         if derive_from_profile
         else profile.tools_for(names)
     )
-    # Coverage Unlock: its host verifiers are served only to the profile HOST_VERIFIER_TOOLS
-    # binds them to, whatever a profile or a task lists.
+    # Coverage Unlock: its host verifiers are served only to the profiles their
+    # HOST_VERIFIER_TOOLS binding serves, whatever a profile or a task lists.
     assigned = tuple(
         name for name in assigned
         if name not in COVERAGE_VERIFIER_TOOLS
-        or HOST_VERIFIER_TOOLS[name].profile_id == profile.id
+        or HOST_VERIFIER_TOOLS[name].serves(profile.id)
     )
     # auth_context_handoff is granted like any other tool: by the profile (an empty, derived
     # tool list) or by the task's own list. A task or stage list that omits it excluded it,
@@ -291,7 +291,7 @@ def _task_tooling(
         tool for tool in (private_sqlmap_tool, private_oracle_tool)
         if tool is not None
         and (binding := HOST_VERIFIER_TOOLS.get(tool.name)) is not None
-        and binding.profile_id == profile.id
+        and binding.serves(profile.id)
     ) if budget > 0 else ()
     if private_host_tools:
         combined = ToolRegistry(allow_run_archive=True)

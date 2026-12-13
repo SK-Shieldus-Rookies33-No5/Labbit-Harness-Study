@@ -270,8 +270,10 @@ def test_general_profile_lists_the_passive_verifier_and_keeps_its_default_prompt
     snapshot = load_snapshot()
     general = snapshot.profiles["general"]
     assert PASSIVE_HTTP_VERIFY_TOOL in general.allowed_tools
-    assert AUTH_TOKEN_TAMPER_TOOL not in general.allowed_tools
+    # Iter52 Track B: general also lists the tamper verifier, which its binding shares with it.
+    assert AUTH_TOKEN_TAMPER_TOOL in general.allowed_tools
     assert HOST_VERIFIER_TOOLS[PASSIVE_HTTP_VERIFY_TOOL].profile_id == "general"
+    assert HOST_VERIFIER_TOOLS[AUTH_TOKEN_TAMPER_TOOL].serves("general")
     # general keeps DEFAULT_SYSTEM_PROMPT byte-identical in every run (TA-6), so the passive
     # skill is not on its skill_paths: the tool description carries the usage instead.
     assert general.skill_paths == ()
@@ -288,7 +290,7 @@ def test_passive_verify_skill_parses_and_names_only_tools_general_holds():
     assert PASSIVE_HTTP_VERIFY_TOOL in general.allowed_tools
 
 
-def test_no_other_profile_lists_a_coverage_verifier():
+def test_only_the_served_profiles_list_a_coverage_verifier():
     holders = {
         tool: sorted(pid for pid, p in load_snapshot().profiles.items()
                      if tool in (p.allowed_tools or ()))
@@ -296,7 +298,7 @@ def test_no_other_profile_lists_a_coverage_verifier():
     }
     assert holders == {
         PASSIVE_HTTP_VERIFY_TOOL: ["general"],
-        AUTH_TOKEN_TAMPER_TOOL: [AUTH_TAMPER_PROFILE_ID],
+        AUTH_TOKEN_TAMPER_TOOL: [AUTH_TAMPER_PROFILE_ID, "general"],
     }
 
 

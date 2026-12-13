@@ -2665,7 +2665,7 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
                 "arguments": {"url": "http://outside.invalid/x"}}],
     }
     run = _assembled_run(tmp_path, rounds, origin=origin, worker_script=script,
-                         planner_window=19_860)
+                         planner_window=20_060)
     # 19,000 until Iteration 1 slice D added about 120 tokens of vis/clean guidance (system
     # prompt and per-round lineage guidance); 19,200 until Iteration 17 added about 100 tokens
     # of browser E2E session-reuse guidance to the lineage system prompt (prompts/CHANGELOG.md
@@ -2676,8 +2676,11 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
     # (prompts/CHANGELOG.md 2026-12-11 Iter40); 19,750 until Iter42 added verifier_baseline to
     # three profile cards (prompts/CHANGELOG.md 2026-12-12 Iter42); 19,850 until ENH-05 added
     # file_download_verify_flow to the file_download_proof profile card (prompts/CHANGELOG.md
-    # 2026-12-12 ENH-05); 19,860 keeps rounds 14-17 compacting (19,850 and 19,870 both fail
-    # the request equality below).
+    # 2026-12-12 ENH-05); 19,860 until Iter52 Track B rewrote the general profile card and
+    # added three one-call verifiers to it (prompts/CHANGELOG.md 2026-12-13 Iter52 Track B);
+    # 20,060 keeps rounds 14-17 compacting (19,920 is a planner_error; 19,925-20,040, 20,100
+    # and 20,150 fail the request equality below because a round is shrunk again after the
+    # spied projection).
     assert run.result.stop_reason.value == "planner_completed"
     # Each decide request on the wire is exactly the serialized projection of that round.
     sent = [request["input"][1]["content"] for request in run.planner_requests

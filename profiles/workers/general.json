@@ -25,6 +25,8 @@
     "e2e_encrypt_login_password",
     "xss_surface_map",
     "file_download_discover_urls",
+    "file_download_find_candidates",
+    "file_download_verify_flow",
     "cve_applicability",
     "api_verify_public_access",
     "api_verify_field_rule",
@@ -34,13 +36,14 @@
     "param_discover",
     "param_discover_post",
     "verifier_baseline",
-    "passive_http_verify"
+    "passive_http_verify",
+    "auth_token_tamper_verify"
   ],
   "skill_paths": [],
   "selection": {
-    "purpose": "Discovery, authentication, crawling, API policy checks and any work no specialist profile covers.",
-    "deliverable": "Observed pages, routes, inputs, auth contexts and blockers for later specialist workers.",
-    "prerequisites": "None beyond approved HTTP permissions.",
-    "not_for": "Final BOLA, XSS, SQLi or file-download verdicts when the matching proof profile exists; summarizing supplied documents."
+    "purpose": "Discovery, authentication, crawling, API policy and passive header checks, one-call host verification of an observed download or a tampered test credential, and work no specialist covers.",
+    "deliverable": "Observed pages, routes, inputs, auth contexts and blockers for later specialist workers, plus the host-graded verdicts of any one-call verifier it ran.",
+    "prerequisites": "None beyond approved HTTP permissions. A one-call verifier also needs its own input: an observed same-origin download GET, or a declared tamper account's login context and its recorded GET.",
+    "not_for": "Multi-step BOLA/IDOR, XSS, SQLi or host-oracle proofs when the matching specialist profile exists; summarizing supplied documents."
   }
 }

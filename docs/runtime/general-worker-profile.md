@@ -1,5 +1,5 @@
 # 범용 워커 프로필
-수정 일시: 2026-12-09 15:58 KST (UTC+09:00)
+수정 일시: 2026-12-13 KST (UTC+09:00)
 
 [`WorkerProfile.general()`](../../src/base_harness/app.py)은 반복 엔진이 검증한 `IntentTask` 하나를 내장 워커의 실행 설정으로 변환한다. 여기서 ‘범용’은 작업 종류에 관계없이 같은 설정 규칙을 쓴다는 뜻이다. 모든 도구를 기본 제공한다는 뜻은 아니다.
 
@@ -62,6 +62,22 @@ intent-lineage 실행에서만 하네스가 `browser_e2e_session_discover`·`bro
 프로필 파일을 추가하거나 삭제한 결과는 다음 실행에 반영된다. 알 수 없는 ID, 중복 ID, 알 수 없는 필드, 잘못된 형식, 누락된 스킬, 중복된 정규화 경로, `skills/` 밖으로 나가는 심볼릭 링크는 오류가 된다. 누락된 스킬 오류에는 프로필 파일과 `skill_paths` 인덱스 및 경로가 포함된다.
 
 실제 예시는 [도구 정의](../../text_tools/compare_documents.json)와 [워커 프로필](../../profiles/workers/document_comparison.json)을 함께 본다. 기본 `line_diff`는 두 입력을 각각 최대 8,192자까지 받으며, 출력 상한을 따로 지정하지 않으면 전체 diff를 다음 모델 호출의 **입력**으로 보낸다. 컨텍스트가 부족하면 제공자의 오류를 반환하며 자동으로 축약하지 않는다. 공용 도구의 기본 상한과 명시적 출력 제한은 [실행 한도](execution-limits.md)를 따른다.
+
+## `general`의 한 번 호출 호스트 검증기 (Iter52 Track B)
+
+`profiles/workers/general.json`의 `allowed_tools`에 판정을 호스트가 내리는 한 번 호출 검증기 세 개가 있다. 실행 레지스트리에 등록된 경우에만 워커에게 보이고(`effective_tools`가 레지스트리와 교집합을 취한다), 등록되지 않은 실행에서는 스키마도 전달되지 않는다.
+
+| 도구 | 등록 조건 | `general` 서빙 근거 | 판정 증명 |
+|---|---|---|---|
+| `passive_http_verify` | 실험 `passive_http_verify` + 호스트 GET 바인딩 | `HOST_VERIFIER_TOOLS` 결속 프로필이 `general` | 루프의 `HostVerifierAttestation` |
+| `file_download_verify_flow` | 호스트 GET 바인딩이 있고 운영자 다운로드 사례가 없을 때 | 공용 레지스트리 도구. `general`과 `file_download_proof`가 목록에 둔다. 증명 조건(같은 워커의 후보 탐색 실행) 때문에 `file_download_find_candidates`도 함께 둔다 | 루프의 `VerifiedFileDownloadExecution`과 정산의 사슬 재검사 |
+| `auth_token_tamper_verify` | 실험 `private_tools.auth_token_tamper_verify` | 결속 프로필은 `auth_tamper`, `HostVerifierBinding.shared_profiles`에 `general` | 루프의 `HostVerifierAttestation` |
+
+`HostVerifierBinding.serves(profile_id)`가 `Coverage Unlock` 검증기를 받을 프로필을 정한다(`app_worker._task_tooling`). 프로필 목록과 결속이 양쪽 모두 허용해야 워커가 도구를 받는다. 다른 프로필이 목록에 이 이름을 적어도 받지 못한다. 판정 등급(`specialist_verifier`)은 프로필이 아니라 검증기 호출의 증명으로 정해지므로 `general`이 부른 결과도 같은 검사를 거친다. 이 도구들은 공용 레지스트리 도구라 `text_tools/` 매니페스트의 `eligible_profiles`나 프로필의 `private_tools`(전용 텍스트 도구)와는 관계가 없다.
+
+`general`이 `file_download_verify_flow`를 목록에 두므로 `general`이 포함된 모든 프로필 선택 실행에서 `file_download` 계열의 검증기 요구가 켜진다(`verifier_requirements`). `report_finding`은 파일 다운로드 `PASS`/`FAIL`을 받지 않고 `REVIEW`만 받으며, 고정되는 `assurance_policy.reserved_families`에도 `file_download`가 들어간다.
+
+여러 단계의 증명 사슬은 전문 프로필에 남는다: `sqlmap_sqli_scan`·`blind_sqli_verify`(`sqli_proof`), `bola_verify_case`(`bola_idor`), `xss_verify_*`(`xss_proof`), `pentest_oracle`(`pentest_oracle`). 검증은 [`tests/test_general_profile_verifiers.py`](../../tests/test_general_profile_verifiers.py)의 스크립트 시험만 했다. 실제 제공자 플래너가 새 카드로 이 작업을 `general`에 배정하는지는 확인하지 않았다.
 
 ## 숨은 파라미터 탐색 도구 `param_discover` / `param_discover_post`
 
