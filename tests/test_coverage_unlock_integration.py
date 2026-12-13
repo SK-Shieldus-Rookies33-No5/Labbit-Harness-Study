@@ -563,3 +563,77 @@ def test_engine_run_planner_masks_login_user_ids_and_credentials_in_write_policy
     assert allowed_by_policy(send(f"/api/inquiries/{LEAK_USER_ID}/1", "allow-1"))
     assert not send(f"/api/inquiries/{LEAK_USER_ID}/locked/1", "deny-1").allowed
     assert guard.write_ledger.usage()["total"] == 1
+
+
+# Encoded spellings of run secrets in declared paths (P1 review on f918813): a short login
+# user ID percent-encoded in either hex case, and longer values written with mixed-case hex
+# escapes or percent-encoded unreserved letters (`%61` is `a`), none of which the literal
+# variant list spells out.
+SHORT_USER_ID = "qa+4"  # credential test2's login user ID: below the 8-char literal floor
+LONG_USER_ID = "qa+leak:user77"  # credential test1's login user ID
+ENC_CREDENTIAL = "SynthCredValue9931"  # a configured run credential value
+ENC_ALLOW = [
+    {"path": "/api/inquiries/qa%2B4/**", "methods": ["POST"]},
+    {"path": "/api/inquiries/qa%2b4/notes", "methods": ["POST"]},
+    {"path": "/api/users/qa%2bleak%3Auser77/**", "methods": ["POST"]},
+    {"path": "/api/vault/SynthCredV%61lue9931/**", "methods": ["POST"]},
+    # Encoded but not secret: left exactly as declared.
+    {"path": "/%61pi/caf%C3%A9/**", "methods": ["POST"]},
+]
+ENC_DENY = [
+    "/api/inquiries/qa%2b4/locked/**",
+    "/api/admin/qa%2B4",
+    "/api/users/qa%2Bleak%3auser77/x",
+    "/api/vault/Synth%43redV%61lue9931/admin/**",
+    "/api/vault/%53ynthCredValue%39931/raw",  # encoded `S` and `9`
+]
+
+
+def test_engine_run_planner_masks_percent_encoded_secrets_in_write_policy_paths(tmp_path):
+    declared = policy(allow=ENC_ALLOW, deny=ENC_DENY)
+    harness = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",), write_policy=declared),
+            login_credentials=_credentials(test1=LONG_USER_ID, test2=SHORT_USER_ID),
+            credentials={"vault_key": ENC_CREDENTIAL},
+        ),
+        model=ScriptedClient([]),
+    )
+    run_dir = tmp_path / "run-encoded"
+    run_dir.mkdir()
+    engine = harness._build_engine(
+        ObjectiveSpec("Check writes"), run_dir, planner_model=None,
+        revalidator=None, exporter=None,
+    )
+    planner = engine._planner
+    messages = build_decision_messages(
+        ObjectiveSpec("check"), ExplorationState("run"), planner._catalog, LoopLimits(),
+        1, (1, 2, 3, 4), snapshot=planner.snapshot,
+    )
+    manifest = json.loads(messages[1].content)["configured_write_policy"]
+    assert [rule["path"] for rule in manifest["allow"]] == [
+        "/api/inquiries/[masked]/**",
+        "/api/inquiries/[masked]/notes",
+        "/api/users/[masked]/**",
+        "/api/vault/[masked]/**",
+        "/%61pi/caf%C3%A9/**",
+    ]
+    assert manifest["deny"] == [
+        "/api/inquiries/[masked]/locked/**",
+        "/api/admin/[masked]",
+        "/api/users/[masked]/x",
+        "/api/vault/[masked]/admin/**",
+        "/api/vault/[masked]/raw",
+    ]
+    # No raw or encoded spelling of any value reaches the planner.
+    text = "\n".join(message.content for message in messages)
+    for leaked in ("qa%2B4", "qa%2b4", "qa+4", "qa%2bleak", "user77", "lue9931", "SynthCred"):
+        assert leaked not in text
+
+    # Display copy only: enforcement keeps the declared, encoded paths.
+    enforced = engine._worker._executor.guard.write_ledger._policy
+    assert enforced == declared
+    assert [rule.path for rule in enforced.allow] == [rule["path"] for rule in ENC_ALLOW]
+    assert list(enforced.deny) == ENC_DENY
+    assert planner._catalog.get("http_send").declared_write_policy == declared

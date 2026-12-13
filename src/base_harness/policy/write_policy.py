@@ -169,14 +169,15 @@ class WritePolicy:
         Allow and deny paths are operator text, so a run credential or login user ID typed
         into one is masked here with the run's credential matcher (`run_credential_pattern`:
         encoded variants and values of 8+ characters anywhere, shorter ones at token
-        boundaries). Only this copy is masked; the policy object the guard and the write
-        ledger enforce keeps its declared paths."""
+        boundaries). Equivalent percent-encodings (any hex case, encoded unreserved letters,
+        repeated encoding) are caught by `_mask_manifest_path`. Only this copy is masked; the
+        policy object the guard and the write ledger enforce keeps its declared paths."""
         pattern = run_credential_pattern(
             redactions, literals=expand_literal_secrets(redactions)
         )
 
         def path(value: str) -> str:
-            return pattern.sub(MASK, value) if pattern is not None else value
+            return _mask_manifest_path(value, pattern) if pattern is not None else value
 
         return {
             "mode": self.mode,
@@ -208,6 +209,40 @@ class WritePolicy:
             "max_body_bytes": self.max_body_bytes,
             "ruleset": self.ruleset,
         }
+
+
+_MANIFEST_UNQUOTE_ROUNDS = 4
+
+
+def _fully_unquoted(value: str) -> str:
+    """Percent-decode until stable (bounded), so `%2B`, `%2b`, `%61` and `%252B` all decode."""
+    for _ in range(_MANIFEST_UNQUOTE_ROUNDS):
+        decoded = unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    return value
+
+
+def _finds_secret(pattern: re.Pattern[str], text: str) -> bool:
+    """True when `pattern` matches something other than an existing `[masked]` marker."""
+    return any(match.group(0) != MASK for match in pattern.finditer(text))
+
+
+def _mask_manifest_path(value: str, pattern: re.Pattern[str]) -> str:
+    """Mask run secrets in one declared path for the planner manifest (display copy only).
+
+    Raw occurrences are masked in place. Each `/` segment is then percent-decoded; a segment
+    whose decoded form still holds a secret (so it was written in some encoded spelling) is
+    replaced whole, since its encoded bytes cannot be masked partially. If the decoded path
+    still holds a secret afterwards (one spanning segments), the whole path is masked."""
+    masked = pattern.sub(MASK, value)
+    segments = [
+        MASK if _finds_secret(pattern, _fully_unquoted(segment)) else segment
+        for segment in masked.split("/")
+    ]
+    result = "/".join(segments)
+    return MASK if _finds_secret(pattern, _fully_unquoted(result)) else result
 
 
 class WritePolicyError(ValueError):
