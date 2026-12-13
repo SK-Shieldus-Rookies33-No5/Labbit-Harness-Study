@@ -28,6 +28,7 @@ from .judge import (
     INPUT_TOO_LARGE,
     MAX_HANDLES,
     NO_ADMISSIBLE_EVIDENCE,
+    OMISSION_REASONS,
     JudgeCandidate,
     build_judge_packet,
     canonical,
@@ -35,6 +36,7 @@ from .judge import (
     evaluate_judge_packet,
     packet_reaches_model,
     parse_judge_response,
+    public_omission_counts,
 )
 from .model import build_model_client
 from .model.exchanges import ExchangeCapture
@@ -402,7 +404,7 @@ def _request_url(row):
 _PLACEHOLDER = r"\{[A-Za-z0-9_.-]{1,64}\}"
 _PLACEHOLDER_SEGMENT = re.compile(_PLACEHOLDER)
 
-# --- Finding targets (judge-binding-2) ------------------------------------------------------
+# --- Finding targets (judge-binding-3) ------------------------------------------------------
 # A worker writes a finding target as free text: a URL with a method, a note, a query or
 # several URLs and paths ("GET https://h/a?x=1 (JSON)", "https://h /a, /b"), or a route
 # template ("https://h/items/{id}/detail"). _target_bindings reads it under these rules:
@@ -446,6 +448,11 @@ _HEADER_NAME = re.compile(
     r"|:(?:authority|path|scheme|method)"
     r"|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)[\"']?\s*[:=]",
     re.I,
+)
+# A numeric port on a standalone absolute URL, including a short host like "api-gw:8443".
+# Its authority colon cannot introduce a header value. Header syntax elsewhere still wins.
+_URL_PORT = re.compile(
+    r"(?<!\S)https?://[a-z0-9.-]+:(?P<port>[0-9]{1,5})(?=[/?#\s]|$)\S*", re.I | re.ASCII
 )
 _GROUPS = {"(": ")", "[": "]"}
 _QUOTES = "\"'"
@@ -558,6 +565,12 @@ def _header_spans(text):
     matches = list(_HEADER_NAME.finditer(text))
     if not matches:
         return []
+    port_colons = {
+        match.start("port") - 1 for match in _URL_PORT.finditer(text)
+        if 0 < int(match["port"]) <= 65535
+        and match[0].count("://") == 1
+        and _token_subject(match[0]) == ("url", match[0], True)
+    }
     line_end = _next_index(text, "\n")
     escaped = _escaped(text)
     # A backslash-escaped quote never closes a quoted string.
@@ -575,7 +588,7 @@ def _header_spans(text):
             quote_at = index
     spans, stack, position = [], [], 0
     for match in matches:
-        if match.start() < position:
+        if match.start() < position or match.end() - 1 in port_colons:
             continue
         # The groups still open where the header starts, carried from the previous one.
         for char in text[position : match.start()]:
@@ -820,11 +833,19 @@ def _snapshot_conflicts(snap, traffic, raw, run_id, worker, call):
     )
 
 
+def _snapshot_key(row, snap):
+    key = (
+        row.worker_run_id, snap.get("intent_id"), snap.get("finding_check"),
+        snap.get("finding_target"), snap.get("call_id"),
+    )
+    return key if all(isinstance(part, str) for part in key) else None
+
+
 def _packets(source, projection, limit):
     if source.contract_run:
         return
     raw = {(r.worker_run_id, r.id): r for r in source.evidence if r.kind == "traffic"}
-    owned, anchors = {}, {}
+    owned, anchors, archive_snapshots = {}, {}, {}
     for row in projection.rows:
         if row.kind == "traffic":
             owned.setdefault(row.worker_run_id, []).append(row)
@@ -834,9 +855,13 @@ def _packets(source, projection, limit):
                 anchors.setdefault((row.worker_run_id, snap["call_id"]), []).append(
                     (row, snap.get("transaction_id"))
                 )
+                key = _snapshot_key(row, snap)
+                if key is not None:
+                    archive_snapshots.setdefault(key, set()).add(row.id)
     for private, row in projection.summaries:
         summary = json.loads(row.data)
-        private_findings = json.loads(private.data)["findings"]
+        archive_summary = json.loads(private.data)
+        private_findings = archive_summary["findings"]
         cited = [
             {ref["call_id"] for ref in finding["evidence"] if _call_id(ref["call_id"])}
             for finding in private_findings
@@ -892,11 +917,9 @@ def _packets(source, projection, limit):
             check, target = finding.get("check"), finding.get("target")
             # Both copies of the target must name a subject: the public projection may clean
             # or mask the text (a raw control, a secret), so only what both bind binds.
-            raw_target = (
-                private_findings[ordinal].get("target")
-                if ordinal < len(private_findings)
-                else None
-            )
+            archive_finding = private_findings[ordinal] if ordinal < len(private_findings) else {}
+            archive_refs = archive_finding.get("evidence", [])
+            raw_target = archive_finding.get("target")
             bindings = _target_bindings(target, default_origin=default_origin) & (
                 _target_bindings(raw_target, default_origin=default_origin)
             )
@@ -929,16 +952,9 @@ def _packets(source, projection, limit):
                     snap = json.loads(copy.data)
                     if not isinstance(snap, dict) or not _call_id(snap.get("call_id")):
                         continue
-                    key = (
-                        copy.worker_run_id,
-                        snap.get("intent_id"),
-                        snap.get("finding_check"),
-                        snap.get("finding_target"),
-                        snap["call_id"],
-                    )
-                    # A snapshot whose subject fields are not plain strings names no reference.
-                    if all(isinstance(part, str | None) for part in key):
-                        snapshots.setdefault(key, []).append(snap)
+                    key = _snapshot_key(copy, snap)
+                    if key is not None:
+                        snapshots.setdefault(key, {})[copy.id] = snap
             # Unknown archive omissions (including historical cutoff) remain global.
             # A known projection loss is relevant only to the same owner and target.
             # partial_traffic, partial_snapshot and partial_worker_summary are coverage reasons
@@ -957,25 +973,37 @@ def _packets(source, projection, limit):
             admitted = set()
             if not finding.get("evidence"):
                 reasons.append(_fault("missing_anchor"))
-            for ref in finding.get("evidence", []):
+            for ref_index, ref in enumerate(finding.get("evidence", [])):
                 call = ref.get("call_id") if isinstance(ref, dict) else None
-                if not _call_id(call):
+                if (
+                    not _call_id(call)
+                    or ref_index >= len(archive_refs)
+                    or call != archive_refs[ref_index]["call_id"]
+                ):
                     reasons.append(_fault("missing_anchor"))
                     continue
                 if call in admitted:
                     continue
                 admitted.add(call)
-                matches = snapshots.get((worker, intent, check, target, call), [])
-                if not matches or not all(
+                # Public projection can erase a distinction between subjects, or drop one
+                # of several snapshots. Every archived anchor of this exact reference must
+                # survive with its own ID. Still check all matching public witnesses below.
+                archive_key = (
+                    worker, archive_summary.get("intent_id"), archive_finding.get("check"),
+                    raw_target, call,
+                )
+                expected = archive_snapshots.get(archive_key)
+                matches = snapshots.get((worker, intent, check, target, call), {})
+                if not expected or not expected.issubset(matches) or not all(
                     isinstance(snap.get("transaction_id"), str)
                     and (worker, snap["transaction_id"]) in traffic
-                    for snap in matches
+                    for snap in matches.values()
                 ):
                     reasons.append(_fault("missing_anchor"))
                     continue
                 if any(
                     _snapshot_conflicts(snap, traffic, raw, source.run_id, worker, call)
-                    for snap in matches
+                    for snap in matches.values()
                 ):
                     reasons.append(_fault("snapshot_mismatch"))
                     continue
@@ -1024,10 +1052,12 @@ def _packets(source, projection, limit):
 
 # Recorded verbatim in every assessment document (additive key of judge-assessment-2).
 SELECTION_POLICY = (
-    "judge-selection-5. Complete zero-byte HTTP captures admit status and header evidence. "
+    "judge-selection-6. Each cited reference must retain all its archived anchor IDs under "
+    "the same subject in the public projection. "
+    "Complete zero-byte HTTP captures admit status and header evidence. "
     "An uncited finding has a missing anchor. A snapshot and its capture may differ in "
     "body.bytes alone when the stored capture's value is the size of its stored text. "
-    "Finding targets bind under judge-binding-2 ("
+    "Finding targets bind under judge-binding-3 (URL authority ports are not headers, "
     "route templates with a "
     "literal segment, and a bare \"[METHOD] /path\" target bound to its owner's one captured "
     "origin only when the owner's whole traffic is loaded): a packet with no admissible entry, "
@@ -1144,6 +1174,24 @@ def _budget_exceeded(summary):
     return int(codes.get("JUDGE_BUDGET_EXCEEDED", 0)) if isinstance(codes, dict) else 0
 
 
+def _omission_text(record):
+    return ", ".join(
+        f"`{reason}` ×{count}"
+        for reason, count in public_omission_counts(record.get("omission_reasons")).items()
+    )
+
+
+def _omission_summary(document):
+    totals = _omission_text(document["summary"])
+    if not totals:
+        return ""
+    lines = [f"- 근거 생략 횟수: {totals}"]
+    for item in document["assessments"]:
+        if reasons := _omission_text(item):
+            lines.append(f"  - {_cell(item['item_id'])}: {reasons}")
+    return "\n".join(lines)
+
+
 def _verdict_table(assessments):
     if not assessments:
         return "기록된 심사 결과 없음."
@@ -1172,11 +1220,13 @@ def _markdown(document):
     # Every untrusted string either stays inside a JSON code block, where a JSON string
     # cannot introduce a new line beginning with a closing fence or a decision header,
     # or passes through _cell/_code_cell, which keep it on one escaped table-cell line.
+    omissions = _omission_summary(document)
     return (
         "# Detached judge assessment\n\n"
         + CAVEAT
         + "\n\n"
         + _verdict_summary(document)
+        + (f"\n{omissions}" if omissions else "")
         + "\n\n## 판정 결과 요약\n\n"
         + _verdict_table(document["assessments"])
         + "\n\n"
@@ -1292,6 +1342,11 @@ def run(args):
                 # The first answer's own disposition: rejected by the strict parser.
                 capture.finish_judge(call_id, "JUDGE_INVALID_FORMAT", "REVIEW")
             graded[index] = asdict(replace(assessment, exchange_call_id=linked))
+            omissions = Counter(
+                reason if reason in OMISSION_REASONS else "unknown"
+                for reason in packet.omitted_reasons
+            )
+            graded[index]["omission_reasons"] = dict(sorted(omissions.items()))
     # Recorded in source order, index for index with packet_manifests.
     assessments = [graded[index] for index in range(len(selected))]
     if config.base_url:
@@ -1303,6 +1358,9 @@ def run(args):
     else:
         origin = f"{config.api_format}://local"
     counts = Counter(a["verdict"] for a in assessments)
+    omission_counts = Counter()
+    for assessment in assessments:
+        omission_counts.update(assessment["omission_reasons"])
     projected_summary_ids = {copy.id for _, copy in projection.summaries}
     document = {
         "schema_version": "judge-assessment-2",
@@ -1331,6 +1389,8 @@ def run(args):
             "capped_items": len(packets) - len(assessments),
             "verdicts": {k: counts[k] for k in ("PASS", "FAIL", "REVIEW")},
             "reason_codes": dict(sorted(Counter(a["reason_code"] for a in assessments).items())),
+            # Occurrences across assessed manifests, including archive coverage reasons.
+            "omission_reasons": dict(sorted(omission_counts.items())),
             # Logical calls linked to the exchange capture: one per packet that reached it.
             "model_calls": sum(a["exchange_call_id"] is not None for a in assessments),
         },

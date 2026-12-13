@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-13 20:16 KST (UTC+09:00)
+수정 일시: 2026-12-13 21:49 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -739,6 +739,27 @@ Linux, Python 3.12.14에서 `uv run --locked pytest -o addopts= -q tests/test_ju
 교차 검토에서 지적한 정상 종료 누락을 `164dbb0`에서 재현했다. 같은 워커 증거와 Judge 설정으로 UI 실행을 `planner_completed`, `max_rounds`, `max_total_intents`로 끝내면 세 경우 모두 Judge 호출이 0회였다. 별도 CLI 사례에서는 보고서 게시 실패를 매니저가 `failed / planner_aborted`로 기록하면서 앞선 워커 증거만으로 Judge가 호출됐다.
 
 후속 수정에서 CLI와 UI는 같은 함수로 심사 대상을 결정한다. Judge를 선택하고 보고서 게시가 성공했으면 정상 종료와 워커 증거가 있는 플래너 중단을 심사한다. 위 세 UI 정상 종료 사례에서 각각 모의 Judge 호출 1회와 공개 요약의 `FAIL` 1건을 확인했다. 증거 없는 중단, Judge 미선택, 증거 수집 뒤 취소, 보고서 게시 실패는 모두 건너뛰었다. Linux, Python 3.12.14에서 `uv run --locked pytest tests/test_judge_post_run.py` 90건, `uv run --locked pytest tests/test_ui_run_attachments.py` 19건이 통과했다. `uv run --locked ruff check`에서 변경 줄의 진단은 0건이었고 변경 파일 전체의 기존 진단 50건은 그대로였다. 실제 제공자 검증과 후속 수정의 독립 재검토는 미실시다.
+
+### 12월 13일 — Iter56 닫힌 아카이브의 Judge 근거 생략
+
+기준 `65eee98`. 인수 기준은 명시된 URL의 같은 워커 캡처를 복원하고, 원본 참조와 공개 사본의 연결을 증명할 수 없는 항목은 모델 호출 0회로 남기며, 운영자가 각 판정과 전체 요약에서 생략 사유별 횟수를 읽을 수 있는 것이다.
+
+| 단계 | 근거가 빠지는 조건 |
+|---|---|
+| 아카이브 판독·대상 선정 | 리비전·해시·소유권 검증 오류는 심사 전에 실패한다. 계약 실행, 적격 워커 요약 없음, 판정·전문 점검 필터는 대상 수에 반영된다. 요약 자체가 공개 투영에서 빠지면 `unavailable_worker_summaries`에 기록한다. |
+| 발견의 참조 조회 | 인용 없음, 잘못된 호출 ID, 해당 워커·인텐트·점검·대상·호출의 스냅샷이나 해당 거래의 공개 사본이 없으면 `missing_anchor`. 같은 호출의 스냅샷 하나라도 캡처와 충돌하면 `snapshot_mismatch`. 원본·공개 URL이 발견의 대상에 함께 속하지 않으면 `target_mismatch`. 같은 호출 ID의 성공 활동이 정확히 한 건이라는 조건이 깨지면 `unaccepted_activity`. |
+| 거래를 패킷에 편입 | 실행·워커·인텐트·거래 식별자 불일치(`foreign`), 폐기 또는 도구 외 출처(`discarded`, `source_not_tool`), 비어 있거나 모호한 식별자(`ambiguous_id`), 전달 실패·유효하지 않은 HTTP 상태나 요청(`delivery`), 인용 가능한 응답 부재(`empty_response`), 잘못된 레코드(`invalid_record`)를 제외한다. 모든 후보가 빠지면 호스트가 `JUDGE_NO_ADMISSIBLE_EVIDENCE`를 기록한다. |
+| 함께 기록되는 생략 | 아카이브가 일부만 있으면 `partial_<kind>`, 같은 대상 거래의 공개 투영 손실은 `partial_item_traffic`가 붙는다. `duplicate_capture`는 앞선 거래가 이미 채택됐을 때만 생긴다. 거래 수 상한은 최소 1이고 넘친 수는 `capped_count`에만 기록한다. 빈 패킷은 항목 수 상한과 시간 예산을 소모하지 않는다. |
+
+`judge-selection-6`에서 원본 스냅샷 ID를 공개 사본과 대조한다. 이전에는 URL의 자격증명 매개변수를 제거한 뒤 대상이 같아진 다른 스냅샷이 인용을 대신하거나, 같은 인용의 충돌 스냅샷이 투영되지 않아도 남은 사본만으로 모델을 호출했다. 두 SQLite 회귀 사례에서 수정 전 모의 제공자 요청 1회, 수정 후 `missing_anchor`와 요청 0회를 확인했다. 대상이 원본에서도 일치하고 양쪽에서 동일하게 가려지면 정상 채택한다.
+
+`judge-binding-3`은 독립된 HTTP(S) URL 안의 숫자 포트를 구분한다. 기준 코드에서는 첫 URL의 `api-gw:8443`을 헤더 이름과 값으로 읽어 같은 줄의 다음 명시적 URL까지 숨겼다. 정상 캡처가 이 두 번째 URL에 있을 때 모의 요청이 0회에서 1회가 되었다. 실제 헤더 값에만 있는 URL, 여러 출처 옆의 맨 경로, 다른 출처의 같은 경로는 계속 거부한다.
+
+호스트는 선택된 각 패킷의 `omitted_reasons` 발생 횟수를 판정 행의 `omission_reasons`에, 그 합을 JSON `summary.omission_reasons`에 쓴다. 항목 상한으로 제외된 패킷은 이 합계에 들어가지 않는다. 운영자는 분리된 Markdown, 실행 보고서의 Layer 3 절, Judge 요약 API에서 사유 코드와 횟수를 확인한다. 이전 JSON의 개별 사유는 `packet_manifests[].omitted_reasons`에 있다.
+
+Linux, Python 3.12.14에서 `PYTHONPATH=src .venv/bin/pytest -o addopts= -q tests/test_judge*.py tests/test_replay_judge_policy.py tests/test_ui_node_trace.py` 1,036건 통과. `node --test artex-web/src/lib/harness-report.test.mjs` 16건 통과. 새 생략 목록을 포함한 실제 렌더링을 기존 Markdown 판독기에 입력해 3개 행과 빈 패킷 2개의 사유 코드를 복원했다. 수정한 Python 파일 전체에 대한 `ruff check`와 `git diff --check`가 통과했다.
+
+예시 실행 `5ec01854`의 사본은 이 작업에서 확보하지 못해 11개 항목의 원인 분포는 미확인이다. 실제 제공자는 호출하지 않았다. 이번 단독 작업에서 Claude의 독립 설계 검토와 구현 검토는 모두 미실시다.
 
 ## 6. 테스트 자체의 결함과 재현 조건
 

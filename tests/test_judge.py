@@ -8,7 +8,7 @@ import pytest
 from test_assessment_source import RUN, _v2_case
 from test_private_model_exchanges import KEY, body, model, response
 
-from base_harness import judge, judge_cli
+from base_harness import judge, judge_cli, judge_post_run
 from base_harness.errors import ModelError, ModelExchangeCaptureError
 from base_harness.judge import (
     JudgeCandidate,
@@ -2318,6 +2318,84 @@ def test_cli_uncited_finding_explains_missing_anchor(tmp_path, monkeypatch):
     assert doc["assessments"][0]["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
 
 
+@pytest.mark.parametrize(("target", "admitted"), [
+    ("https://api-gw:8443/other " + URL, True),
+    ("https://api-gw:8443/other Origin: " + URL, False),
+    ("X-Forwarded-Host: https://api-gw:8443/other " + URL, False),
+    ("/check https://sample.invalid:443/other https://api-gw:8443/other", False),
+    ("/check https://api-gw:8443/other https://sample.invalid/other", False),
+    ("https://api-gw:8443/check", False),
+])
+def test_cli_host_port_in_target_is_an_authority(tmp_path, monkeypatch, target, admitted):
+    manifest, assessment = _judge_once(tmp_path, monkeypatch, target, send=admitted)
+    assert [e["transaction_id"] for e in manifest["entries"]] == (["public-tx"] if admitted else [])
+    assert assessment["reason_code"] == (
+        "JUDGE_ASSESSED" if admitted else "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+    )
+
+
+def test_cli_omission_counts_keep_occurrences_and_item_ownership(tmp_path, monkeypatch):
+    root, path, _ = archive(tmp_path)
+
+    def edit(doc):
+        findings = doc["state"]["summaries"][0]["findings"]
+        findings.extend([
+            findings[0] | {"evidence": [{"call_id": "absent-a"}, {"call_id": "absent-b"}]},
+            findings[0] | {"evidence": []},
+        ])
+
+    edit_report(path, edit)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(judge_cli, "build_model_client", lambda *a, **k: model(
+        lambda r: response(body(json.dumps(ANSWER)))
+    ))
+    assert judge_cli.main(args) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    assert doc["summary"]["model_calls"] == 1
+    assert doc["summary"]["omission_reasons"] == {"missing_anchor": 3}
+    assert [a["omission_reasons"] for a in doc["assessments"]] == [
+        {}, {"missing_anchor": 2}, {"missing_anchor": 1},
+    ]
+    markdown = (out / "judge_assessment.md").read_text().split("## Source")[0]
+    for report in (markdown, judge_post_run._section(doc)):
+        assert "`missing_anchor` ×3" in report
+        for ordinal, count in [(1, 2), (2, 1)]:
+            item_id = f"worker-a/finding/{ordinal}"
+            row = next(line for line in report.splitlines() if item_id in line)
+            assert f"`missing_anchor` ×{count}" in row
+        assert URL not in report and "absent-a" not in report
+
+
+def test_cli_projected_target_collision_cannot_supply_an_anchor(tmp_path, monkeypatch):
+    def snapshots(base):
+        # This different archived subject projects to the exact same URL as the finding.
+        return [base | {"finding_target": URL + "?access_token=other-subject"}]
+
+    code, doc, sent = _anchor_case(tmp_path, monkeypatch, _cited(1), snapshots)
+    assert code == 0 and sent == []
+    assert doc["packet_manifests"][0]["entries"] == []
+    assert doc["assessments"][0]["omission_reasons"] == {"missing_anchor": 1}
+
+
+def test_cli_matching_archived_subject_survives_target_redaction(tmp_path, monkeypatch):
+    manifest, assessment = _judge_once(tmp_path, monkeypatch, URL + "?access_token=other-subject")
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    assert assessment["omission_reasons"] == {}
+    assert "other-subject" not in manifest["subject_summary"]
+
+
+def test_cli_lost_sibling_snapshot_blocks_the_reference(tmp_path, monkeypatch):
+    def snapshots(base):
+        wrong = json.loads(json.dumps(base))
+        wrong["masked_transaction"]["response"]["body"]["text"] = "{invalid JSON"
+        return [base, wrong | {"snapshot_id": "unprojectable-sibling"}]
+
+    code, doc, sent = _anchor_case(tmp_path, monkeypatch, _cited(2), snapshots)
+    assert code == 0 and sent == []
+    assert doc["packet_manifests"][0]["entries"] == []
+    assert doc["assessments"][0]["omission_reasons"] == {"missing_anchor": 1}
+
+
 def _copies(n, change=lambda i, snap: None):
     """n snapshots of the same call that differ only in citation metadata, then `change`."""
 
@@ -2403,6 +2481,8 @@ def test_cli_snapshot_without_projected_traffic_is_missing_anchor(tmp_path, monk
     # The verified reader adds the global partial_traffic for the snapshot's absent transaction.
     assert manifest["entries"] == []
     assert manifest["omitted_reasons"] == ["missing_anchor", "partial_traffic"]
+    assert doc["summary"]["omission_reasons"] == {"missing_anchor": 1, "partial_traffic": 1}
+    assert doc["assessments"][0]["omission_reasons"] == {"missing_anchor": 1, "partial_traffic": 1}
     assert sent == []
 
 

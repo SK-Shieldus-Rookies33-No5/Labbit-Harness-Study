@@ -1,6 +1,6 @@
 """Judge snapshot integrity: what may differ between a finding's snapshot and its capture.
 
-Contract owner: judge_cli._snapshot_conflicts (selection policy judge-selection-5). A wrong
+Contract owner: judge_cli._snapshot_conflicts. A wrong
 answer either drops an honest finding (snapshot_mismatch, observed in run 7bf1258c for
 api_internal_info_disclosure_auth_introspect: body.bytes 742 in the snapshot, 709 in the
 traffic row, same body text) or admits a snapshot of other bytes.
@@ -134,5 +134,5 @@ def test_identity_fields_are_never_relaxed(key):
 
 
 def test_selection_policy_names_the_rule():
-    assert SELECTION_POLICY.startswith("judge-selection-5.")
+    assert SELECTION_POLICY.startswith("judge-selection-6.")
     assert "body.bytes alone" in SELECTION_POLICY

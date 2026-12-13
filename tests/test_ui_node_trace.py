@@ -353,6 +353,22 @@ def test_judge_summary_of_another_run_or_a_failed_pass(run_root):
     }
 
 
+def test_judge_summary_returns_only_host_omission_labels(run_root):
+    run_dir = run_root / _RUN
+    (run_dir / "judge").mkdir()
+    document = _judge_document()
+    counts = {"snapshot_mismatch": 2, _API_KEY: 1, "foreign": True, "missing_anchor": -1}
+    document["summary"]["omission_reasons"] = counts
+    document["assessments"][1]["omission_reasons"] = counts
+    (run_dir / "judge" / "judge_assessment.json").write_text(json.dumps(document))
+
+    summary = read_judge_summary(run_dir, _RUN)
+    assert summary["omission_reasons"] == {"snapshot_mismatch": 2}
+    assert summary["items"][1]["omission_reasons"] == {"snapshot_mismatch": 2}
+    assert "omission_reasons" not in summary["items"][0]
+    assert _API_KEY not in json.dumps(summary)
+
+
 def test_http_routes_validate_queries_and_owners(run_root, tmp_path):
     _write_worker_log(run_root / _RUN)
     service = _service(tmp_path, run_root)

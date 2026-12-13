@@ -93,6 +93,18 @@ _CHAIN_FAULTS = frozenset(
     }
 )
 
+OMISSION_REASONS = _BENIGN_OMISSIONS | _COVERAGE_OMISSIONS | _CHAIN_FAULTS
+
+
+def public_omission_counts(counts):
+    """Only host-defined reason labels and positive integer counts may leave the summary."""
+    if not isinstance(counts, dict):
+        return {}
+    return {
+        reason: counts[reason] for reason in sorted(OMISSION_REASONS | {"unknown"})
+        if type(counts.get(reason)) is int and counts[reason] > 0
+    }
+
 
 def canonical(value):
     return json.dumps(

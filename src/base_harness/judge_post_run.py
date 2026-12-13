@@ -355,6 +355,8 @@ def _section(document: dict) -> str:
         + (", ".join(f"{_code(key)} {count}" for key, count in sorted(tiers.items())) or "없음")
         + "\n",
     ]
+    if omissions := judge_cli._omission_summary(document):
+        lines.append(omissions + "\n")
     if not assessments:
         lines.append("\nJudge가 판정할 수 있는 항목이 없었다.\n")
         return "".join(lines)

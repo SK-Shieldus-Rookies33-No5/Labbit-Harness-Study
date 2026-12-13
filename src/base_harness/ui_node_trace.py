@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from base_harness.discovery_release import trace_decision_content, trace_restricted
+from base_harness.judge import public_omission_counts
 from base_harness.model.exchanges import (
     ExchangeArchiveNotClosedError,
     ExchangeSchemaError,
@@ -650,6 +651,8 @@ def read_judge_summary(run_dir: Path, run_id: str) -> dict[str, Any]:
             "verdict": item.get("verdict") if item.get("verdict") in _JUDGE_VERDICTS else "REVIEW",
             "assurance_tier": _token(item.get("assurance_tier")),
             "reason_code": _token(item.get("reason_code")),
+            **({"omission_reasons": public_omission_counts(item["omission_reasons"])}
+               if "omission_reasons" in item else {}),
             "rationale": _clip(item.get("rationale"), MAX_JUDGE_RATIONALE_CHARS)[0],
         }
         for item in assessments[:MAX_JUDGE_ITEMS]
@@ -663,6 +666,8 @@ def read_judge_summary(run_dir: Path, run_id: str) -> dict[str, Any]:
         "capped_items": _count(summary.get("capped_items")),
         "judged_items": len(assessments),
         "budget_exceeded": _count(codes.get("JUDGE_BUDGET_EXCEEDED", 0)),
+        **({"omission_reasons": public_omission_counts(summary["omission_reasons"])}
+           if "omission_reasons" in summary else {}),
         "verdicts": {key: _count(verdicts.get(key)) for key in _JUDGE_VERDICTS},
         "tiers": dict(sorted(tiers.items())),
         "items": items,
