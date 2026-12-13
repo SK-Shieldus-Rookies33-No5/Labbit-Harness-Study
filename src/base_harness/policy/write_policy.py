@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, unquote, urlsplit
+from xml.parsers import expat
 
 import httpx
 
@@ -102,7 +103,6 @@ _MIME_PARAMETER = re.compile(
     rf'({_HEADER_TOKEN}|"((?:[^"\\\x00-\x1f\x7f]|\\[ -~])*)")',
 )
 _MULTIPART_BOUNDARY = re.compile(r"[0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-]")
-_XML_NAME = re.compile(r"<\s*/?\s*([A-Za-z_][\w.:-]*)|\s([A-Za-z_][\w.:-]*)\s*=\s*[\"']")
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,14 +458,73 @@ def _credential_field(name: str) -> bool:
     )
 
 
-def _json_names(value: object, out: list[str]) -> None:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            out.append(str(key))
-            _json_names(item, out)
-    elif isinstance(value, list):
-        for item in value:
-            _json_names(item, out)
+class _JsonObject(list):  # type: ignore[type-arg]
+    """One JSON object as its (key, value) members in order, duplicates kept."""
+
+
+# Containers a screened JSON text may nest; deeper texts are refused on every interpreter.
+_JSON_MAX_DEPTH = 256
+
+
+class _JsonTooDeep(ValueError):
+    """A JSON text nested deeper than the decoder can follow."""
+
+
+def _json_names(text: str) -> list[str]:
+    """Every member name of a JSON text in document order, duplicate keys included.
+
+    `json.loads` keeps only the last of duplicate keys, which a server may not do, so objects
+    are kept as member lists. Raises ValueError for invalid JSON and `_JsonTooDeep` for
+    nesting deeper than `_JSON_MAX_DEPTH` containers (a fixed bound, not the interpreter's
+    recursion limit) or than the decoder can follow; the walk itself is iterative."""
+    try:
+        document = json.loads(text, object_pairs_hook=_JsonObject)
+    except RecursionError as exc:
+        raise _JsonTooDeep("json nesting too deep") from exc
+    names: list[str] = []
+    stack: list[tuple[object, int]] = [(document, 0)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, list) and depth >= _JSON_MAX_DEPTH:
+            raise _JsonTooDeep("json nesting too deep")
+        if isinstance(value, _JsonObject):
+            for key, _item in value:
+                names.append(str(key))
+            stack.extend((item, depth + 1) for _key, item in reversed(value))
+        elif isinstance(value, list):
+            stack.extend((item, depth + 1) for item in reversed(value))
+    return names
+
+
+def _xml_names(text: str) -> list[str] | None:
+    """Element and attribute names of a well-formed XML text, each with its local name.
+
+    Expat parses strictly: malformed XML, a DOCTYPE, or any entity declaration is None
+    (refused), so no entity expansion or DTD-driven reading differs from what is screened."""
+    names: list[str] = []
+
+    def refuse(*_arguments: object) -> None:
+        raise ValueError("xml declarations are refused")
+
+    def start(name: str, attributes: dict[str, str]) -> None:
+        for item in (name, *attributes):
+            names.append(item)
+            local = item.rpartition(":")[2]
+            if local != item:
+                names.append(local)
+
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.StartDoctypeDeclHandler = refuse
+    parser.EntityDeclHandler = refuse
+    parser.UnparsedEntityDeclHandler = refuse
+    parser.ExternalEntityRefHandler = refuse
+    parser.StartElementHandler = start
+    try:
+        parser.Parse(text, True)
+    except (expat.ExpatError, ValueError, RecursionError):
+        return None
+    return names
 
 
 def _mime_parameters(suffix: str) -> dict[str, str] | None:
@@ -524,10 +583,18 @@ _MULTIPART_PART_HINT = (
 _MULTIPART_NAME_STAR_HINT = (
     "multipart part uses an encoded name* parameter; use a plain name=\"field\""
 )
+_MULTIPART_BOUNDARY_STAR_HINT = (
+    "multipart Content-Type has an extended boundary* parameter; send one plain boundary=..."
+)
+_MULTIPART_ENCODING_HINT = (
+    "multipart part has a Content-Transfer-Encoding other than 7bit, 8bit or binary; send the "
+    "value unencoded and drop that header"
+)
 _MULTIPART_NESTED_HINT = "multipart part has a multipart Content-Type; nested multipart is refused"
 _MULTIPART_PART_TYPE_HINT = (
     "multipart part has an invalid Content-Type, or a JSON, form or XML part whose value does "
-    "not parse; fix the part or drop its Content-Type"
+    "not parse (XML with a DOCTYPE or entity declaration is refused); fix the part or drop "
+    "its Content-Type"
 )
 
 
@@ -538,6 +605,8 @@ def _multipart_names(body: str, parameters: str) -> list[str]:
     before a delimiter is inspected, so no smuggled part goes unscreened. The names of a JSON,
     form or XML part are screened too (a credential field nested in a typed part)."""
     parsed = _mime_parameters(parameters)
+    if parsed is not None and any(name.startswith("boundary*") for name in parsed):
+        raise _Unreadable(_MULTIPART_BOUNDARY_STAR_HINT)  # RFC 2231 spellings, fail closed
     boundary = parsed.get("boundary", "") if parsed is not None else ""
     if not _MULTIPART_BOUNDARY.fullmatch(boundary):
         raise _Unreadable(_MULTIPART_BOUNDARY_HINT)
@@ -583,6 +652,9 @@ def _multipart_names(body: str, parameters: str) -> list[str]:
         ):
             raise unreadable(_MULTIPART_PART_HINT)
         names.append(fields["name"])
+        encoding = headers.get("content-transfer-encoding")
+        if encoding is not None and encoding.lower() not in {"7bit", "8bit", "binary"}:
+            raise _Unreadable(_MULTIPART_ENCODING_HINT)  # base64 or QP hides the value
         if "content-type" in headers:
             media_type, semicolon, arguments = headers["content-type"].partition(";")
             media_type = media_type.rstrip(" \t").lower()
@@ -600,9 +672,14 @@ def _multipart_names(body: str, parameters: str) -> list[str]:
                 names.extend(nested)
                 continue
         if content.lstrip(" \t\r\n").startswith(("{", "[")):
-            # Defence in depth: a server may JSON-decode an untyped text field itself.
-            nested = _typed_names("application/json", content)
-            names.extend(nested or ())
+            # Defence in depth: a server may JSON-decode an untyped text field itself. Text
+            # that is not JSON is a plain value; JSON too deep to read is refused.
+            try:
+                names.extend(_json_names(content))
+            except _JsonTooDeep as exc:
+                raise _Unreadable(_MULTIPART_PART_TYPE_HINT) from exc
+            except ValueError:
+                pass
     return names
 
 
@@ -617,14 +694,11 @@ def _typed_kind(kind: str) -> bool:
 
 def _typed_names(kind: str, body: str) -> list[str] | None:
     """Field names of a non-empty JSON, form or XML text (`kind` "" means JSON), or None."""
-    names: list[str] = []
     if kind == "application/json" or kind.endswith("+json") or not kind:
         try:
-            document = json.loads(body)
+            return _json_names(body)
         except ValueError:
             return None
-        _json_names(document, names)
-        return names
     if kind == "application/x-www-form-urlencoded":
         try:
             pairs = parse_qsl(body, keep_blank_values=True, strict_parsing=True)
@@ -632,9 +706,7 @@ def _typed_names(kind: str, body: str) -> list[str] | None:
             return None
         return [name for name, _value in pairs]
     if kind in {"application/xml", "text/xml"} or kind.endswith("+xml"):
-        for element, attribute in _XML_NAME.findall(body):
-            names.append(element or attribute)
-        return names
+        return _xml_names(body)
     return None
 
 

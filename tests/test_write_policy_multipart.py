@@ -19,6 +19,7 @@ HTTP stays inside httpx.MockTransport; no socket is opened.
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 import httpx
@@ -204,6 +205,8 @@ def test_executor_refusal_of_a_credential_part_spends_and_sends_nothing():
 
 _B = "B"
 _TYPE = f"multipart/form-data; boundary={_B}"
+_B64_CREDENTIAL = base64.b64encode(b'{"newPassword":"x"}').decode()
+_DEEP_JSON = "[" * 6_000 + '{"password":"x"}' + "]" * 6_000  # past _JSON_MAX_DEPTH
 
 
 def _body(*parts: list[str], closing: str = f"--{_B}--") -> str:
@@ -252,6 +255,37 @@ def _body(*parts: list[str], closing: str = f"--{_B}--") -> str:
         # Nested multipart.
         (_body(_part(_B, "files", "--C--", "Content-Type: multipart/mixed; boundary=C")),
          _TYPE, "nested multipart"),
+        # Review P1-1: RFC 2231 boundary* alone, beside boundary, or continued (boundary*0).
+        (_body(_part(_B, "title", "x")), "multipart/form-data; boundary*=UTF-8''B",
+         "boundary*"),
+        (_body(_part(_B, "title", "x")), f"{_TYPE}; boundary*=UTF-8''C", "boundary*"),
+        (_body(_part(_B, "title", "x")), f"{_TYPE}; boundary*0=C", "boundary*"),
+        # Review P1-2: a transfer encoding hides the value (and a typed part's names).
+        (_body(_part(_B, "data", _B64_CREDENTIAL, "Content-Type: application/json",
+                     "Content-Transfer-Encoding: base64")), _TYPE, "Content-Transfer-Encoding"),
+        (_body(_part(_B, "title", "x", "Content-Transfer-Encoding: quoted-printable")), _TYPE,
+         "Content-Transfer-Encoding"),
+        (_body(_part(_B, "title", "x", "Content-Transfer-Encoding: x-unknown")), _TYPE,
+         "Content-Transfer-Encoding"),
+        # Review P1-3: a duplicate key json.loads would discard, typed and untyped.
+        (_body(_part(_B, "data", '{"profile":{"newPassword":"x"},"profile":{}}',
+                     "Content-Type: application/json")), _TYPE, "credential"),
+        (_body(_part(_B, "data", '{"a":[{"pin":"x"}],"a":0}')), _TYPE, "credential"),
+        # ... and JSON nested past the decoder's depth, typed and untyped (fail closed).
+        (_body(_part(_B, "data", _DEEP_JSON, "Content-Type: application/json")), _TYPE,
+         "does not parse"),
+        (_body(_part(_B, "data", _DEEP_JSON)), _TYPE, "does not parse"),
+        # Review P1-4: legal XML names the old regex missed, and malformed or DTD XML.
+        (_body(_part(_B, "data", '<ñpassword>x</ñpassword>', "Content-Type: text/xml")),
+         _TYPE, "credential"),
+        (_body(_part(_B, "data", '<a ñpin="x"/>', "Content-Type: application/xml")),
+         _TYPE, "credential"),
+        (_body(_part(_B, "data", '<a:p xmlns:a="u"><a:otp>x</a:otp></a:p>',
+                     "Content-Type: application/soap+xml")), _TYPE, "credential"),
+        (_body(_part(_B, "data", "<a><b></a>", "Content-Type: text/xml")), _TYPE,
+         "does not parse"),
+        (_body(_part(_B, "data", '<!DOCTYPE a [<!ENTITY e "x">]><a>&e;</a>',
+                     "Content-Type: text/xml")), _TYPE, "DOCTYPE"),
         # Time-delay payload in a part value, LF shape and CRLF shape.
         (R19_BODY.replace("harmless", "1 OR sleep(5)"), R19_TYPE, "time-delay"),
         (_body(_part(_B, "title", "x';WAITFOR DELAY '0:0:5'--")), _TYPE, "time-delay"),
@@ -290,6 +324,15 @@ def test_max_body_bytes_is_enforced_on_the_respelled_bytes():
         _body(_part(_B, "data", '{"title":"t","csrfToken":"c"}', "Content-Type: application/json"),
               _part(_B, "extra", "", "Content-Type: application/json")),
         # A file part with a non-text type and an untyped value that is not JSON.
+        # Identity transfer encodings, benign duplicate keys and namespaced XML.
+        _body(_part(_B, "title", "x", "Content-Transfer-Encoding: 8bit"),
+              _part(_B, "content", "y", "Content-Transfer-Encoding: BINARY")),
+        _body(_part(_B, "data", '{"title":"a","title":"b"}', "Content-Type: application/json")),
+        # JSON exactly at the fixed depth bound still reads.
+        _body(_part(_B, "data", "[" * 255 + '{"title":"t"}' + "]" * 255,
+                    "Content-Type: application/json")),
+        _body(_part(_B, "data", '<x:q xmlns:x="u" x:lang="ko"><title>t</title></x:q>',
+                    "Content-Type: text/xml")),
         _body(_part(_B, "attachments", "GIF89a", "Content-Type: image/gif"),
               _part(_B, "title", "{curly title")),
     ],
@@ -300,3 +343,21 @@ def test_paired_multipart_allows_are_not_swallowed(body):
         SEND, _resolve(_call(body, _TYPE)), worker_run_id=WORKER, call_id="c",
     )
     assert decision.allowed and decision.approval_ref == "WRITE-POLICY-0", decision.reason
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [
+        ('{"profile":{"pin":"x"},"profile":{}}', "application/json"),  # duplicate key
+        (_DEEP_JSON, "application/json"),  # past the decoder's depth
+        ('<!DOCTYPE a [<!ENTITY e "x">]><a>&e;</a>', "application/xml"),
+        ("<ñpasscode>x</ñpasscode>", "text/xml"),
+        ("<a><b></a>", "text/xml"),
+    ],
+)
+def test_whole_json_and_xml_bodies_share_the_strict_readers(body, content_type):
+    run = Run(policy(allow=ALLOW))
+    decision = run.guard.check(SEND, _call(body, content_type), worker_run_id=WORKER,
+                               call_id="c")
+    assert denied(decision, WRITE_POLICY_BODY_DENIED), decision
+    assert run.ledger.usage()["total"] == 0
