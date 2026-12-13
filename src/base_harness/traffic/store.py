@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,6 +66,10 @@ class TrafficNotConfigured(FileNotFoundError):
 
 class TrafficStoreClosedError(TrafficError, RuntimeError):
     """Raised when attempting to access a closed TrafficStore."""
+
+
+class _DuplicateTransaction(ValueError):
+    """The final run, worker and transaction key is already in use."""
 
 
 class _TrafficWriteDenied(TrafficSchemaError):
@@ -180,19 +184,35 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
         )
         """
     )
-    columns = {
-        row[1]
-        for row in db.execute("PRAGMA main.table_info(traffic_entries)").fetchall()
-    }
-    if not _EXPECTED_COLUMNS.issubset(columns):
-        missing = sorted(_EXPECTED_COLUMNS - columns)
-        raise TrafficSchemaError(
-            f"traffic_entries table is missing required columns: {missing}"
-        )
     db.execute(
         "CREATE TABLE IF NOT EXISTS main.capture_script_elements "
         "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL)"
     )
+    columns = {r[1]: r for r in db.execute("PRAGMA main.table_info(traffic_entries)")}
+    indexes = db.execute("PRAGMA main.index_list(traffic_entries)").fetchall()
+    if not _EXPECTED_COLUMNS.issubset(columns):
+        missing = sorted(_EXPECTED_COLUMNS - columns.keys())
+        raise TrafficSchemaError(f"traffic_entries table is missing required columns: {missing}")
+    if not _has_seq_primary_key(columns, indexes):
+        raise TrafficSchemaError("incompatible traffic sequence key")
+    if not all(columns[key][3] for key in _TRAFFIC_KEY) or not any(
+        tuple(row[0] for row in db.execute(
+            "SELECT name FROM pragma_index_info(?, 'main') ORDER BY seqno", (index[1],),
+        )) == _TRAFFIC_KEY
+        for index in indexes if index[2] and not index[4]
+    ):
+        raise TrafficSchemaError("incompatible traffic composite key")
+    scripts = {r[1]: r for r in db.execute("PRAGMA main.table_xinfo(capture_script_elements)")}
+    if (
+        tuple(scripts) != ("seq", "nodes")
+        or not _has_seq_primary_key(
+            scripts, db.execute("PRAGMA main.index_list(capture_script_elements)").fetchall(),
+        )
+        or scripts["nodes"][2].upper() != "TEXT"
+        or not scripts["nodes"][3]
+        or scripts["nodes"][6]
+    ):
+        raise TrafficSchemaError("incompatible capture_script_elements schema")
     # SQLite resolves the indexed table in the schema named on the index.
     db.execute(
         "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_seq "
@@ -381,6 +401,8 @@ class TrafficStore:
                 _require_general_traffic_write(db)
             self.verify_snapshot()
         except sqlite3.DatabaseError as exc:
+            if _is_sqlite_busy(exc):
+                raise TrafficStoreBusy("traffic store is busy") from exc
             raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
         finally:
             self._discard_private_snapshot()
@@ -400,7 +422,12 @@ class TrafficStore:
                 db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             return db
 
-        self._conn = connect()
+        try:
+            self._conn = connect()
+        except sqlite3.Error as exc:
+            if _is_sqlite_busy(exc):
+                raise TrafficStoreBusy("traffic store is busy") from exc
+            raise
         wal_ready = False
         try:
             if read_only and not memory:
@@ -437,6 +464,8 @@ class TrafficStore:
                 self._conn.close()
             if read_only and not memory:
                 self._check_snapshot_error(exc)
+            if _is_sqlite_busy(exc):
+                raise TrafficStoreBusy("traffic store is busy") from exc
             if not read_only and isinstance(exc, sqlite3.DatabaseError):
                 raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
             raise
@@ -543,14 +572,6 @@ class TrafficStore:
             db.close()
 
     def _check_snapshot_error(self, error: BaseException) -> None:
-        if (
-            self._pending_write
-            and isinstance(error, TrafficSchemaError)
-            and _is_sqlite_busy(error.__cause__)
-        ):
-            # The failed write-open may itself checkpoint v2 on close. The
-            # restored reader's stale snapshot must not replace the write error.
-            return
         self.verify_snapshot()
         if self._read_only and _is_sqlite_busy(error):
             raise TrafficStoreBusy("traffic store is busy") from error
@@ -600,6 +621,46 @@ class TrafficStore:
             with suppress(sqlite3.Error):
                 self._conn.execute("ROLLBACK")
             raise
+
+    @contextmanager
+    def _write(self, run_id: str):
+        with self._lock:
+            self._require_open()
+            if self._read_only:
+                raise TrafficError("traffic store is read-only")
+            if self._pending_write:
+                reader, snapshot, initial_stat = self._conn, self._audit_dir, self._snapshot_stat
+                self._audit_dir = None
+                self._snapshot_stat = None
+                try:
+                    self._open_connection(read_only=False)
+                except Exception:
+                    self._conn = reader
+                    self._audit_dir = snapshot
+                    self._snapshot_stat = initial_stat
+                    raise
+                self._pending_write = False
+                reader.close()
+                if snapshot is not None:
+                    snapshot.cleanup()
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                _require_general_traffic_write(self._conn)
+                if self._conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
+                ).fetchone() and self._conn.execute(
+                    "SELECT run FROM archive WHERE singleton=1"
+                ).fetchone() != (run_id,):
+                    raise TrafficSchemaError("traffic record belongs to another archive")
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException as exc:
+                if self._conn.in_transaction:
+                    with suppress(sqlite3.Error):
+                        self._conn.execute("ROLLBACK")
+                if _is_sqlite_busy(exc):
+                    raise TrafficStoreBusy("traffic store is busy") from exc
+                raise
 
     def append(
         self,
@@ -654,82 +715,49 @@ class TrafficStore:
         record_json = json.dumps(masked, ensure_ascii=False, separators=(",", ":"))
         elements = script_elements(resp) if source == "proxy" else []
 
-        with self._lock:
-            self._require_open()
-            if self._read_only:
-                raise TrafficError("traffic store is read-only")
-            if self._pending_write:
-                reader, snapshot, initial_stat = self._conn, self._audit_dir, self._snapshot_stat
-                self._audit_dir = None
-                self._snapshot_stat = None
-                try:
-                    self._open_connection(read_only=False)
-                except Exception:
-                    self._conn = reader
-                    self._audit_dir = snapshot
-                    self._snapshot_stat = initial_stat
-                    raise
-                self._pending_write = False
-                reader.close()
-                if snapshot is not None:
-                    snapshot.cleanup()
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                _require_general_traffic_write(self._conn)
-                if self._conn.execute(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
-                ).fetchone() and self._conn.execute(
-                    "SELECT run FROM archive WHERE singleton=1"
-                ).fetchone() != (run_id,):
-                    raise TrafficSchemaError("traffic record belongs to another archive")
-                cursor = self._conn.execute(
-                    """
-                    INSERT INTO traffic_entries (
-                        run_id,
-                        intent_id,
-                        worker_run_id,
-                        transaction_id,
-                        source,
-                        created_at,
-                        method,
-                        url,
-                        status_code,
-                        record_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        run_id,
-                        intent_id,
-                        worker_run_id,
-                        transaction_id,
-                        source,
-                        created_at,
-                        method,
-                        url,
-                        status_code,
-                        record_json,
-                    ),
-                )
-                seq = int(cursor.lastrowid or 0)
-                if elements:
-                    self._conn.execute(
-                        "INSERT INTO capture_script_elements VALUES (?,?)",
-                        (seq, json.dumps(elements)),
-                    )
-                self._conn.execute("COMMIT")
-                if not self._is_memory and source == "proxy" and status_code is not None:
-                    record_capture(self._path)
-            except sqlite3.IntegrityError as exc:
-                with suppress(sqlite3.Error):
-                    self._conn.execute("ROLLBACK")
-                raise ValueError(
+        with self._write(run_id) as db:
+            cursor = db.execute(
+                """
+                INSERT INTO traffic_entries (
+                    run_id,
+                    intent_id,
+                    worker_run_id,
+                    transaction_id,
+                    source,
+                    created_at,
+                    method,
+                    url,
+                    status_code,
+                    record_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, worker_run_id, transaction_id) DO NOTHING
+                """,
+                (
+                    run_id,
+                    intent_id,
+                    worker_run_id,
+                    transaction_id,
+                    source,
+                    created_at,
+                    method,
+                    url,
+                    status_code,
+                    record_json,
+                ),
+            )
+            if not cursor.rowcount:
+                raise _DuplicateTransaction(
                     f"duplicate traffic entry for run_id={run_id!r}, "
                     f"worker_run_id={worker_run_id!r}, transaction_id={transaction_id!r}"
-                ) from exc
-            except Exception:
-                with suppress(sqlite3.Error):
-                    self._conn.execute("ROLLBACK")
-                raise
+                )
+            seq = int(cursor.lastrowid or 0)
+            if elements:
+                db.execute(
+                    "INSERT INTO capture_script_elements (seq,nodes) VALUES (?,?)",
+                    (seq, json.dumps(elements)),
+                )
+        if not self._is_memory and source == "proxy" and status_code is not None:
+            record_capture(self._path)
 
         return TrafficEntry(
             seq=seq,
