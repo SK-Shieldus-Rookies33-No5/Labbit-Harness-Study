@@ -28,15 +28,19 @@ import sqlite3
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import pytest
 
 from base_harness import private_files, run_checkpoint, run_lock
 from base_harness.engine import recovery
 from base_harness.engine.checkpoint import RecoveryRefused
+from base_harness.errors import EngineError, RunStateConflict
 from base_harness.run_checkpoint import STORE_NAME, CheckpointWriter
+from base_harness.run_db import RunDB
 from base_harness.types import Criteria, RunLifecycleStatus
 from tests import enh06_scenario as scenario
 
@@ -155,6 +159,275 @@ def test_unbound_run_has_no_store_and_no_witness(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- recovery
+@pytest.mark.parametrize("failure", ["shutdown", "submit"])
+def test_refused_recovery_retains_checkpoint_for_retry(twin, monkeypatch, failure):
+    harness, manager = _manager(twin)
+    before = _tree(twin / RUN)
+    preflight = recovery.preflight
+    checked, proceed = Event(), Event()
+
+    def stop_after_check(*args):
+        result = preflight(*args)
+        checked.set()
+        assert proceed.wait(5)
+        return result
+
+    def refuse(*args):
+        raise RuntimeError("submit refused")
+
+    try:
+        with monkeypatch.context() as mp, ThreadPoolExecutor(1) as pool:
+            mp.setattr(recovery, "preflight", stop_after_check)
+            if failure == "submit":
+                mp.setattr(manager._pool, "submit", refuse)
+            future = pool.submit(
+                manager.recover_run, RUN, scenario.spec(), scenario.BINDING, background=True
+            )
+            assert checked.wait(5)
+            if failure == "shutdown":
+                manager.shutdown()
+            proceed.set()
+            with pytest.raises(EngineError if failure == "shutdown" else RuntimeError):
+                future.result(5)
+        assert _tree(twin / RUN) == before
+        assert run_lock.probe(twin / RUN) == "terminated"
+        assert manager.list_runs() == ()
+    finally:
+        manager.shutdown()
+        harness.close()
+    harness, manager = _manager(twin)
+    try:
+        snap = manager.recover_run(RUN, scenario.spec(), scenario.BINDING)
+        assert snap.status is RunLifecycleStatus.COMPLETED
+    finally:
+        manager.shutdown()
+        harness.close()
+
+
+def test_post_commit_fault_is_a_terminal_failure_not_a_rejected_recovery(twin, monkeypatch):
+    harness, manager = _manager(twin)
+    admit = manager._admit
+
+    def fail_after_commit(*args):
+        admit(*args)
+        raise RuntimeError("post-commit fault")
+
+    monkeypatch.setattr(manager, "_admit", fail_after_commit)
+    try:
+        manager.recover_run(RUN, scenario.spec(), scenario.BINDING, background=True)
+        snap = manager.wait(RUN, timeout_s=5)
+        assert snap.status is RunLifecycleStatus.FAILED
+        assert [name for _, name, _ in _events(twin / RUN)][-2:] == [
+            "run_recovered", "engine_run_finished",
+        ]
+        assert run_lock.probe(twin / RUN) == "terminated"
+    finally:
+        manager.shutdown()
+        harness.close()
+
+
+@pytest.mark.parametrize("order", ["mount", "reserved", "recovered"])
+def test_archive_and_recovery_share_one_identity(twin, monkeypatch, order):
+    other = twin.parent / "other"
+    harness, writer = _manager(other, model=scenario.Model(last_continue_round=0))
+    try:
+        for name in (RUN, "separate"):
+            writer.start_run("copy", run_id=name)
+        copy_report = writer.read_public_report(RUN)
+    finally:
+        writer.shutdown()
+        harness.close()
+    copy_path = other / RUN / "run.sqlite3"
+    harness, manager = _manager(twin)
+    try:
+        manager.mount_archive(other / "separate" / "run.sqlite3")
+        if order == "mount":
+            before = _tree(twin / RUN)
+            manager.mount_archive(copy_path)
+            with pytest.raises(RecoveryRefused, match="run_active"):
+                manager.recover_run(RUN, scenario.spec(), scenario.BINDING)
+            assert _tree(twin / RUN) == before
+        elif order == "reserved":
+            admit = manager._admit
+            committed, proceed = Event(), Event()
+
+            def hold(*args):
+                plan = admit(*args)
+                committed.set()
+                assert proceed.wait(5)
+                return plan
+
+            monkeypatch.setattr(manager, "_admit", hold)
+            with ThreadPoolExecutor(2) as pool:
+                future = pool.submit(
+                    manager.recover_run, RUN, scenario.spec(), scenario.BINDING, background=True
+                )
+                try:
+                    assert committed.wait(5)
+                    with pytest.raises(EngineError):
+                        manager.mount_archive(copy_path)
+                    manager.shutdown(wait=False)
+                finally:
+                    proceed.set()
+                future.result(5)
+                manager.wait(RUN, timeout_s=5)
+        else:
+            manager.recover_run(RUN, scenario.spec(), scenario.BINDING)
+            with pytest.raises(EngineError):
+                manager.mount_archive(copy_path)
+        assert sorted(s.run_id for s in manager.list_runs()) == sorted([RUN, "separate"])
+        assert manager.get_snapshot(RUN).objective.objective == (
+            "copy" if order == "mount" else scenario.spec().objective
+        )
+        names = [e.event for e in manager.get_events(RUN).events]
+        assert names.count("run_recovered") == int(order != "mount")
+        assert names.count("engine_run_finished") == 1
+        assert (manager.read_public_report(RUN) == copy_report) == (order == "mount")
+    finally:
+        manager.shutdown()
+        harness.close()
+
+
+def test_queued_recovery_cancel_keeps_prior_work_and_report(twin):
+    class NoModel(scenario.Model):
+        calls = 0
+
+        def complete(self, messages, tools):
+            self.calls += 1
+            raise AssertionError("cancelled recovery called the model")
+
+    model = NoModel()
+    harness = scenario.build_harness(twin, model=model)
+    manager = harness.create_manager(max_concurrent_runs=1)
+    release = Event()
+    manager._pool.submit(release.wait, 10)
+    try:
+        queued = manager.recover_run(RUN, scenario.spec(), scenario.BINDING, background=True)
+        snap = manager.cancel_run(RUN)
+        assert queued.status is RunLifecycleStatus.QUEUED
+        assert snap.status is RunLifecycleStatus.CANCELLED
+        assert manager.wait(RUN, timeout_s=2) == snap
+        assert model.calls == 0
+        result = manager.get_result(RUN)
+        # Round 1 committed (3, 1). Round 2's dispatch reserved (8, 16) for w2.
+        assert (snap.round_index, snap.steps_used, snap.tool_calls_used) == (2, 11, 17)
+        reports = {
+            fmt: manager.read_public_report(RUN, fmt, revision=0) for fmt in ("json", "markdown")
+        }
+    finally:
+        release.set()
+        manager.shutdown()
+        harness.close()
+    detached = RunDB(shutil.copyfile(twin / RUN / "run.sqlite3", twin.parent / "copy.db"))
+    for fmt, expected in reports.items():
+        assert detached.report(RUN, fmt, revision=0) == expected
+    for record in (result, detached.result(RUN, revision=0)):
+        assert record.status is RunLifecycleStatus.CANCELLED
+        state = record.state
+        assert (state.round_index, state.steps_used, state.tool_calls_used) == (2, 11, 17)
+        assert [(s.intent_id, s.evidence_ids) for s in state.summaries] == [("w1", ("c1",))]
+        assert [(w.intent_id, w.reason) for w in state.incomplete_work] == [("w2", "interrupted")]
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_shutdown_waits_for_synchronous_owner_and_cleanup(twin, monkeypatch, recover):
+    entered, proceed, waiting = Event(), Event(), Event()
+    early_close = []
+    harness, manager = _manager(twin)
+    factory, end = manager._factory, manager._end_checkpoint
+    name = RUN if recover else "sync"
+
+    def engine_for(spec, path):
+        engine = factory(spec, path)
+        if path.name != name:
+            return engine
+        original = engine.run
+
+        def run(*args, **kwargs):
+            entered.set()
+            assert proceed.wait(10)
+            return original(*args, **kwargs)
+
+        engine.run = run
+        return engine
+
+    def observe(entry):
+        if entry.run_id == name and not proceed.is_set():
+            early_close.append(entry.run_id)
+        end(entry)
+
+    monkeypatch.setattr(manager, "_factory", engine_for)
+    monkeypatch.setattr(manager, "_end_checkpoint", observe)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            if recover:
+                future = pool.submit(manager.recover_run, RUN, scenario.spec(), scenario.BINDING)
+            else:
+                future = pool.submit(
+                    manager.start_run, scenario.spec(), run_id=name,
+                    recovery_binding=scenario.BINDING,
+                )
+            assert entered.wait(5)
+            entry = manager._require(name)
+            if not recover:
+                assert entry.checkpoint is not None
+            done = entry.done_event.wait
+
+            def wait_for_owner(*args, **kwargs):
+                waiting.set()
+                return done(*args, **kwargs)
+
+            monkeypatch.setattr(entry.done_event, "wait", wait_for_owner)
+            manager.start_run("other", run_id="background", background=True)
+            manager.shutdown(wait=False)
+            shutdown = pool.submit(manager.shutdown)
+            assert waiting.wait(3)
+            assert not shutdown.done() and not early_close
+            assert run_lock.probe(twin / name) == "live"
+            proceed.set()
+            shutdown.result(5)
+            assert manager.wait("background", timeout_s=0).status is RunLifecycleStatus.COMPLETED
+            assert entry.done_event.is_set() and run_lock.probe(twin / name) == "terminated"
+            assert future.result(5).status is RunLifecycleStatus.COMPLETED
+        finally:
+            proceed.set()
+            manager.shutdown()
+            harness.close()
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_resume_keyword_does_not_enable_pause(twin, monkeypatch, paused):
+    entered, release = Event(), Event()
+    harness, manager = _manager(twin)
+
+    class ResumeOnly:
+        checkpoint_support = object()
+
+        def run(self, spec, *, run_id, cancel_token, settlement_store, publish_result,
+                on_event, on_state, permission_window, resume):
+            entered.set()
+            assert release.wait(5)
+            raise RuntimeError("stop")
+
+    monkeypatch.setattr(manager, "_factory", lambda *_: ResumeOnly())
+    try:
+        if paused:
+            _append_event(twin / RUN, "run_paused", round_index=2)
+        manager.recover_run(RUN, scenario.spec(), scenario.BINDING, background=True)
+        if paused:
+            snap = manager.wait(RUN, timeout_s=3)
+            assert snap.status is RunLifecycleStatus.FAILED and "pause" in snap.error
+            assert not entered.is_set()
+        else:
+            assert entered.wait(3)
+            with pytest.raises(RunStateConflict):
+                manager.pause_run(RUN)
+    finally:
+        release.set()
+        manager.shutdown()
+        harness.close()
+
+
 @pytest.mark.parametrize("prior_gap", [False, True])
 def test_crashed_run_is_continued_once_from_its_last_round_commit(twin: Path, prior_gap) -> None:
     run_dir = twin / RUN

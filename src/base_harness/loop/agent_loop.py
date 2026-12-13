@@ -573,6 +573,7 @@ class AgentLoop:
         assurance_policy: AssurancePolicy | None = None,
         evidence_lookup: Callable[[str], Mapping[str, Any] | None] | None = None,
         pause_checkpoint: WorkerPauseCheckpoint | None = None,
+        cancel_check: Callable[[], bool] | None = None,
         pre_exit_format_gate: bool = True,
     ) -> None:
         self._model = model
@@ -580,6 +581,7 @@ class AgentLoop:
         # True when the run was cancelled while parked. None: use the checkpoint the engine
         # installed for this worker thread (`worker_pause_scope`), if any.
         self._pause_checkpoint = pause_checkpoint
+        self._cancel_check = cancel_check
         # Tier-aware runs: every tool-returned finding gets a host assessment (default deny).
         # `evidence_lookup` reads this worker's stored transaction for a call ID.
         self._assurance_policy = assurance_policy
@@ -662,14 +664,8 @@ class AgentLoop:
             # Pause point between steps: the previous step's model and tool calls have finished
             # and the next model call has not started. Parked time is credited to the deadline
             # before the time check below, so a pause does not time the worker out.
-            if pause_checkpoint is not None and pause_checkpoint(step):
-                # Cancelled while parked: the same outcome as the cancellable model client
-                # refusing the next call, without making it.
-                state.error = RUN_CANCELLED_ERROR
-                self._sink.emit(
-                    EventType.MODEL_ERROR, step=step, error=state.error, retryable=False
-                )
-                reason = StopReason.MODEL_ERROR
+            if self._cancelled() or (pause_checkpoint is not None and pause_checkpoint(step)):
+                reason = self._cancelled_reason(state, step)
                 break
             if self._time_is_up():
                 if state.pre_exit_gate_step:
@@ -687,6 +683,9 @@ class AgentLoop:
                 reason = StopReason.MODEL_EXCHANGE_CAPTURE_FAILED
                 break
             except ModelContextLimitError as exc:
+                if self._cancelled():
+                    reason = self._cancelled_reason(state, step)
+                    break
                 self._sink.emit(EventType.MODEL_ERROR, step=step, error=str(exc), retryable=False)
                 if state.pre_exit_gate_step:
                     # No compaction retry inside the one repair turn: the worker had finished.
@@ -717,6 +716,9 @@ class AgentLoop:
                 context_overflow = True
                 break
             except ModelError as exc:
+                if self._cancelled():
+                    reason = self._cancelled_reason(state, step)
+                    break
                 self._sink.emit(
                     EventType.MODEL_ERROR, step=step, error=str(exc), retryable=exc.retryable
                 )
@@ -733,6 +735,11 @@ class AgentLoop:
                 break
             self._record_response(state, response)
             state.reactive_compacted_this_turn = False
+            if self._cancelled():
+                for call in response.message.tool_calls:
+                    self._append_result(state, call, self._cancelled_call(call))
+                reason = self._cancelled_reason(state, step)
+                break
             if state.pre_exit_gate_step:
                 # ENH-07: this response is the one repair turn. Only its report calls run, and
                 # the worker then ends, whatever the turn held: no further model call.
@@ -763,12 +770,11 @@ class AgentLoop:
             budget_exhausted, finding_limit_reached = self._execute_batch(
                 state, response.message.tool_calls
             )
+            if (interrupted := self._batch_stop(state)) is not None:
+                reason = interrupted
+                break
             if finding_limit_reached:
                 reason = StopReason.COMPLETED
-                break
-            if state.timed_out:
-                state.error = "time budget exhausted during tool calls"
-                reason = StopReason.TIMEOUT
                 break
             if budget_exhausted:
                 reason = StopReason.MAX_TOOL_CALLS
@@ -788,6 +794,8 @@ class AgentLoop:
             if capture_error is not None:
                 state.error = capture_error.code
                 reason = StopReason.MODEL_EXCHANGE_CAPTURE_FAILED
+            elif self._cancelled():
+                reason = self._cancelled_reason(state, state.steps)
         return self._finish(state, task, reason, started_at)
 
     def _timestamp(self) -> str:
@@ -918,6 +926,9 @@ class AgentLoop:
                 )
             calls = ()
         for call in calls:
+            if self._cancelled():
+                self._append_result(state, call, self._cancelled_call(call))
+                continue
             if call.name in _MODEL_REPORT_TOOLS:
                 self._execute_batch(state, (call,))
                 continue
@@ -933,10 +944,25 @@ class AgentLoop:
             )
         if not state.final_text:
             state.final_text = state.pre_exit_final_text
+        return self._batch_stop(state) or StopReason.COMPLETED
+
+    def _cancelled(self) -> bool:
+        return self._cancel_check is not None and self._cancel_check()
+
+    def _cancelled_call(self, call: ToolCall) -> ToolResult:
+        self._sink.emit(EventType.GUARD, kind="cancelled", call_id=call.id)
+        return self._skipped(call, RUN_CANCELLED_ERROR)
+
+    def _cancelled_reason(self, state: _RunState, step: int) -> StopReason:
+        state.error = RUN_CANCELLED_ERROR
+        self._sink.emit(EventType.MODEL_ERROR, step=step, error=state.error, retryable=False)
+        return StopReason.MODEL_ERROR
+
+    def _batch_stop(self, state: _RunState) -> StopReason | None:
         if state.timed_out:
             state.error = "time budget exhausted during tool calls"
             return StopReason.TIMEOUT
-        return StopReason.COMPLETED
+        return self._cancelled_reason(state, state.steps) if self._cancelled() else None
 
     @staticmethod
     def _pre_exit_feedback(state: _RunState, defects: list[_GateDefect]) -> str:
@@ -1105,7 +1131,7 @@ class AgentLoop:
         text_truncated: bool,
         context_overflow: bool,
     ) -> bool:
-        if not self._enable_wrapup or self._time_is_up():
+        if not self._enable_wrapup or self._time_is_up() or self._cancelled():
             return False
         if reason in {StopReason.MAX_TOOL_CALLS, StopReason.MAX_STEPS}:
             return True
@@ -1219,6 +1245,8 @@ class AgentLoop:
                 outbound = self._summary_only_wrapup_messages(state, "", reason, wrapup_text)
                 if estimate_client_input_tokens(self._model, outbound, []) > budget:
                     return None
+        if self._cancelled():
+            return None
         self._sink.emit(
             EventType.MODEL_REQUEST,
             step=state.steps,
@@ -1256,6 +1284,10 @@ class AgentLoop:
         )
         if response.model:
             state.model = response.model
+        if self._cancelled():
+            for call in message.tool_calls:
+                self._append_result(state, call, self._cancelled_call(call))
+            return None
         if message.content.strip():
             state.final_text = message.content
             state.wrapup_completed = True
@@ -1349,7 +1381,9 @@ class AgentLoop:
         for call in calls:
             key = _repeat_key(call)
             count = state.repeats.get(key, 0)
-            if self._time_is_up():
+            if self._cancelled():
+                result = self._cancelled_call(call)
+            elif state.timed_out or self._time_is_up():
                 state.timed_out = True
                 result = self._skipped(call, "time budget exhausted; no more tool calls")
                 self._sink.emit(EventType.GUARD, kind="time_budget")
@@ -1413,6 +1447,9 @@ class AgentLoop:
         try:
             with collect_host_policy_events(nested):
                 result = self._executor.execute(call, context)
+        except DeadlineExceeded as exc:
+            state.timed_out = True
+            result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
         except Exception as exc:
             result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
         if result.ok and call.name == "record_discovery":

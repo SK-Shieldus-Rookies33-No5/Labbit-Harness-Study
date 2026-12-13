@@ -14,7 +14,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock, get_ident
 from typing import Any
 from uuid import uuid4
 
@@ -89,16 +89,27 @@ def _utc_now_iso() -> str:
 def _failure_publication(entry):
     """If failure reporting itself rolls back, leave a terminal in-memory failure."""
     with entry.lock:
+        committed = (entry.last_seq, entry.finished_event)
         try:
             with publication(entry.events_path):
+                conn = active_connection(entry.events_path)
+                seq, finished = conn.execute(
+                    "SELECT coalesce(max(seq),0),coalesce(max(event='engine_run_finished'),0) "
+                    "FROM public_events"
+                ).fetchone()
+                committed = (seq, bool(finished))
+                entry.last_seq, entry.finished_event = committed
                 yield
-        except Exception as exc:
+        except BaseException as exc:
+            entry.last_seq, entry.finished_event = committed
             entry.status = RunLifecycleStatus.FAILED
             entry.result = None
             entry.stop_reason = None
             entry.active_intent_ids = ()
             entry.ended_at = _utc_now_iso()
             entry.error = f"failure publication unavailable: {type(exc).__name__}"
+            if not isinstance(exc, Exception):
+                raise
 
 
 _EVENT_ADDED_SNAPSHOTS_CAP = 50
@@ -201,10 +212,15 @@ class RunManager:
         self._report_history = report_history
         self._on_run_cleanup = on_run_cleanup
         self._runs: dict[str, _ManagedRun] = {}
+        self._recovering: dict[str, _ManagedRun] = {}
         self._archives: dict[str, Path] = {}
         self._table_lock = RLock()
         self._pool = ThreadPoolExecutor(max_workers=max_concurrent_runs)
         self._closed = False
+
+    def _id_taken(self, run_id: str) -> bool:
+        """Called under the table lock, including while recovery owns an unpublished ID."""
+        return run_id in self._runs or run_id in self._archives or run_id in self._recovering
 
     def start_run(
         self,
@@ -261,7 +277,7 @@ class RunManager:
         with self._table_lock:
             if self._closed:
                 raise EngineError("RunManager has been shut down")
-            if effective_run_id in self._runs or effective_run_id in self._archives:
+            if self._id_taken(effective_run_id):
                 raise EngineError(f"run already exists: {effective_run_id}")
             entry = _ManagedRun(
                 run_id=effective_run_id,
@@ -291,14 +307,16 @@ class RunManager:
                 # proceeds without a checkpoint store.
                 if not entry.events_path.exists():
                     entry.run_lock = run_lock.acquire_new(run_dir)
+                if background:
+                    # A refused submission must not leave a new, unusable ledger on disk.
+                    self._submit(entry, after_run)
                 # Reserve across manager processes. A restart reads the archived ledger;
                 # it does not schedule another job under an existing run identity.
                 entry.ledger.path.touch(mode=0o600, exist_ok=False)
                 entry.ledger.start(effective_run_id, objective_spec.criteria)
                 RunDB(entry.events_path).initialize(effective_run_id)
             except BaseException as exc:
-                if entry.run_lock is not None:
-                    entry.run_lock.release()
+                self._finish_run(entry)
                 for identifier in pinned:
                     (run_dir / ".documents" / identifier).unlink(missing_ok=True)
                 if documents:
@@ -308,8 +326,6 @@ class RunManager:
                     raise EngineError(f"run ledger already exists: {effective_run_id}") from exc
                 raise
             self._runs[effective_run_id] = entry
-            if background:
-                entry.future = self._pool.submit(self._execute_run, entry, after_run)
 
         if background:
             return copy.deepcopy(entry.snapshot())
@@ -463,7 +479,9 @@ class RunManager:
                 self._publish_summary(entry, result)
                 return result, finish_event.seq
 
-            if entry.future is not None and entry.future.cancel():
+            if entry.future is None or not entry.future.cancel():
+                return copy.deepcopy(entry.snapshot())
+            if entry.resume_plan is None:
                 entry.engine_setup = None
                 entry.cancel_token._close_for_settlement()
                 try:
@@ -482,8 +500,13 @@ class RunManager:
                     entry.error = str(redact_event_data(str(exc) or type(exc).__name__))
                     raise
                 finally:
-                    entry.done_event.set()
-            return copy.deepcopy(entry.snapshot())
+                    self._finish_run(entry)
+                return copy.deepcopy(entry.snapshot())
+
+        # The queued recovery now belongs to this caller. The engine restores the public
+        # projection and the interrupted tail before observing cancellation at round entry.
+        self._execute_run(entry, None)
+        return copy.deepcopy(entry.snapshot())
 
     def pause_run(self, run_id: str) -> RunSnapshot:
         """Ask an active run to pause at its next safe checkpoint.
@@ -500,6 +523,7 @@ class RunManager:
                 shutting_down = self._closed
             if (
                 shutting_down
+                or entry.pause_supported is False
                 or status not in (RunLifecycleStatus.QUEUED, RunLifecycleStatus.RUNNING)
                 or entry.cancel_token.is_cancelled()
                 or not entry.pause_control.request_pause()
@@ -896,6 +920,11 @@ class RunManager:
         with self._table_lock:
             self._closed = True
             entries = list(self._runs.values())
+            pending = list(self._recovering.values())
+        # A callback running on an owner cannot join its own pool or wait for its own
+        # completion. Close admission now and leave joining to an outside caller.
+        if any(entry.owner_ident == get_ident() for entry in entries + pending):
+            wait = False
         for entry in entries:
             # Under the run lock pause_run is serialized with this check: a pause accepted
             # before it is cancelled here, and one arriving after sees `_closed` (and the
@@ -909,9 +938,24 @@ class RunManager:
                 entry.pause_control.wake()
         self._pool.shutdown(wait=wait)
         if wait:
-            for entry in entries:
-                # ENH-06: retry a scrub left pending (3.5, "after settlement and at shutdown").
-                self._end_checkpoint(entry)
+            for entry in entries + pending:
+                entry.done_event.wait()
+                with entry.lock:
+                    if entry.checkpoint is not None:
+                        # Only retry a scrub left pending by the writer's owner.
+                        self._end_checkpoint(entry)
+
+    def _finish_run(self, entry: _ManagedRun) -> None:
+        """The owner releases the writer after its last write, before waking waiters."""
+        try:
+            self._end_checkpoint(entry)
+        finally:
+            try:
+                if entry.run_lock is not None:
+                    entry.run_lock.release()
+            finally:
+                entry.owner_ident = None
+                entry.done_event.set()
 
     # ------------------------------------------------------------------ ENH-06 checkpoints
     def _no_store(self, entry: _ManagedRun, reason: NoStoreReason) -> None:
@@ -1032,7 +1076,7 @@ class RunManager:
         with self._table_lock:
             if self._closed:
                 raise EngineError("RunManager has been shut down")
-            if run_id in self._runs:
+            if self._id_taken(run_id):
                 raise RecoveryRefused("run_active")
         return Path(out_dir).resolve() if out_dir is not None else self._out_dir
 
@@ -1064,7 +1108,8 @@ class RunManager:
         the code of the first failing row; nothing is written before the admission (step 7)."""
         base_dir = self._recovery_target(run_id, out_dir)
         pinned, lock = _recovery.open_run(base_dir, run_id)
-        admitted = False
+        entry = None
+        ready = Event()
         try:
             plan, before = _recovery.preflight(
                 pinned, run_id, self._binding(run_id, spec, effective_sha256)
@@ -1078,33 +1123,54 @@ class RunManager:
             )
             entry.run_lock = lock
             entry.no_store_reason = NoStoreReason.RECOVERED.value
-            entry.status = RunLifecycleStatus.RUNNING
-            plan = self._admit(entry, pinned, plan, before)
-            admitted = True
-            entry.resume_plan = plan
             if plan.start_paused:
                 entry.pause_control.request_pause()
             with self._table_lock:
-                if self._closed or run_id in self._runs:
-                    raise EngineError("RunManager cannot take the recovered run")
-                self._runs[run_id] = entry
+                if self._closed:
+                    raise EngineError("RunManager has been shut down")
+                if self._id_taken(run_id):
+                    raise RecoveryRefused("run_active")
+                entry.owner_ident = get_ident()
+                self._recovering[run_id] = entry
                 if background:
-                    entry.future = self._pool.submit(self._execute_run, entry, after_run)
+                    self._submit(entry, after_run, ready)
+            # No archive write until the synchronous owner or a submitted task is secured.
+            # Shutdown observes this reservation even during the SQLite transaction.
+            try:
+                self._admit(entry, pinned, plan, before)
+            except Exception as exc:
+                if entry.resume_plan is None:
+                    raise
+                # The recovery witness committed. Hand the failure to the same owner
+                # for terminal publication instead of refusing a now-consumed run.
+                entry.error = f"recovery admission failed after commit: {type(exc).__name__}"
+            with self._table_lock:
+                if self._closed:
+                    if entry.pause_control.requested:
+                        entry.cancel_token.cancel("manager shutdown while paused")
+                    entry.pause_control.wake()
+                entry.owner_ident = None
+                self._runs[run_id] = entry
+                del self._recovering[run_id]
         except BaseException:
-            if not admitted:
+            if entry is None:
                 lock.release()
+            else:
+                with self._table_lock:
+                    if self._recovering.get(run_id) is entry:
+                        del self._recovering[run_id]
+                self._finish_run(entry)
             raise
         finally:
+            ready.set()
             pinned.close()
         if not background:
             self._execute_run(entry, after_run)
         return copy.deepcopy(entry.snapshot())
 
-    def _admit(self, entry: _ManagedRun, pinned: PinnedRunDir, plan, before):
+    def _admit(self, entry: _ManagedRun, pinned: PinnedRunDir, plan, before) -> None:
         """Step 7: (a) change check by file calls, (b) `run_recovered` in one archive
         transaction that compares the archive with the plan, (c) the store is removed."""
-        from dataclasses import replace as _replace
-
         from base_harness.run_checkpoint import JOURNAL_NAME, STORE_NAME, events_digest
 
         if _recovery.Signatures.read(pinned) != before:
@@ -1117,15 +1183,16 @@ class RunManager:
             if max_seq != plan.archive_max_seq or events_digest(rows) != plan.events_sha256:
                 raise RecoveryRefused("checkpoint_changed")
             seq = max_seq + 1
+            admitted = replace(plan, archive_max_seq=seq)
             entry.record_events(EngineEvent(
                 seq=seq, ts=ts, run_id=entry.run_id,
                 event=EngineEventType.RUN_RECOVERED.value,
                 data=plan.recovered_event(),
             ))
+        entry.resume_plan = admitted
         for name in (STORE_NAME, JOURNAL_NAME):
             with suppress(OSError, PathUntrusted):
                 pinned.unlink(name)
-        return _replace(plan, archive_max_seq=seq)
 
     def _require(self, run_id: str) -> _ManagedRun:
         with self._table_lock:
@@ -1161,14 +1228,27 @@ class RunManager:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run):
             raise EngineError("invalid archived run identifier")
         with self._table_lock:
-            if run in self._runs or run in self._archives:
+            if self._id_taken(run):
                 raise EngineError("run already registered")
             self._archives[run] = archive.path.resolve()
         return run
 
+    def _submit(self, entry: _ManagedRun, after_run, ready: Event | None = None) -> None:
+        """Wait for registration, including when submit raises after queueing a work item."""
+        def execute_registered():
+            if ready is not None:
+                ready.wait()
+            with self._table_lock:
+                if self._runs.get(entry.run_id) is not entry:
+                    return
+            self._execute_run(entry, after_run)
+
+        entry.future = self._pool.submit(execute_registered)
+
     def _execute_run(
         self, entry: _ManagedRun, after_run: Callable[[EngineRunResult, Path], None] | None,
     ) -> None:
+        entry.owner_ident = get_ident()
         try:
             entry.run_dir.mkdir(parents=True, exist_ok=True)
             with entry.lock:
@@ -1179,6 +1259,8 @@ class RunManager:
                         else RunLifecycleStatus.RUNNING
                     )
                 entry.started_at = _utc_now_iso()
+                if entry.error:
+                    raise EngineError(entry.error)
 
             deferred_finish = None
 
@@ -1226,6 +1308,11 @@ class RunManager:
 
             engine = self._factory(entry.objective, entry.run_dir)
             with entry.lock:
+                entry.pause_supported = _accepts_keyword(engine.run, "pause_control")
+                if not entry.pause_supported:
+                    if entry.pause_control.requested:
+                        raise EngineError("this engine cannot honor a pending pause")
+                    entry.pause_control.wake()
                 entry.assurance_policy = getattr(engine, "assurance_policy", None)
                 setup = entry.engine_setup
                 entry.engine_setup = None
@@ -1250,7 +1337,7 @@ class RunManager:
 
             pause_kwargs = (
                 {"pause_control": entry.pause_control}
-                if _accepts_keyword(engine.run, "pause_control") else {}
+                if entry.pause_supported else {}
             )
             if entry.resume_plan is not None:
                 if not _accepts_keyword(engine.run, "resume") or (
@@ -1260,9 +1347,6 @@ class RunManager:
                 pause_kwargs["resume"] = entry.resume_plan
             elif (writer := self._open_checkpoint(entry, engine)) is not None:
                 pause_kwargs["checkpoint"] = writer
-            if not pause_kwargs:
-                # A custom engine without pause support never parks: refuse pause requests.
-                entry.pause_control.wake()
             result = engine.run(
                 entry.objective,
                 run_id=entry.run_id,
@@ -1366,11 +1450,6 @@ class RunManager:
                 else EngineStopReason.PLANNER_ABORTED
             )
             with _failure_publication(entry):
-                conn = active_connection(entry.events_path)
-                entry.last_seq, entry.finished_event = conn.execute(
-                    "SELECT coalesce(max(seq),0),coalesce(max(event='engine_run_finished'),0) "
-                    "FROM public_events"
-                ).fetchone()
                 decision = entry.ledger.read(entry.run_id)
                 if decision is None:
                     if entry.finished_event or RunDB(entry.events_path).history(entry.run_id):
@@ -1443,10 +1522,4 @@ class RunManager:
                             "Post-run callback failed (%s)", type(exc).__name__
                         )
             finally:
-                try:
-                    self._end_checkpoint(entry)
-                finally:
-                    # After the run's last archive write (5.1): a prober now sees it ended.
-                    if entry.run_lock is not None:
-                        entry.run_lock.release()
-                    entry.done_event.set()
+                self._finish_run(entry)

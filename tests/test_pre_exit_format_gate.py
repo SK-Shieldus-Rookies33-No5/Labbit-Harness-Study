@@ -29,6 +29,7 @@ from dataclasses import asdict, replace
 import pytest
 
 from base_harness.config import LoopLimits
+from base_harness.deadline import Deadline, deadline_scope, effective_timeout
 from base_harness.errors import ModelError
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
@@ -172,6 +173,49 @@ def _feedback(model: ScriptedClient) -> list[str]:
         for message in model.calls[-1][0]
         if message.role == "user" and message.content.startswith(FEEDBACK)
     ]
+
+
+def test_cancel_during_repair_skips_the_remaining_report_calls(monkeypatch):
+    actual = []
+    execute = _Executor.execute
+
+    def track(self, call, context):
+        actual.append(call.id)
+        return execute(self, call, context)
+
+    monkeypatch.setattr(_Executor, "execute", track)
+    repair = _calls(ToolCall("f2", "report_finding", {}), ToolCall("f3", "report_review", {}))
+    result, sink, model = _run(
+        [_http(), _report("f1"), _stop(), repair], {"f1": NO_WITNESS},
+        cancel_check=lambda: "f2" in actual,
+    )
+    assert result.stop_reason is StopReason.MODEL_ERROR and result.error == "run cancelled"
+    assert actual == ["h1", "f1", "f2"] and len(model.calls) == 4
+    assert [d["call_id"] for e, d in sink.events
+            if e == EventType.GUARD and d.get("kind") == "cancelled"] == ["f3"]
+
+
+def test_last_repair_tool_deadline_is_terminal(monkeypatch):
+    now = 0.0
+    execute = _Executor.execute
+
+    def expire(self, call, context):
+        nonlocal now
+        if call.id == "f2":
+            now = 6.0
+            effective_timeout(10, request=False)
+        return execute(self, call, context)
+
+    monkeypatch.setattr(_Executor, "execute", expire)
+    with deadline_scope(Deadline.after(5, clock=lambda: now)):
+        result, sink, model = _run(
+            [_http(), _report("f1"), _stop(), _report("f2")], {"f1": NO_WITNESS}
+        )
+    assert result.stop_reason is StopReason.TIMEOUT
+    assert [d["stop_reason"] for e, d in sink.events if e == EventType.RUN_END] == [
+        StopReason.TIMEOUT
+    ]
+    assert len(model.calls) == 4 and result.tool_calls == 3
 
 
 def test_clean_model_finding_exits_with_zero_extra_turns() -> None:

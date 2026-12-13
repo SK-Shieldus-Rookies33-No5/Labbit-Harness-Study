@@ -62,6 +62,8 @@ class _ManagedRun:
     ended_at: str = ""
     error: str = ""
     future: Future[None] | None = None
+    owner_ident: int | None = None
+    pause_supported: bool | None = None  # Unknown until the factory returns.
     engine_setup: Callable[[ExplorationEngine], None] | None = field(default=None, repr=False)
     # Frozen assurance policy of the engine built for this run (None before it is built and
     # for a legacy engine). Kept so a terminal summary still says the run is tier-aware.

@@ -892,6 +892,7 @@ class _LoopIntentWorker:
                     executor,
                     sink,
                     profile.loop_limits,
+                    cancel_check=cancel_check,
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
                     trusted_xss_verifiers=self._trusted_xss_verifiers,
