@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import json
+import shutil
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -12,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from base_harness.errors import TrafficStoreBusy
 from base_harness.redaction import mask_transaction_record, projected_arguments
 from base_harness.tools.transactions import MASK, TransactionStore, mask_record
 from base_harness.traffic import (
@@ -328,7 +331,7 @@ def test_writable_open_requires_lock_before_schema_validation(tmp_path: Path) ->
         owner.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
         before = path.read_bytes()
         owner.execute("BEGIN IMMEDIATE")
-        with pytest.raises(TrafficSchemaError, match="database is locked") as error:
+        with pytest.raises(TrafficStoreBusy) as error:
             TrafficStore(path)
         cause = error.value.__cause__
         assert isinstance(cause, sqlite3.OperationalError)
@@ -382,6 +385,87 @@ def test_schema_mismatch_or_corrupt_table_raises_traffic_schema_error(
     with pytest.raises(TrafficSchemaError):
         TrafficStore(db_path)
     assert db_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "damage", ["seq", "desc", "unique", "partial", "script_order", "script_pk"],
+)
+def test_write_schema_rejects_incompatible_keys_atomically(tmp_path, damage):
+    path = tmp_path / "bad.db"
+    with TrafficStore(path):
+        pass
+    with closing(sqlite3.connect(path)) as db:
+        sql, = db.execute("SELECT sql FROM sqlite_schema WHERE name='traffic_entries'").fetchone()
+        db.execute("DROP TABLE traffic_entries")
+        if damage in ("seq", "desc"):
+            sql = sql.replace(
+                "INTEGER PRIMARY KEY AUTOINCREMENT",
+                "INTEGER" if damage == "seq" else "INTEGER PRIMARY KEY DESC",
+            )
+        elif damage in ("unique", "partial"):
+            sql = sql.split("UNIQUE")[0].rstrip().rstrip(",") + ")"
+        db.execute(sql)
+        if damage == "partial":
+            db.execute("CREATE UNIQUE INDEX partial_tx ON traffic_entries "
+                       "(run_id,worker_run_id,transaction_id) WHERE seq>1")
+        if damage.startswith("script"):
+            db.execute("DROP TABLE capture_script_elements")
+            columns = ("nodes TEXT NOT NULL, seq INTEGER PRIMARY KEY"
+                       if damage == "script_order" else "seq INTEGER, nodes TEXT NOT NULL")
+            db.execute(f"CREATE TABLE capture_script_elements ({columns})")
+        db.execute("INSERT INTO traffic_entries(run_id,transaction_id,created_at,record_json) "
+                   "VALUES('r','original','now','{}')")
+        db.commit()
+    before = path.read_bytes()
+    with pytest.raises(TrafficSchemaError):
+        TrafficStore(path)
+    assert path.read_bytes() == before
+
+
+def test_reservation_releases_before_send_but_survives_uncertain_dispatch(tmp_path):
+    path = tmp_path / "traffic.db"
+    with TrafficStore(path) as first, TrafficStore(path) as peer:
+        with first._reserve_proxy("r", "w", "tx"), pytest.raises(ValueError, match="duplicate"):
+            peer.append(run_id="r", worker_run_id="w", record={"transaction_id": "tx"})
+        with peer._reserve_proxy("r", "w", "tx") as pending:
+            pending.wire_started = True
+    with TrafficStore(path) as reopened:
+        with pytest.raises(ValueError, match="duplicate"), reopened._reserve_proxy("r", "w", "tx"):
+            pytest.fail("a pending key must not be reused")
+        assert reopened.count(run_id="r") == 0
+        assert reopened.append(run_id="r", worker_run_id="other", record={"transaction_id": "tx"})
+
+
+def test_append_busy_and_auxiliary_constraint_are_not_duplicates(tmp_path):
+    path = tmp_path / "traffic.db"
+    record = {"transaction_id": "tx", "response": {
+        "status": 200, "headers": [{"name": "Content-Type", "value": "text/html"}],
+        "body": {"state": "captured", "text": "<script></script>"},
+    }}
+    with TrafficStore(path) as store, closing(sqlite3.connect(path)) as peer:
+        store._conn.execute("PRAGMA busy_timeout=25")
+        peer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(TrafficStoreBusy):
+            store.append(run_id="r", record=record, source="proxy")
+        peer.execute("INSERT INTO capture_script_elements VALUES (1,'original')")
+        peer.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            store.append(run_id="r", record=record, source="proxy")
+        assert peer.execute("SELECT * FROM traffic_entries").fetchall() == []
+        assert peer.execute("SELECT * FROM capture_script_elements").fetchall() == [(1, "original")]
+        peer.execute("DELETE FROM capture_script_elements")
+        peer.commit()
+        assert store.append(run_id="r", record=record, source="proxy").seq == 1
+    target = tmp_path / "detached" / "traffic.db"
+    target.parent.mkdir()
+    shutil.copyfile(path, target)
+    with TrafficStore(target, read_only=True) as restored:
+        assert [(e.seq, e.transaction_id) for e in restored.search(run_id="r")] == [(1, "tx")]
+        seq, nodes = restored._conn.execute(
+            "SELECT seq,nodes FROM capture_script_elements"
+        ).fetchone()
+        assert seq == 1
+        assert json.loads(nodes) == [{"kind": "inline", "line": 1, "column": 0}]
 
 
 def test_corrupt_non_sqlite_file_raises_traffic_schema_error(tmp_path: Path) -> None:
@@ -721,7 +805,10 @@ def test_transaction_store_backwards_compat_and_durable_bind_worker(tmp_path: Pa
 def test_traffic_and_redaction_respect_architecture_boundaries() -> None:
     src_root = Path(__file__).resolve().parent.parent / "src" / "base_harness"
     traffic_dir = src_root / "traffic"
-    shared = {"types", "protocols", "errors", "config", "redaction", "sqlite_snapshot", "capture_generation"}
+    shared = {
+        "types", "protocols", "errors", "config", "redaction", "sqlite_snapshot",
+        "capture_generation",
+    }
 
     # Shared redaction module must itself depend only on SHARED
     redaction_text = (src_root / "redaction.py").read_text(encoding="utf-8")

@@ -387,6 +387,8 @@ def test_public_entry_v2_commit_rollback_and_detached_bytes(tmp_path, bundled, p
     source.mkdir()
     archive = RunDB(source / NAME)
     archive.initialize(RUN)
+    # Ruleset registration alone has no decision to cite.
+    report, markdown = b'{"run_id":"stored-run"}', b"# Stored run"
     if pinned:
         SettlementStore(archive.path).start(RUN, Criteria())
     before = _files(archive.path)
@@ -397,7 +399,7 @@ def test_public_entry_v2_commit_rollback_and_detached_bytes(tmp_path, bundled, p
         ):
             archive.append_events([EVENT])
             archive.append_revalidation(RUN, REVALIDATION)
-            archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+            archive.publish(RUN, 0, META, report, markdown, previous=None)
             assert _public_entries(archive.path) == ([], "", [])
             raise RuntimeError("synthetic terminal publication failure")
         assert _files(archive.path) == before
@@ -405,7 +407,7 @@ def test_public_entry_v2_commit_rollback_and_detached_bytes(tmp_path, bundled, p
         archive.append_events([EVENT])
         archive.append_revalidation(RUN, REVALIDATION)
         if bundled:
-            archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+            archive.publish(RUN, 0, META, report, markdown, previous=None)
     detached = archive.path.rename(tmp_path / "detached.sqlite3")
     source.rmdir()
     original = detached.read_bytes()
@@ -413,8 +415,8 @@ def test_public_entry_v2_commit_rollback_and_detached_bytes(tmp_path, bundled, p
     assert restored.events(RUN) == [EVENT]
     assert restored.revalidation(RUN) == [REVALIDATION]
     if bundled:
-        assert restored.report(RUN, "json") == REPORT
-        assert restored.report(RUN, "markdown") == MARKDOWN
+        assert restored.report(RUN, "json") == report
+        assert restored.report(RUN, "markdown") == markdown
     assert _public_entries(detached) == (
         [(1, json.dumps(EVENT, ensure_ascii=False))], NOW,
         [(REVALIDATION["entry_id"], json.dumps(REVALIDATION))],
@@ -515,9 +517,11 @@ def test_public_entry_late_wal_transition_does_not_checkpoint_on_denial(
 def test_v2_preflight_retries_a_sqlite_writer_then_publishes_next_revision(tmp_path, monkeypatch):
     archive = RunDB(tmp_path / NAME)
     archive.initialize(RUN)
+    # Ruleset registration alone has no decision to cite.
+    report, markdown = b'{"run_id":"stored-run"}', b"# Stored run"
     SettlementStore(archive.path).start(RUN, Criteria())
-    archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
-    next_report, next_markdown = REPORT + b" ", MARKDOWN + b"\n"
+    archive.publish(RUN, 0, META, report, markdown, previous=None)
+    next_report, next_markdown = report + b" ", markdown + b"\n"
     real_copy = run_db.copy_wal_snapshot
     attempts = []
 
@@ -549,7 +553,7 @@ def test_v2_preflight_retries_a_sqlite_writer_then_publishes_next_revision(tmp_p
 
     before = _files(archive.path)
     assert archive.history(RUN) == [META, META | {"revision": 1}]
-    for revision, expected in enumerate(((REPORT, MARKDOWN), (next_report, next_markdown))):
+    for revision, expected in enumerate(((report, markdown), (next_report, next_markdown))):
         assert tuple(archive.report(RUN, fmt, revision) for fmt in ("json", "markdown")) == expected
     assert _files(archive.path) == before
 

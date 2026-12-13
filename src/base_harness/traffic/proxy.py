@@ -7,20 +7,23 @@ import http.server
 import io
 import ipaddress
 import json
+import logging
 import math
 import socket
+import sqlite3
 import ssl
 import time
 import zlib
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from secrets import token_urlsafe
 from threading import Lock, Thread, current_thread
 from typing import Any, Protocol
-from urllib.parse import SplitResult, parse_qsl, urlsplit
+from urllib.parse import SplitResult, parse_qsl, quote, urlsplit
 from uuid import uuid4
 
 import certifi
@@ -32,6 +35,7 @@ from base_harness.bola_post_gate import (
 )
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import PolicyConfig
+from base_harness.errors import TrafficStoreBusy
 from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.protocols import PolicyGuard
 from base_harness.traffic.store import (
@@ -39,6 +43,7 @@ from base_harness.traffic.store import (
     TIMING_DEFINITION,
     TrafficError,
     TrafficStore,
+    _DuplicateTransaction,
 )
 from base_harness.traffic.tls import ProxyTLS
 from base_harness.types import ScopeSpec, ToolOutput, ToolSpec
@@ -72,6 +77,7 @@ _HOP_BY_HOP_HEADERS = frozenset(
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _SUPPORTED_METHODS = _READ_METHODS | _WRITE_METHODS
+_HANDLER_CLOSE_TIMEOUT = 4.0
 
 
 def _upstream_tls_context(ca_file: str | None) -> ssl.SSLContext:
@@ -452,6 +458,10 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
         self._deadline = deadline
         self._per_read_timeout_s = per_read_timeout_s
 
+    def connect(self) -> None:
+        super().connect()
+        self.track_socket(self.sock)
+
     def getresponse(self) -> http.client.HTTPResponse:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
@@ -493,7 +503,11 @@ class _DeadlineHTTPSConnection(_DeadlineHTTPConnection):
         self.sock.settimeout(
             min(self._per_read_timeout_s, max(0.001, self._deadline - time.monotonic()))
         )
-        self.sock = self.tls_context.wrap_socket(self.sock, server_hostname=self.host)
+        self.sock = self.tls_context.wrap_socket(
+            self.sock, server_hostname=self.host, do_handshake_on_connect=False,
+        )
+        self.track_socket(self.sock)
+        self.sock.do_handshake()
 
 
 class _ProxyState:
@@ -571,6 +585,14 @@ class _ProxyState:
     def register_thread(self, thread: Thread) -> None:
         with self._lock:
             self._active_threads.add(thread)
+
+    def track_socket(self, sock: socket.socket, previous: socket.socket | None = None) -> None:
+        with self._lock:
+            if self._closing:
+                raise ConnectionAbortedError("proxy is closing")
+            if previous is not None:
+                self._active_sockets.discard(previous)
+            self._active_sockets.add(sock)
 
     def release_client(self, sock: socket.socket, thread: Thread | None = None) -> None:
         with self._lock:
@@ -828,10 +850,8 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self.connection.settimeout(max(0.001, self._request_deadline - time.monotonic()))
         original = self.connection
         secured = context.wrap_socket(original, server_side=True, do_handshake_on_connect=False)
-        with state._lock:
-            state._active_sockets.discard(original)
-            state._active_sockets.add(secured)
         try:
+            state.track_socket(secured, original)
             secured.do_handshake()
             self.rfile.close()
             self.wfile.close()
@@ -866,16 +886,22 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._handle_forward()
 
-    def _send_json_error(self, status: int, message: str) -> None:
+    def _send_json_error(self, status: int, message: str, **details: str) -> None:
         self.close_connection = True
-        payload = json.dumps({"error": message, "status": status}, ensure_ascii=False).encode(
-            "utf-8"
-        )
+        payload = json.dumps(
+            {"error": message, "status": status, **details}, ensure_ascii=False,
+        ).encode("utf-8")
         try:
             reason = HTTPStatus(status).phrase
         except ValueError:
             reason = "Error"
         self.send_response_only(status, reason)
+        if details:
+            self.send_header("X-Harness-Storage", details["storage"])
+            self.send_header("X-Harness-Dispatch", details["dispatch"])
+            self.send_header(
+                CORRELATION_HEADER_TRANSACTION_ID, quote(details["transaction_id"], safe=""),
+            )
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
@@ -886,10 +912,20 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_forward(self) -> None:
         self.close_connection = True
         state = self.server.state
-        config = state.config
-        self._process_forward(state, config)
+        with ExitStack() as stack:
+            self._process_forward(state, state.config, stack)
 
-    def _process_forward(self, state: _ProxyState, config: ProxyConfig) -> None:
+    def _storage_failure(self, exc: Exception, transaction_id: str, dispatch: str) -> None:
+        busy = isinstance(exc, TrafficStoreBusy)
+        logging.getLogger(__name__).error(
+            "Proxy storage failure (%s), dispatch=%s", type(exc).__name__, dispatch,
+        )
+        self._send_json_error(
+            503 if busy else 500, "traffic store busy" if busy else "traffic storage failed",
+            transaction_id=transaction_id, dispatch=dispatch, storage="failed",
+        )
+
+    def _process_forward(self, state: _ProxyState, config: ProxyConfig, stack: ExitStack) -> None:
         method = self.command.upper()
         if method not in _SUPPORTED_METHODS:
             self._send_json_error(501, f"unsupported HTTP method {self.command!r}")
@@ -1088,14 +1124,6 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(403, deny_reason)
             return
 
-        if explicit_tx_id and state.store.get(
-            effective_run_id, effective_worker_run_id, explicit_tx_id
-        ):
-            self._send_json_error(
-                409, f"duplicate transaction_id {explicit_tx_id!r} for this run and worker"
-            )
-            return
-
         if not state.consume_request_budget():
             self._send_json_error(429, "proxy max_total_requests budget exceeded")
             return
@@ -1200,7 +1228,15 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_succeeded = False
         unsafe_encoded_response = False
         response: http.client.HTTPResponse | None = None
-        wire_started = False
+        reservation = None
+        upstream_socket = None
+
+        def track_socket(sock: socket.socket) -> None:
+            nonlocal upstream_socket
+            state.track_socket(sock, upstream_socket)
+            upstream_socket = sock
+
+        conn.track_socket = track_socket
 
         try:
             conn.putrequest(
@@ -1211,8 +1247,30 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             for name, value in forwarded_headers:
                 conn.putheader(name, value)
+            with state._lock:
+                if state._closing:
+                    return
+            try:
+                reservation = stack.enter_context(
+                    state.store._reserve_proxy(
+                        effective_run_id, effective_worker_run_id, transaction_id,
+                    )
+                )
+            except _DuplicateTransaction as exc:
+                self._send_json_error(409, str(exc))
+                return
+            except (TrafficStoreBusy, TrafficError, sqlite3.Error, OSError, ValueError) as exc:
+                self._storage_failure(exc, transaction_id, "not_sent")
+                return
+
+            with state._lock:
+                if state._closing:
+                    return
             conn.connect()
-            wire_started = True
+            with state._lock:
+                if state._closing:
+                    return
+                reservation.wire_started = True
             conn.endheaders()
             if req_body:
                 conn.send(req_body)
@@ -1242,10 +1300,16 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             no_body_status = upstream_status in {204, 205, 304} or 100 <= upstream_status < 200
             body_expected = method != "HEAD" and not no_body_status
             resp_truncated = False
+            incomplete = False
             if body_expected:
+                expected = response.length
                 upstream_body, resp_truncated = self._read_capped_response(
                     response, config.max_response_body_bytes
                 )
+                incomplete = (
+                    expected is not None and not resp_truncated and len(upstream_body) < expected
+                )
+                resp_truncated |= incomplete
             resp_charset = response.headers.get_content_charset() or "utf-8"
             if body_expected:
                 body_text, decoded_bytes, decode_incomplete = _response_text(
@@ -1279,6 +1343,8 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "truncated": resp_truncated or decode_incomplete,
                 },
             }
+            if incomplete:
+                raise http.client.IncompleteRead(upstream_body, expected - len(upstream_body))
             upstream_succeeded = True
         except TimeoutError as exc:
             record["execution"]["timeout"] = True
@@ -1290,17 +1356,27 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             upstream_status = 502
             upstream_reason = "Bad Gateway"
         finally:
-            if read_gate is not None:
-                if wire_started:
-                    # A partial header write may have reached upstream even
-                    # when no complete dispatch receipt can be attested.
-                    read_gate.dispatched(effective_worker_run_id, transaction_id)
-                else:
-                    read_gate.release_proxy_before_send(effective_worker_run_id, transaction_id)
-            if response is not None:
-                response.close()
-            conn.close()
+            with ExitStack() as cleanup:
+                if upstream_socket is not None:
+                    with state._lock:
+                        state._active_sockets.discard(upstream_socket)
+                cleanup.callback(conn.close)
+                if response is not None:
+                    cleanup.callback(response.close)
+                if read_gate is not None:
+                    if reservation is not None and reservation.wire_started:
+                        # Even a partial header write may have reached upstream.
+                        read_gate.dispatched(effective_worker_run_id, transaction_id)
+                    else:
+                        read_gate.release_proxy_before_send(effective_worker_run_id, transaction_id)
 
+        if reservation is None:
+            self._send_json_error(upstream_status, upstream_reason)
+            return
+        if not reservation.wire_started:
+            with state._lock:
+                if state._closing:
+                    return
         record["timing"]["duration_ms"] = int((time.monotonic() - started) * 1000)
 
         try:
@@ -1311,10 +1387,14 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 record=record,
                 source="proxy",
             )
-        except ValueError as exc:
-            self._send_json_error(409, str(exc))
+        except (TrafficStoreBusy, TrafficError, sqlite3.Error, OSError, ValueError) as exc:
+            dispatch = "unknown" if reservation.wire_started else "not_sent"
+            if record["execution"]["upstream_dispatched"]:
+                dispatch = "sent"
+            self._storage_failure(exc, transaction_id, dispatch)
             return
 
+        stack.close()
         # The durable row is redacted. Fingerprint raw values while they still
         # exist in this handler; a missing callback keeps inventory fail-closed.
         if state.secret_capture_observer is not None:
@@ -1465,6 +1545,7 @@ class HttpForwardProxy:
             bola_read_gate=bola_read_gate,
         )
         self._lifecycle_lock = Lock()
+        self._close_result: Future[None] | None = None
         self._server: _ProxyHTTPServer | None = None
         self._thread: Thread | None = None
         self._started = False
@@ -1542,42 +1623,43 @@ class HttpForwardProxy:
     def close(self) -> None:
         """Stop listening and settle active handler threads before returning (idempotent)."""
         with self._lifecycle_lock:
-            server = self._server
-            thread = self._thread
-            self._server = None
-            self._thread = None
-            self._closed = True
-        self._state.begin_closing()
-        if server is not None:
-            server.shutdown()
-            server.server_close()
-        if thread is not None:
-            thread.join(timeout=5.0)
-        self._settle_active_handlers()
-        self._state.tls.close()
+            pending = self._close_result
+            if pending is None:
+                completion = self._close_result = Future()
+                self._closed = True
+                self._state.begin_closing()
+                server, thread = self._server, self._thread
+        if pending is not None:
+            return pending.result()
+        try:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+            if thread is not None:
+                thread.join()
+            with self._lifecycle_lock:
+                self._server = self._thread = None
+            self._settle_active_handlers()
+            self._state.tls.close()
+        except BaseException as exc:
+            # Concurrent callers observe the same failure. A later close can
+            # finish draining the tracked handlers without reopening admission.
+            completion.set_exception(exc)
+            with self._lifecycle_lock:
+                self._close_result = None
+            raise
+        completion.set_result(None)
 
     def _settle_active_handlers(self) -> None:
-        deadline = time.monotonic() + 2.0
-        threads, _ = self._state.snapshot_active()
-        for handler_thread in threads:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            handler_thread.join(timeout=remaining)
-
+        deadline = time.monotonic() + _HANDLER_CLOSE_TIMEOUT
         threads, sockets = self._state.snapshot_active()
-        if threads:
-            for sock in sockets:
-                with suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
-                with suppress(OSError):
-                    sock.close()
-            force_deadline = time.monotonic() + 2.0
-            for handler_thread in threads:
-                remaining = force_deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                handler_thread.join(timeout=remaining)
+        for sock in sockets:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        for handler in threads:
+            handler.join(timeout=max(0.0, deadline - time.monotonic()))
+        if any(self._state.snapshot_active()):
+            raise TimeoutError("proxy handlers still active; keep the store open and retry close")
 
     def stop(self) -> None:
         """Alias for `close()`."""

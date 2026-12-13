@@ -17,6 +17,7 @@ class ProxyTLS:
     def __init__(self) -> None:
         self._directory = TemporaryDirectory(prefix="base-harness-tls-")
         self._lock = Lock()
+        self._closed = False
         self._key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Base Harness ephemeral CA")])
         now = datetime.now(UTC)
@@ -53,12 +54,17 @@ class ProxyTLS:
 
     def client_context(self) -> ssl.SSLContext:
         context = ssl.create_default_context()
-        context.load_verify_locations(cafile=self.ca_file)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("proxy TLS is closed")
+            context.load_verify_locations(cafile=self.ca_file)
         return context
 
     def server_context(self, host: str) -> ssl.SSLContext:
         # Only two temporary leaf files are retained, regardless of destination count.
         with self._lock:
+            if self._closed:
+                raise RuntimeError("proxy TLS is closed")
             key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
             try:
                 san = x509.IPAddress(ipaddress.ip_address(host))
@@ -102,4 +108,7 @@ class ProxyTLS:
             return context
 
     def close(self) -> None:
-        self._directory.cleanup()
+        with self._lock:
+            if not self._closed:
+                self._directory.cleanup()
+                self._closed = True
