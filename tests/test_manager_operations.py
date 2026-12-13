@@ -1,4 +1,6 @@
 """Post-run operation isolation and resource cleanup contracts."""
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
@@ -6,9 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from base_harness import run_lock
 from base_harness.engine.manager import RunManager
 from base_harness.errors import EngineError
+from base_harness.run_db import RunDB
 from base_harness.types import (
+    EngineEvent,
     EngineRunResult,
     EngineStopReason,
     EvidenceSnapshot,
@@ -25,6 +30,107 @@ class FinishedEngine:
             stop_reason=EngineStopReason.PLANNER_COMPLETED,
             state=ExplorationState(run_id=run_id),
         )
+
+
+@pytest.mark.parametrize("case", ["cancel", "publication_error", "submit_error", "running"])
+def test_writer_released_once_after_final_write(tmp_path, monkeypatch, case):
+    if run_lock.fcntl is None:
+        pytest.skip("requires flock")
+    entered, release = Event(), Event()
+    releases = []
+    original = run_lock.RunLock.release
+
+    def record(lock):
+        releases.append(lock.run_dir.name)
+        original(lock)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected failure")
+
+    def factory(*args):
+        entered.set()
+        assert release.wait(5)
+        return FinishedEngine()
+
+    monkeypatch.setattr(run_lock.RunLock, "release", record)
+    manager = RunManager(factory, out_dir=tmp_path, max_concurrent_runs=1)
+    try:
+        manager.start_run("busy", run_id="busy", background=True)
+        assert entered.wait(5)
+        target = "busy" if case == "running" else "second"
+        if case == "submit_error":
+            monkeypatch.setattr(manager._pool, "submit", fail)
+            with pytest.raises(RuntimeError, match="injected"):
+                manager.start_run("second", run_id=target, background=True)
+            assert [s.run_id for s in manager.list_runs()] == ["busy"]
+            assert not (tmp_path / target / "run.sqlite3").exists()
+        else:
+            if case != "running":
+                manager.start_run("second", run_id=target, background=True)
+            if case == "publication_error":
+                with monkeypatch.context() as mp:
+                    mp.setattr(manager, "_publish_summary", fail)
+                    with pytest.raises(RuntimeError, match="injected"):
+                        manager.cancel_run(target)
+                assert manager.wait(target, timeout_s=1).status is RunLifecycleStatus.FAILED
+            else:
+                manager.cancel_run(target)
+                if case == "running":
+                    assert releases == []
+                    release.set()
+                snap = manager.wait(target, timeout_s=2)
+                assert snap.status is RunLifecycleStatus.CANCELLED
+                assert (snap.steps_used, snap.tool_calls_used, snap.round_index) == (0, 0, 0)
+        assert releases == [target]
+        subprocess.run([
+            sys.executable, "-c",
+            "import fcntl, sys; f = open(sys.argv[1]); "
+            "fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+            str(tmp_path / target / ".run.lock"),
+        ], check=True, timeout=5)
+    finally:
+        release.set()
+        manager.shutdown()
+    assert releases.count(target) == 1
+
+
+@pytest.mark.parametrize("rollback", [True, False])
+def test_failed_run_cursor_tracks_committed_events(tmp_path, monkeypatch, rollback):
+    class Broken:
+        def run(self, spec, *, run_id, on_event, **kwargs):
+            on_event(EngineEvent(1, "now", run_id, "engine_run_started"))
+            raise RuntimeError("engine failed")
+
+    manager = RunManager(lambda *_: Broken(), out_dir=tmp_path)
+    if rollback:
+        def unavailable(*args, **kwargs):
+            raise OSError("summary failed")
+
+        monkeypatch.setattr(manager, "_publish_summary", unavailable)
+    try:
+        snap = manager.start_run("task", run_id="job")
+        assert snap.status is RunLifecycleStatus.FAILED
+        assert snap.last_event_seq == (1 if rollback else 2)
+        assert bool(manager._require("job").finished_event) is not rollback
+        rows = RunDB(tmp_path / "job" / "run.sqlite3").events("job")
+        assert [e["seq"] for e in rows] == ([1] if rollback else [1, 2])
+        assert sum(e["event"] == "engine_run_finished" for e in rows) == int(not rollback)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_shutdown_from_execution_owner_does_not_join_itself(tmp_path, background):
+    def factory(*args):
+        manager.shutdown()
+        return FinishedEngine()
+
+    manager = RunManager(factory, out_dir=tmp_path)
+    try:
+        manager.start_run("self", run_id="self", background=background)
+        assert manager.wait("self", timeout_s=3).status is RunLifecycleStatus.COMPLETED
+    finally:
+        manager.shutdown()
 
 
 def test_updates_serialized_and_reflected_in_snapshots_events(tmp_path):

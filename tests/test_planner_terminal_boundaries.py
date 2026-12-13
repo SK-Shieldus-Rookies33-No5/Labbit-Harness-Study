@@ -402,10 +402,10 @@ def test_queued_cancel_publish_error_wakes_waiters(tmp_path, monkeypatch, fault)
         manager.start_run("offline", run_id="queued", background=True)
         publish = RunDB.publish_summary
 
-        def fail(db, result):
+        def fail(db, result, **kwargs):
             if result.run_id == "queued":
                 raise fault("queued publication fault")
-            return publish(db, result)
+            return publish(db, result, **kwargs)
 
         monkeypatch.setattr(RunDB, "publish_summary", fail)
         with pytest.raises(fault, match="queued publication fault"):

@@ -305,6 +305,39 @@ def test_cancel_while_paused_wakes_immediately(tmp_path):
         manager.shutdown()
 
 
+@pytest.mark.parametrize("queued", [False, True])
+def test_checkpoint_only_engine_never_runs_through_pending_pause(tmp_path, monkeypatch, queued):
+    entered, release, start = threading.Event(), threading.Event(), threading.Event()
+
+    class CheckpointOnly:
+        def run(self, spec, *, run_id, cancel_token, settlement_store, publish_result,
+                on_event, on_state, permission_window, checkpoint):
+            entered.set()
+            assert release.wait(5)
+            raise RuntimeError("stop")
+
+    manager = RunManager(lambda *_: CheckpointOnly(), out_dir=tmp_path, max_concurrent_runs=1)
+    monkeypatch.setattr(manager, "_open_checkpoint", lambda *_: object())
+    try:
+        if queued:
+            manager._pool.submit(start.wait, 5)
+        manager.start_run("job", run_id="job", background=True)
+        if queued:
+            manager.pause_run("job")
+            start.set()
+            snap = manager.wait("job", timeout_s=3)
+            assert snap.status is RunLifecycleStatus.FAILED and "pause" in snap.error
+            assert not entered.is_set()
+        else:
+            assert entered.wait(3)
+            with pytest.raises(RunStateConflict):
+                manager.pause_run("job")
+    finally:
+        start.set()
+        release.set()
+        manager.shutdown()
+
+
 def test_custom_engine_without_pause_support_refuses_pause(tmp_path):
     entered, release = threading.Event(), threading.Event()
 
