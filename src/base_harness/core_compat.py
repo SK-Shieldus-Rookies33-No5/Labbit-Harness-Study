@@ -722,7 +722,29 @@ class QuestionLedger:
         key = (answer.question_id, answer.intent_id)
         _require(key not in self._answers, "duplicate answer of one task to one question")
         access.verify_evidence_access(answer.evidence)
+        self._require_consistent_evidence(answer.evidence)
         self._answers[key] = answer
+
+    def _require_consistent_evidence(self, evidence: Sequence[QuestionEvidence]) -> None:
+        """One content per source ID across the whole ledger: every recorded citation of a
+        source carries one digest, and every cited line one quote and offset. Two tasks that
+        received different texts under the same ID cannot both be recorded (the reload
+        check in `from_records` is the same rule, so a saved ledger always reloads)."""
+        digests: dict[str, str] = {}
+        lines: dict[tuple[str, int], tuple[str, int]] = {}
+        for item in (e for a in self._answers.values() for e in a.evidence):
+            digests.setdefault(item.source, item.sha256)
+            lines.setdefault((item.source, item.line), (item.quote, item.offset))
+        for item in evidence:
+            _require(
+                digests.setdefault(item.source, item.sha256) == item.sha256,
+                "evidence disagrees with a recorded source digest",
+            )
+            _require(
+                lines.setdefault((item.source, item.line), (item.quote, item.offset))
+                == (item.quote, item.offset),
+                "evidence disagrees with a recorded cited line",
+            )
 
     def answers(self) -> tuple[QuestionAnswer, ...]:
         return tuple(self._answers.values())
@@ -928,8 +950,6 @@ class QuestionLedger:
                     **row, "origins": tuple(listed(row["origins"], "origins")),
                     "checks": tuple(listed(row["checks"], "checks")),
                 }))
-            source_digest: dict[str, str] = {}
-            line_text: dict[tuple[str, int], tuple[str, int]] = {}
             for raw in listed(records["answers"], "answers"):
                 row = row_of(raw, {
                     "question_id", "intent_id", "round_index", "finding", "evidence", "gap",
@@ -945,16 +965,7 @@ class QuestionLedger:
                 _require(answer.question_id in ledger._questions, "answer to unknown question")
                 key = (answer.question_id, answer.intent_id)
                 _require(key not in ledger._answers, "duplicate answer record")
-                for item in evidence:
-                    _require(
-                        source_digest.setdefault(item.source, item.sha256) == item.sha256,
-                        "evidence records disagree on a source digest",
-                    )
-                    _require(
-                        line_text.setdefault((item.source, item.line), (item.quote, item.offset))
-                        == (item.quote, item.offset),
-                        "evidence records disagree on a cited line",
-                    )
+                ledger._require_consistent_evidence(evidence)
                 if access is not None and evidence:
                     task_access = access.get(answer.intent_id)
                     _require(
@@ -1075,15 +1086,31 @@ def _answers_of(task: Mapping[str, Any]) -> Mapping[str, Any]:
     return answers
 
 
+def _unaliased(question_packets: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """A JSON round-trip copy of the packets. Unlike `copy.deepcopy`, which keeps shared
+    references shared, every task and answer gets its own fresh dict, so a write into one
+    answer can never change another one. Non-JSON packets fail closed."""
+    _require(
+        isinstance(question_packets, (list, tuple))
+        and all(isinstance(p, Mapping) for p in question_packets),
+        "packets must be a list of objects",
+    )
+    try:
+        out = json.loads(json.dumps([dict(p) for p in question_packets], ensure_ascii=False))
+    except (TypeError, ValueError) as exc:
+        raise CoreCompatError("packets must be JSON values") from exc
+    return out  # type: ignore[no-any-return]
+
+
 def stage_answers(
     question_packets: Sequence[Mapping[str, Any]], *, min_bytes: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[tuple[int, str, str, str], str]]:
-    """Copies of the packets with every finding longer than `min_bytes` replaced by
-    `{"answer_sha256": digest}`, and the out-of-band store that `restore_answers` needs.
+    """Un-aliased copies of the packets with every finding longer than `min_bytes` replaced
+    by `{"answer_sha256": digest}`, and the out-of-band store that `restore_answers` needs.
     The input packets are not mutated."""
     _require(type(min_bytes) is int and min_bytes >= 0, "min_bytes must be >= 0")
     staged: dict[tuple[int, str, str, str], str] = {}
-    out = copy.deepcopy([dict(p) for p in question_packets])
+    out = _unaliased(question_packets)
     for packet in out:
         rnd = packet.get("round")
         _require(type(rnd) is int, "packet round must be an integer")
@@ -1092,7 +1119,9 @@ def stage_answers(
                 value = answer.get("finding")
                 if type(value) is str and value and len(value.encode("utf-8")) > min_bytes:
                     digest = _sha256_text(value)
-                    staged[(rnd, str(task.get("id")), q, digest)] = value
+                    key = (rnd, str(task.get("id")), q, digest)
+                    _require(key not in staged, "two answers share one staging key")
+                    staged[key] = value
                     answer["finding"] = {ANSWER_REF_KEY: digest}  # type: ignore[index]
     return out, staged
 
@@ -1101,13 +1130,16 @@ def restore_answers(
     question_packets: Sequence[Mapping[str, Any]],
     staged: Mapping[tuple[int, str, str, str], str],
 ) -> list[dict[str, Any]]:
-    """Copies of the packets with every staged reference restored.
+    """Un-aliased copies of the packets with every staged reference restored.
 
-    Every entry of `staged` must be consumed exactly once by its own reference: fails closed
-    on a missing entry, a malformed or repeated reference, a digest mismatch, and a staged
-    entry whose reference was deleted or replaced inline."""
+    Two phases: every `(round, intent, question, answer_sha256)` reference is validated
+    against `staged` before any text is written. Every entry of `staged` must be consumed
+    exactly once by its own reference: fails closed on a missing entry, a malformed or
+    repeated reference, a digest mismatch, and a staged entry whose reference was deleted or
+    replaced inline. The input packets are not mutated."""
     _require(isinstance(staged, Mapping), "staged must be the store from stage_answers")
-    out = copy.deepcopy([dict(p) for p in question_packets])
+    out = _unaliased(question_packets)
+    writes: list[tuple[dict[str, Any], str]] = []
     consumed: set[tuple[Any, ...]] = set()
     for packet in out:
         rnd = packet.get("round")
@@ -1130,11 +1162,13 @@ def restore_answers(
                     "missing or mismatched staged answer",
                 )
                 consumed.add(key)
-                answer["finding"] = value  # type: ignore[index]
+                writes.append((answer, value))  # type: ignore[arg-type]
     _require(
         consumed == set(staged),
         "a staged answer reference was deleted or replaced inline",
     )
+    for answer, value in writes:
+        answer["finding"] = value
     return out
 
 

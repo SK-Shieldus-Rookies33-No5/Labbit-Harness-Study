@@ -911,3 +911,73 @@ def test_p1_recall_validates_bytes_and_the_whole_packet_before_spending() -> Non
     # None of the failures spent the recall.
     recalled = projector.recall(projected, 1, full_history=packets)
     assert {k: v for k, v in recalled[0].items() if k != "recalled_answers"} == packets[0]
+
+
+# =========================================================================== review round 2
+# Regression cases for the Codex round 2 review of a60f364 (2 P1). Both failed at a60f364.
+
+
+def test_p1_record_answer_rejects_a_second_content_under_one_source_id(tmp_path: Path) -> None:
+    other_alpha = "Title\n\nThe budget is 99 units.\nSecond fact here.\n"
+    ledger = QuestionLedger()
+    ledger.open_question(Q1)
+    ledger.record_answer(QuestionAnswer("Q1", "r1t1", 1, "Budget is 42", (ALPHA_LINE3,)),
+                         access=read_all("alpha"))
+    # A separate, internally valid AccessLedger that received other text under "alpha".
+    forked = AccessLedger({"alpha": other_alpha})
+    forked.record_access("alpha", tool_name="read_document", ok=True,
+                         returned_content=other_alpha)
+    conflicting = QuestionAnswer("Q1", "r1t2", 1, "Budget is 99", (forked.locate("alpha", 3),))
+    forked.verify_evidence_access(conflicting.evidence)  # valid on its own
+    with pytest.raises(CoreCompatError, match="recorded source digest"):
+        ledger.record_answer(conflicting, access=forked)
+    assert [a.intent_id for a in ledger.answers()] == ["r1t1"]
+    # Twin: another task that read the same alpha text is recorded, and the ledger that
+    # settle() and save() accept also reloads.
+    ledger.record_answer(QuestionAnswer("Q1", "r1t3", 1, "Budget is 42 units", (ALPHA_LINE3,)),
+                         access=read_all("alpha"))
+    judgment = [QuestionJudgment("Q1", "resolved", "r1t3", "cited")]
+    assert ledger.settle(judgment, report_id="r1t3").passed
+    path = tmp_path / "run.sqlite3"
+    ledger.save_sqlite(path)
+    assert QuestionLedger.load_sqlite(path).to_records() == ledger.to_records()
+
+
+def _shared_answer_packets(ref_or_text: Any) -> list[dict[str, Any]]:
+    shared = {"Q1": {"finding": ref_or_text, "sources": ["alpha:3"]}}
+    return [{"round": 1, "intents": [
+        {"id": "a", "stop": "completed", "answers": shared},
+        {"id": "b", "stop": "completed", "answers": shared},
+    ]}]
+
+
+def test_p1_restore_answers_validates_every_aliased_reference() -> None:
+    text = "A " + LONG
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    ref = {"answer_sha256": digest}
+    # Only intent a's answer was staged; b's reference (the same dict object) has no entry.
+    only_a = {(1, "a", "Q1", digest): text}
+    with pytest.raises(CoreCompatError, match="missing or mismatched"):
+        restore_answers(_shared_answer_packets(ref), only_a)
+    # Both staged: both references restore, each in its own dict.
+    both = {**only_a, (1, "b", "Q1", digest): text}
+    restored = restore_answers(_shared_answer_packets(ref), both)
+    a_answers, b_answers = (t["answers"] for t in restored[0]["intents"])
+    assert a_answers == b_answers == {"Q1": {"finding": text, "sources": ["alpha:3"]}}
+    assert a_answers is not b_answers
+    # A failed restore writes nothing into the caller's packets.
+    packets = _shared_answer_packets(ref)
+    with pytest.raises(CoreCompatError):
+        restore_answers(packets, only_a)
+    assert packets[0]["intents"][0]["answers"]["Q1"]["finding"] == ref
+
+
+def test_p1_stage_answers_stages_each_aliased_answer() -> None:
+    text = "A " + LONG
+    packets = _shared_answer_packets(text)
+    staged, store = stage_answers(packets)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    assert set(store) == {(1, "a", "Q1", digest), (1, "b", "Q1", digest)}
+    assert restore_answers(staged, store) == json.loads(json.dumps(packets))
+    with pytest.raises(CoreCompatError, match="JSON"):
+        stage_answers([{"round": 1, "intents": [], "bad": {1, 2}}])
