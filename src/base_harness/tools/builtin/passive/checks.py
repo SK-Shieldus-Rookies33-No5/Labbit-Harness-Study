@@ -283,57 +283,116 @@ def _collapse(text: str) -> str:
 
 # --------------------------------------------------------------------------- run input (M3)
 
+# A literal every TRACE_PATTERN match contains (whitespace-collapsed): the Python header, or
+# the `.java:` of a Java frame. Any run input that could contain a witness therefore contains
+# one of these, so a retired input without either can never explain a witness. The parity
+# test in tests/test_passive_http_verify.py fails when TRACE_PATTERN and these drift.
+TRACE_INPUT_MARKERS = ("Traceback (most recent call last):", ".java:")
+
+
+def _request_texts(request: Mapping[str, Any]) -> tuple[list[str], list[str], bool]:
+    """(texts, exempt texts, complete) of one raw request (see `RunInputs`)."""
+    texts: list[str] = []
+    exempt: list[str] = []
+    url = request.get("url")
+    if isinstance(url, str):
+        decoded = [url, unquote_plus(url)]
+        texts.extend(decoded)
+        exempt.extend(decoded)
+    body = request.get("body")
+    if not isinstance(body, Mapping):
+        return texts, exempt, False
+    raw = body.get("text")
+    # A retained prefix can establish reflection, but cannot rule it out.
+    complete = not (
+        body.get("state") not in ("captured", "not_applicable")
+        or body.get("truncated") is not False
+        or body.get("text_lossy")
+        or not isinstance(raw, str)
+    )
+    if not isinstance(raw, str) or not raw:
+        return texts, exempt, complete
+    texts.append(raw)
+    values = _body_values(raw, header_values(request, "content-type"))
+    if values is None:
+        # Unstructured body: no field is known to be a credential field.
+        exempt.append(raw)
+        return texts, exempt, complete
+    for credential, value in values:
+        texts.append(value)
+        if not credential:
+            exempt.append(value)
+    return texts, exempt, complete
+
+
+@dataclass(frozen=True, slots=True)
+class RetiredInput:
+    """What survives of one request whose raw record was discarded at worker teardown
+    (`TransactionStore.discard`): whether its inputs were completely captured, and only the
+    input texts that could hold a stack-trace witness (`TRACE_INPUT_MARKERS`). Nothing else
+    of the request is retained, so a retired request can rule out a stack-trace reflection
+    but never a credential reflection."""
+
+    complete: bool
+    trace_texts: tuple[str, ...] = ()
+
+
+def retired_input(request: Mapping[str, Any], *, captured: bool = True) -> RetiredInput:
+    """The `RetiredInput` of a raw request; `captured=False` for a copy that is not the raw
+    capture (a masked durable row), which is never complete."""
+    texts, _exempt, complete = _request_texts(request)
+    trace_texts = tuple(dict.fromkeys(
+        text for text in texts
+        if any(marker in _collapse(text) for marker in TRACE_INPUT_MARKERS)
+    ))
+    return RetiredInput(complete and captured, trace_texts)
+
 
 @dataclass(frozen=True, slots=True)
 class RunInputs:
     """What this run itself sent to the graded origin (M3): URLs, queries and request bodies,
     read raw from every worker of the run. `complete=False` means the host could not read
-    them all, so no content row may FAIL."""
+    them all, so no content row may FAIL.
+
+    `trace_complete` (None: same as `complete`) is the narrower claim the stack-trace row
+    needs: every same-origin input that could hold a trace witness is in `texts`. It differs
+    from `complete` only when same-origin requests were retired (`RetiredInput`): their
+    trace-relevant texts are kept, their secrets are not."""
 
     # Every text the run sent: raw URL, decoded URL, raw body, every decoded body value.
     texts: tuple[str, ...] = ()
     # The same without the values of credential-named body fields (the M3 login exemption).
     exempt_texts: tuple[str, ...] = ()
     complete: bool = True
+    trace_complete: bool | None = None
+
+    @property
+    def trace_inputs_complete(self) -> bool:
+        return self.complete if self.trace_complete is None else self.trace_complete
 
     @classmethod
     def from_requests(
-        cls, requests: Iterable[Mapping[str, Any]], *, complete: bool = True
+        cls, requests: Iterable[Mapping[str, Any]], *, complete: bool = True,
+        retired: Iterable[RetiredInput] = (),
     ) -> RunInputs:
+        """`complete` is the run-level answer (every capture of the run accounted for);
+        `retired` the same-origin requests of workers that finished."""
         texts: list[str] = []
         exempt: list[str] = []
+        inputs_complete = complete
         for request in requests:
-            url = request.get("url")
-            if isinstance(url, str):
-                decoded = [url, unquote_plus(url)]
-                texts.extend(decoded)
-                exempt.extend(decoded)
-            body = request.get("body")
-            if not isinstance(body, Mapping):
-                complete = False
-                continue
-            raw = body.get("text")
-            # A retained prefix can establish reflection, but cannot rule it out.
-            if (
-                body.get("state") not in ("captured", "not_applicable")
-                or body.get("truncated") is not False
-                or body.get("text_lossy")
-                or not isinstance(raw, str)
-            ):
-                complete = False
-            if not isinstance(raw, str) or not raw:
-                continue
-            texts.append(raw)
-            values = _body_values(raw, header_values(request, "content-type"))
-            if values is None:
-                # Unstructured body: no field is known to be a credential field.
-                exempt.append(raw)
-                continue
-            for credential, value in values:
-                texts.append(value)
-                if not credential:
-                    exempt.append(value)
-        return cls(tuple(texts), tuple(exempt), complete)
+            request_texts, request_exempt, request_complete = _request_texts(request)
+            texts.extend(request_texts)
+            exempt.extend(request_exempt)
+            inputs_complete = inputs_complete and request_complete
+        retired = tuple(retired)
+        if not retired:
+            return cls(tuple(texts), tuple(exempt), inputs_complete)
+        for item in retired:
+            texts.extend(item.trace_texts)
+        trace_complete = inputs_complete and all(item.complete for item in retired)
+        # A retired request kept no secret-bearing text: no credential row can be complete.
+        return cls(tuple(texts), tuple(exempt), False, trace_complete)
 
     def contains_text(self, text: str) -> bool:
         needle = _collapse(text)
@@ -728,7 +787,7 @@ def grade_stack_trace(record: Mapping[str, Any], inputs: RunInputs) -> Grade:
     if not witnesses:
         return _review(R.REFLECTED_RUN_INPUT, **facts)
     # Known run input explains no witness; with history missing, neither can be ruled out.
-    if not inputs.complete:
+    if not inputs.trace_inputs_complete:
         return _review(R.RUN_INPUT_UNAVAILABLE, **facts)
     facts["pointers"] = sorted({pointer for _, pointer, _ in witnesses if pointer})
     facts["kind"] = sorted(
@@ -867,11 +926,14 @@ __all__ = [
     "ERROR_KEYS",
     "HEADER_CHECKS",
     "SHORT_SECRET_LENGTH",
+    "TRACE_INPUT_MARKERS",
     "TRACE_PATTERN",
     "Grade",
     "PassiveReason",
+    "RetiredInput",
     "RunInputs",
     "grade",
     "is_credential_field",
+    "retired_input",
     "token_hit",
 ]

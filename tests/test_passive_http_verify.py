@@ -47,7 +47,12 @@ from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.common.auth_handoff import XSS_GET_SCOPE_BLOCK
 from base_harness.tools.builtin.passive import PassiveReason
 from base_harness.tools.builtin.passive import verify as verify_module
-from base_harness.tools.builtin.passive.checks import TRACE_PATTERN, RunInputs, grade
+from base_harness.tools.builtin.passive.checks import (
+    TRACE_INPUT_MARKERS,
+    TRACE_PATTERN,
+    RunInputs,
+    grade,
+)
 from base_harness.tools.builtin.passive.verify import (
     ACCOUNT_CONTEXT_INVALID,
     ARGUMENTS_INVALID,
@@ -763,15 +768,28 @@ def test_a_finished_worker_whose_records_are_gone_never_attests_a_disclosure(
     assert [(f.verdict, f.reason_code) for f in fresh.findings] == [(Verdict.FAIL, reason)]
 
 
-def test_several_live_workers_without_a_countable_sink_are_incomplete(make_kit):
-    """Without a durable sink to count rows, a run with another capturing worker cannot show
-    that no finished worker existed; a login-shaped write is not proof of completeness."""
-    kit = make_kit()
-    _respond(kit, "/api/memo", json={"memo": PASSWORD})
-    _store_write(kit, "w-1", ORIGIN + "/login", {"username": "test1", "password": PASSWORD})
-    result = _verify(kit, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
-    assert [(f.verdict, f.reason_code) for f in result.findings] == [
-        (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+def test_live_workers_without_a_sink_are_accounted_by_the_store_capture_ledger(make_kit):
+    """Iter57b: the store records every worker that captured (`run_input_history`), so
+    without a durable sink two live workers are a complete history (the login exemption
+    holds), while the same writer finishing through an unbinding teardown, which leaves no
+    summary of its inputs, is not: a login-shaped write is no proof of completeness there."""
+    live = make_kit()
+    finished = make_kit()
+    for kit in (live, finished):
+        _respond(kit, "/api/memo", json={"memo": PASSWORD})
+        _store_write(kit, "w-1", ORIGIN + "/login", {"username": "test1", "password": PASSWORD})
+        assert kit.traffic.durable_sink is None
+    finished.bind(WORKER)
+    finished.traffic.unbind_worker(WRITER)
+    finished.traffic.discard(WRITER)
+    assert finished.traffic.run_input_history(WORKER).untracked == {WRITER}
+    expected = {
+        id(live): (Verdict.FAIL, "CREDENTIAL_VALUE_DISCLOSED"),
+        id(finished): (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE"),
+    }
+    for kit in (live, finished):
+        result = _verify(kit, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
+        assert [(f.verdict, f.reason_code) for f in result.findings] == [expected[id(kit)]]
 
 
 def test_stack_trace_and_cookie_rows_through_the_tool(make_kit):
@@ -812,6 +830,171 @@ def test_stack_trace_on_clean_get_checks_prior_input_to_its_origin(
     _respond(kit, "/boom", 400, json={"trace": [JAVA_TRACE]})
     result = _verify(kit, check="debug_stack_trace_disclosure", url=ORIGIN + "/boom")
     assert [(f.verdict, f.reason_code) for f in result.findings] == [expected]
+
+
+# ----------------------------------------------- Iter57b: per-origin run-input completeness
+
+OTHER_ORIGIN = "http://127.0.0.1:8081"
+SPRING_400 = {"status": 400, "error": "Bad Request", "trace": [JAVA_TRACE]}
+
+
+def _store_request(
+    kit: Kit, call_id: str, url: str, text: str, *, truncated: bool = False,
+    content_type: str = "application/json", worker: str = WRITER,
+) -> None:
+    """A raw POST a worker of the run captured; `truncated` keeps only a prefix."""
+    kit.bind(worker)
+    kit.traffic.add(worker, {
+        "transaction_id": call_id,
+        "run_id": worker,
+        "request": {
+            "method": "POST", "url": url,
+            "headers": _headers({"Content-Type": content_type}),
+            "body": {"state": "captured", "text": text, "truncated": truncated},
+        },
+        "response": {"status": 200, "headers": [], "body": {
+            "state": "captured", "text": "{}", "truncated": False}},
+        "execution": {"error": None, "timeout": False, "redirects": []},
+    })
+
+
+def _finish(kit: Kit, worker: str = WRITER) -> None:
+    """Worker teardown as app_worker.py does it: `discard` while the worker is bound."""
+    kit.traffic.discard(worker)
+
+
+def _trace_outcome(kit: Kit, call_id: str = "pv-1") -> list[tuple[Verdict, str]]:
+    _respond(kit, "/api/catalog/search", 400, json=SPRING_400)
+    result = _verify(
+        kit, call_id, check="debug_stack_trace_disclosure", url=ORIGIN + "/api/catalog/search",
+    )
+    assert result.verifier_artifact_sha256
+    return [(f.verdict, f.reason_code) for f in result.findings]
+
+
+def _kits(make_kit, tmp_path: Path, name: str) -> list[Kit]:
+    """The same scenario with a real SQLite sink (rows reconciled) and without one."""
+    with_sink = make_kit()
+    _attach_sink(with_sink, tmp_path / name)
+    return [with_sink, make_kit()]
+
+
+def test_trace_input_markers_are_in_every_trace_pattern_match():
+    """A retired input keeps only texts holding a marker; this is sound only while every
+    TRACE_PATTERN match (whitespace-collapsed) contains one."""
+    samples = [
+        PY_TRACE, JAVA_TRACE, 'Traceback (most recent call last):\n\n\tFile "a", line 1',
+        "at a.b.C$D.run(C.java:1)", "x at $.$($.java:0) y",
+    ]
+    for sample in samples:
+        matches = [m.group(0) for m in TRACE_PATTERN.finditer(sample)]
+        assert matches, sample
+        for match in matches:
+            collapsed = " ".join(match.split())
+            assert any(marker in collapsed for marker in TRACE_INPUT_MARKERS), match
+
+
+def test_truncated_input_of_a_finished_worker_to_another_origin_never_poisons_the_target(
+    make_kit, tmp_path,
+):
+    """Live run 5ec01854: a finished worker's truncated capture on a loopback companion
+    origin made `complete` False run-wide, so a genuine Spring trace on a clean GET was
+    REVIEW (RUN_INPUT_UNAVAILABLE). Its inputs are now scoped to their own origin."""
+    for kit in _kits(make_kit, tmp_path, "other-origin"):
+        _store_request(kit, "w-1", OTHER_ORIGIN + "/upload", "prefix", truncated=True)
+        kit.bind(WORKER)
+        _finish(kit)
+        assert _trace_outcome(kit) == [(Verdict.FAIL, "STACK_TRACE_DISCLOSED")]
+        # Paired: the same truncated capture to the checked origin still fails closed.
+        _store_request(kit, "w-2", ORIGIN + "/upload", "prefix", truncated=True,
+                       worker="writer-2")
+        _finish(kit, "writer-2")
+        assert _trace_outcome(kit, "pv-2") == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+
+
+def test_clean_same_origin_input_of_a_finished_worker_still_lets_a_genuine_trace_fail(
+    make_kit, tmp_path,
+):
+    for kit in _kits(make_kit, tmp_path, "same-origin"):
+        _store_request(kit, "w-1", ORIGIN + "/api/catalog", json.dumps({"q": "phone"}))
+        _store_request(kit, "w-2", ORIGIN + "/api/catalog/search?q=%27", "")
+        kit.bind(WORKER)
+        _finish(kit)
+        assert kit.traffic.get(WRITER, "w-1") is None  # the raw records are gone
+        assert _trace_outcome(kit) == [(Verdict.FAIL, "STACK_TRACE_DISCLOSED")]
+
+
+@pytest.mark.parametrize(("text", "content_type"), [
+    (json.dumps({"memo": JAVA_TRACE}), "application/json"),
+    # Form-encoded: the marker is visible only in the decoded field value.
+    ("memo=" + JAVA_TRACE.replace(" ", "+").replace("(", "%28").replace(":", "%3A"),
+     "application/x-www-form-urlencoded"),
+])
+def test_a_trace_a_finished_worker_sent_to_the_origin_is_still_reflected_input(
+    make_kit, tmp_path, text, content_type,
+):
+    for kit in _kits(make_kit, tmp_path, f"reflected-{len(content_type)}"):
+        _store_request(kit, "w-1", ORIGIN + "/api/memo", text, content_type=content_type)
+        kit.bind(WORKER)
+        _finish(kit)
+        assert _trace_outcome(kit) == [(Verdict.REVIEW, "REFLECTED_RUN_INPUT")]
+
+
+def test_a_truncated_same_origin_input_of_a_finished_worker_fails_closed(make_kit, tmp_path):
+    for kit in _kits(make_kit, tmp_path, "truncated"):
+        _store_request(kit, "w-1", ORIGIN + "/api/memo", '{"memo": "at com.', truncated=True)
+        kit.bind(WORKER)
+        _finish(kit)
+        assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+
+
+@pytest.mark.parametrize(("origin", "expected"), [
+    (OTHER_ORIGIN, (Verdict.FAIL, "STACK_TRACE_DISCLOSED")),
+    (ORIGIN, (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")),
+])
+def test_proxy_only_rows_of_a_finished_worker_fail_closed_only_for_their_origin(
+    make_kit, tmp_path, origin, expected,
+):
+    """Browser traffic through the proxy is in the durable sink only, masked: the inputs of
+    such a row are unknown, so its own origin is incomplete; another origin is not."""
+    kit = make_kit()
+    sink = _attach_sink(kit, tmp_path / "proxy")
+    kit.bind(WRITER)
+    browser = record(url=origin + "/search?q=x")
+    browser["transaction_id"] = "browser-1"
+    sink.append(run_id=RUN, worker_run_id=WRITER, record=browser, source="proxy")
+    kit.bind(WORKER)
+    _finish(kit)
+    assert _trace_outcome(kit) == [expected]
+
+
+def test_durable_rows_of_an_unknown_worker_leave_every_origin_incomplete(make_kit, tmp_path):
+    """A durable row of a worker that is neither live nor retired has no known origin."""
+    kit = make_kit()
+    sink = _attach_sink(kit, tmp_path / "unknown")
+    stray = record(url=OTHER_ORIGIN + "/x")
+    stray["transaction_id"] = "stray-1"
+    sink.append(run_id=RUN, worker_run_id="vanished-worker", record=stray, source="proxy")
+    assert _trace_outcome(kit) == [(Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+
+
+def test_a_finished_worker_on_another_origin_leaves_credential_rows_decidable(
+    make_kit, tmp_path,
+):
+    """Credential rows: a finished worker's requests to another origin no longer block a FAIL,
+    while one to the checked origin still does (its secrets were not kept)."""
+    for origin, expected in (
+        (OTHER_ORIGIN, (Verdict.FAIL, "CREDENTIAL_VALUE_DISCLOSED")),
+        (ORIGIN, (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")),
+    ):
+        kit = make_kit()
+        _attach_sink(kit, tmp_path / f"credential-{len(origin)}")
+        _respond(kit, "/api/memo", json={"memo": PASSWORD})
+        _store_request(kit, "w-1", origin + "/notes", json.dumps({"note": "hello"}))
+        kit.bind(WORKER)
+        _finish(kit)
+        result = _verify(kit, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
+        assert [(f.verdict, f.reason_code) for f in result.findings] == [expected]
 
 
 @pytest.mark.parametrize(("review_query", "other_query"), [
