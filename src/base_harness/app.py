@@ -1184,7 +1184,7 @@ class Harness:
                 run_id, CoverageGap.RESUMED, producer=GapProducer.RUN_RECOVERY
             ),
             set_gap_listener=lambda callback: run_store.set_run_secret_gap_listener(
-                run_id, callback
+                run_id, callback, include_prior=True
             ),
             login_floor=auth_store.login_floor if auth_store is not None else (lambda: 0),
             restore_login_floor=(

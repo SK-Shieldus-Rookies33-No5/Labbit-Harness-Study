@@ -781,8 +781,8 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 |---|---|---|
-| 전송 전 거부의 수집 출처 | 자격 증명 요청이라도 인증 문맥 주입(`inject`·`inject_variant`)이나 클라이언트 설정 단계에서 거부되어 자격 증명이 헤더에 들어가지 않았고, 클라이언트에 진입하지 않았고, `prepared_request_sha256`과 응답이 없으면 `raw`다. 그 밖의 미증명 실패(주입 후 예산 거부, 전송 시도 후 오류)는 그대로 `unattested`(`capture_unattested`)다 | `http.send_recorded`가 `_WireProgress`로 판정해 `TransactionStore.add`에 넘긴다. 실행 비밀 색인과 `run_notes`·`run_api_inventory`·발견 공개가 읽는다 |
-| `secret_coverage_first_gap` 엔진 이벤트 | 실행당 한 번, 비밀 색인이 처음 불완전해질 때. 데이터는 `gap`(`CoverageGap` 값), `producer`(`GapProducer`: `tool_capture`·`proxy_capture`·`secret_registration`·`browser_login`·`sqlmap`·`run_recovery`·`unspecified`), `capture_seq`(그때까지의 색인 수집 수), `traffic_seq`(영구 트래픽 저장소의 마지막 순번, 없으면 0)뿐이며 값·다이제스트·URL은 담지 않는다. 체크포인트 꼬리 분류는 `release`(진단 전용) | `TransactionStore.set_run_secret_gap_listener`에 엔진이 `CheckpointSupport.set_gap_listener`로 등록한다. 운영자가 실행 비밀 범위가 언제·무엇 때문에 닫혔는지 이벤트 로그에서 찾는다 |
+| 전송 전 거부의 수집 출처 | 자격 증명 요청이라도 인증 문맥의 사전 검증이나 클라이언트 설정 단계에서 거부되어 비공개 헤더·쿠키·파생값 준비가 시작되지 않았고, 클라이언트에 진입하지 않았고, `prepared_request_sha256`과 응답이 없으면 `raw`다. 그 밖의 미증명 실패(자격 증명 준비 중 오류, 주입 후 예산 거부, 전송 시도 후 오류)는 그대로 `unattested`(`capture_unattested`)다 | `http.send_recorded`가 `_WireProgress`로 판정해 `TransactionStore.add`에 넘긴다. 실행 비밀 색인과 `run_notes`·`run_api_inventory`·발견 공개가 읽는다 |
+| `secret_coverage_first_gap` 엔진 이벤트 | 실행당 한 번, 비밀 색인이 처음 불완전해질 때. 초기 자격 증명 등록에서 생긴 공백도 실행 시작 이벤트 다음에 기록한다. 복구 시 기존 공개 로그에 첫 공백이 있으면 그 기록을 유지한다. 데이터는 `gap`(`CoverageGap` 값), `producer`(`GapProducer`: `tool_capture`·`proxy_capture`·`secret_registration`·`browser_login`·`sqlmap`·`run_recovery`·`unspecified`), `capture_seq`(그때까지의 색인 수집 수), `traffic_seq`(영구 트래픽 저장소의 마지막 순번, 없으면 0)뿐이며 값·다이제스트·URL은 담지 않는다. 체크포인트 꼬리 분류는 `release`(진단 전용) | `TransactionStore.set_run_secret_gap_listener`에 엔진이 `CheckpointSupport.set_gap_listener`로 등록한다. 운영자가 실행 비밀 범위가 언제·무엇 때문에 닫혔는지 이벤트 로그에서 찾는다 |
 
 ### Iter51 실행 선택 항목 (`ledger_projection`, `ledger_fold_threshold_bytes`, `core_compat`)
 

@@ -349,7 +349,6 @@ def finalize_run(
             error=state.final_error,
             **result.planner_diagnostics(),
         )
-    events.settled.set()
     notify_state(final=True)
     return result
 

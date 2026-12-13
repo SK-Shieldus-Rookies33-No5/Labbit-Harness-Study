@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from queue import SimpleQueue
 from threading import Event, Lock
 from typing import Any
 
@@ -43,6 +45,7 @@ class RunEvents:
         # Continue from the archive, which already holds run_recovered.
         self._seq_counter = archive_max_seq
         self.settled = Event()  # Set after ENGINE_RUN_FINISHED.
+        self._pending_gap: SimpleQueue[tuple[int, dict[str, Any]]] = SimpleQueue()
         self.event_lock = Lock()
         self.state_lock = Lock()
 
@@ -58,6 +61,27 @@ class RunEvents:
         return redact_event_data(
             mask_public_event_secrets(name, payload, text_secrets, capture_secrets)
         )
+
+    def report_first_gap(self, data: dict[str, Any]) -> None:
+        """A capture can hold the auth lock while a checkpoint holds event_lock and reads auth."""
+        self._pending_gap.put((self._acc.round_index, data))
+        if self.event_lock.acquire(blocking=False):
+            try:
+                if self._seq_counter:
+                    self._flush_gap_locked()
+            finally:
+                self.event_lock.release()
+
+    def _flush_gap_locked(self) -> None:
+        # All consumers hold event_lock, so only a producer can change an empty queue here.
+        if self._pending_gap.empty():
+            return
+        round_index, data = self._pending_gap.get_nowait()
+        if not self.settled.is_set():
+            with suppress(Exception):
+                self._emit_locked(
+                    EngineEventType.SECRET_COVERAGE_FIRST_GAP.value, round_index, "", "", data,
+                )
 
     def emit(
         self,
@@ -81,22 +105,35 @@ class RunEvents:
                 return EngineEvent(
                     seq=0, ts=self._timestamp(), run_id=self._run_id, event=name
                 )
-            self._seq_counter += 1
-            record = EngineEvent(
-                seq=self._seq_counter,
-                ts=self._timestamp(),
-                run_id=self._run_id,
-                event=name,
-                round_index=round_index,
-                intent_id=intent_id,
-                worker_run_id=worker_run_id,
-                data=self._public_event_data(name, data),
-            )
-            if self._on_event is not None:
-                self._on_event(record)
-            if self._note_event is not None:
-                self._note_event(record.seq, name)
+            if name != EngineEventType.ENGINE_RUN_STARTED.value:
+                self._flush_gap_locked()
+            record = self._emit_locked(name, round_index, intent_id, worker_run_id, data)
+            if name == EngineEventType.ENGINE_RUN_FINISHED.value:
+                self.settled.set()
+            else:
+                # A callback can itself have opened the gap while this lock was held.
+                self._flush_gap_locked()
             return record
+
+    def _emit_locked(
+        self, name: str, round_index: int, intent_id: str, worker_run_id: str, data: dict[str, Any],
+    ) -> EngineEvent:
+        self._seq_counter += 1
+        record = EngineEvent(
+            seq=self._seq_counter,
+            ts=self._timestamp(),
+            run_id=self._run_id,
+            event=name,
+            round_index=round_index,
+            intent_id=intent_id,
+            worker_run_id=worker_run_id,
+            data=self._public_event_data(name, data),
+        )
+        if self._on_event is not None:
+            self._on_event(record)
+        if self._note_event is not None:
+            self._note_event(record.seq, name)
+        return record
 
     def notify_state(self, final: bool = False) -> None:
         if self._observer.closed:

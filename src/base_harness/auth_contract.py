@@ -14,6 +14,9 @@ _AUTHORITY = re.compile(r"(?:\[[^\]]+\]|[\w.-]+)(?::[0-9]+)?\Z")
 class AuthContextError(ValueError):
     """An authentication context or its origin is invalid."""
 
+    # Set by the injector only inside its validation phase, before preparing credential values.
+    refused_before_credentials = False
+
 
 def validate_php_session_value(value: object) -> str:
     """Accept one PHPSESSID value without echoing a rejected secret."""

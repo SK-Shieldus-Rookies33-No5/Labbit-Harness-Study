@@ -622,6 +622,7 @@ class ResumePlan:
     abandoned_before_checkpoint: bool = False
     archive_max_seq: int = 0
     events_sha256: str = ""
+    first_gap_archived: bool = False
 
     def recovered_event(self) -> dict[str, Any]:
         """Data of the `run_recovered` witness: IDs in the form the tail already published."""
@@ -1047,6 +1048,9 @@ def _classify_tail(
         impact_possible=bool(dispatched or named) or planner_tool,
         abandoned_before_checkpoint=abandoned,
         archive_max_seq=events[-1][0] if events else 0,
+        first_gap_archived=any(
+            name == EngineEventType.SECRET_COVERAGE_FIRST_GAP.value for _, name, _ in events
+        ),
         events_sha256=events_digest((seq, name) for seq, name, _b in events),
     )
 

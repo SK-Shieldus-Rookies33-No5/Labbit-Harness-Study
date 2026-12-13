@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from threading import Thread
 from uuid import NAMESPACE_DNS, uuid5
 
 import httpx
 import pytest
 from test_pi_compaction import FakeWorker, PiModel, go, spec
 
+from base_harness.app import Harness
 from base_harness.config import ToolLimits
 from base_harness.engine import ExplorationEngine
 from base_harness.engine.checkpoint import RELEASE, TAIL_TABLE
@@ -25,12 +27,13 @@ from base_harness.planner import Planner
 from base_harness.run_checkpoint import CheckpointSupport
 from base_harness.run_notes import RunNotesStore
 from base_harness.tools import ToolRegistry
-from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.auth import AuthContextError, AuthContextStore, CredentialVariant
 from base_harness.tools.builtin.common.api_inventory import secret_coverage_unverified
 from base_harness.tools.builtin.common.http import (
     _refused_before_wire,
     _WireProgress,
     http_tools,
+    send_recorded,
 )
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.secret_index import CoverageGap, GapProducer
@@ -138,6 +141,41 @@ def test_presend_unknown_context_keeps_run_coverage_complete(tmp_path: Path) -> 
     assert store.run_secret_coverage(RUN).verified and events == []
 
 
+@pytest.mark.parametrize("variant", [None, CredentialVariant("bearer", "owner")])
+def test_injection_failure_after_local_credential_preparation(tmp_path, monkeypatch, variant):
+    auth, store, _, events = _stores(tmp_path)
+    auth.register("owner", origin=ORIGIN, headers={"Cookie": "sid=private-cookie"})
+    prepared = []
+    if variant is None:
+        original = httpx.Cookies.set_cookie_header
+
+        def fail_after_cookie(self, request):
+            original(self, request)
+            prepared.append(request.headers["Cookie"])
+            raise AuthContextError("private-cookie")
+
+        monkeypatch.setattr(httpx.Cookies, "set_cookie_header", fail_after_cookie)
+    else:
+        def fail_after_variant(*args, register_secrets, **kwargs):
+            prepared.append("derived-private-value")
+            register_secrets(prepared)
+            raise AuthContextError("credential variant is unavailable")
+
+        monkeypatch.setattr(auth, "inject_variant", fail_after_variant)
+    sent = []
+    record = send_recorded(
+        {"url": ORIGIN + "/", "auth_context_id": "owner"}, None, ToolContext(WORKER, "local"),
+        store=store, limits=ToolLimits(), proxy=None, auth_store=auth, credential_variant=variant,
+        transport=httpx.MockTransport(lambda request: sent.append(request)),
+    )
+    assert prepared and not sent and record["response"] is None
+    assert "prepared_request_sha256" not in record["execution"]
+    assert events == [{
+        "gap": "capture_unattested", "producer": "tool_capture", "capture_seq": 1, "traffic_seq": 1,
+    }]
+    assert not _note_written(_notes(store), "route /#/orders renders a list")
+
+
 def test_transport_error_after_send_still_fails_closed_with_one_event(tmp_path: Path) -> None:
     auth, store, traffic, events = _stores(tmp_path)
     _live_account(auth)
@@ -199,7 +237,7 @@ def _refused_record(**execution) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("record", "credential_applied", "transport_attempted", "expected"),
+    ("record", "credential_preparation_started", "transport_attempted", "expected"),
     [
         (_refused_record(), False, False, True),
         (_refused_record(), True, False, False),
@@ -210,10 +248,10 @@ def _refused_record(**execution) -> dict:
     ],
 )
 def test_refused_before_wire_needs_every_signal_absent(
-    record: dict, credential_applied: bool, transport_attempted: bool, expected: bool
+    record: dict, credential_preparation_started: bool, transport_attempted: bool, expected: bool
 ) -> None:
     wire = _WireProgress()
-    wire.credential_applied = credential_applied
+    wire.credential_preparation_started = credential_preparation_started
     wire.transport_attempted = transport_attempted
     assert _refused_before_wire(record, wire) is expected
 
@@ -234,6 +272,46 @@ def test_first_gap_is_reported_once_per_run_with_the_first_reason() -> None:
     store.set_run_secret_gap_listener("other", lambda _data: (_ for _ in ()).throw(OSError()))
     store.mark_run_secret_coverage_incomplete("other", CoverageGap.RESUMED)
     assert store.run_secret_coverage_gaps("other") == {"resumed": 1}
+    store.discard(RUN)
+    store.mark_run_secret_coverage_incomplete(RUN)
+    assert len(events) == 1
+
+
+def test_first_gap_counters_and_source_survive_interleaved_capture(tmp_path):
+    _, store, _, events = _stores(tmp_path)
+    record = {
+        "transaction_id": "first", "request": {
+            "url": ORIGIN, "method": "GET", "headers": [{"name": "Authorization", "value": SECRET}],
+        }, "response": None, "execution": {},
+    }
+
+    def observer(_forms):
+        later = Thread(target=lambda: store.add(WORKER, {**record, "transaction_id": "second"}))
+        later.start()
+        later.join(2)
+        store.register_run_secrets(WORKER, "")
+
+    store.set_run_secret_observer(RUN, observer)
+    store.add(WORKER, record, secret_capture_provenance="unattested")
+    assert store.run_secret_coverage_gaps(RUN) == {"capture_unattested": 1, "invalid_secret": 1}
+    assert store.run_secret_index_state(WORKER) == (False, 2)
+    assert events == [{
+        "gap": "capture_unattested", "producer": "tool_capture", "capture_seq": 1, "traffic_seq": 1,
+    }]
+
+
+def test_first_gap_drops_untrusted_source_and_noninteger_traffic_sequence():
+    class Sink:
+        def last_seq(self, run_id):
+            return "8877665544332211"
+
+    store = TransactionStore(durable_sink=Sink())
+    events = []
+    store.set_run_secret_gap_listener(RUN, events.append)
+    store.mark_run_secret_coverage_incomplete(RUN, producer=SECRET)
+    assert events == [{
+        "gap": "producer_unattested", "producer": "unspecified", "capture_seq": 0, "traffic_seq": 0,
+    }]
 
 
 def test_gap_producer_values_and_event_type_are_the_log_contract() -> None:
@@ -275,3 +353,42 @@ def test_engine_emits_the_first_gap_event_once() -> None:
         "capture_seq": 0, "traffic_seq": 0,
     }
     assert "iter58a-presend" not in json.dumps(gaps[0].data)
+
+
+def test_first_gap_during_event_callback_does_not_block_capture():
+    store = TransactionStore()
+    engine = ExplorationEngine(Planner(PiModel([go(1)]), ToolRegistry()), FakeWorker())
+    engine.checkpoint_support = CheckpointSupport(
+        store, RUN, set_gap_listener=lambda cb: store.set_run_secret_gap_listener(RUN, cb),
+    )
+    completed = []
+    seen = []
+
+    def on_event(event):
+        seen.append(event.event)
+        if event.event == "engine_run_started":
+            worker = Thread(target=lambda: store.mark_run_secret_coverage_incomplete(RUN))
+            worker.start()
+            worker.join(2)
+            completed.append(not worker.is_alive())
+
+    engine.run(spec(max_rounds=1), run_id=RUN, on_event=on_event)
+    assert completed == [True]
+    assert seen[:2] == ["engine_run_started", "secret_coverage_first_gap"]
+
+
+def test_engine_reports_gap_opened_by_credential_seeding_before_start():
+    store = TransactionStore()
+    # The application registers objective credentials while it constructs CheckpointSupport.
+    class Seed:
+        _objective_secrets = ("",)
+
+    engine = ExplorationEngine(Planner(PiModel([go(1)]), ToolRegistry()), FakeWorker())
+    engine.checkpoint_support = Harness._checkpoint_support(Seed(), store, RUN)
+    seen = []
+    engine.run(spec(max_rounds=1), run_id=RUN, on_event=seen.append)
+    assert seen[0].event == "engine_run_started"
+    assert [event.data for event in seen if event.event == "secret_coverage_first_gap"] == [{
+        "gap": "invalid_secret", "producer": "secret_registration", "capture_seq": 0,
+        "traffic_seq": 0,
+    }]

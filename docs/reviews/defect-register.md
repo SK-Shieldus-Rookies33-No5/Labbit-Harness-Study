@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-14 02:21 KST (UTC+09:00)
+수정 일시: 2026-12-14 02:39 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2625,6 +2625,14 @@ Linux, Python 3.12.14, pytest 9.2.0에서 바인딩·승격 4건과 경로 표�
 수정: `_exchange`가 `_WireProgress`에 자격 증명 주입(문맥·변형 주입 성공, 쿠키 세션 부착)과 클라이언트 진입을 표시한다. `send_recorded`는 넷 다 없고 `prepared_request_sha256`과 응답도 없는 오류 기록만 전송 전 거부로 보고 `raw`로 저장한다. 이 기록에는 호출자가 넘긴 요청만 있으므로 원본 그대로 색인된다. 주입 뒤 예산 거부, 전송 시도 뒤 오류, 준비 요청이나 응답이 있는 미증명 기록은 그대로 `capture_unattested`다. 또한 실행의 비밀 색인이 처음 불완전해질 때 엔진 이벤트 `secret_coverage_first_gap`을 한 번 남긴다(`gap`, `producer`, `capture_seq`, `traffic_seq`; 값·다이제스트·URL 없음).
 
 Linux, Python 3.12, pytest 9.2.0에서 신규 `tests/test_presend_secret_coverage.py` 13건이 통과했고, 그중 전송 전 거부 2건은 `http.py` 판정만 되돌린 트리에서 실패했다. `uv run pytest tests/test_presend_secret_coverage.py tests/test_run_secret_coverage.py tests/test_run_secret_coverage_rule.py tests/test_run_notes.py tests/test_run_api_inventory.py tests/test_run_api_inventory_pages.py tests/test_auth_context_handoff.py tests/test_browser_login_secret_coverage.py tests/test_sqlmap_attestation.py tests/test_http_tools.py tests/test_enh06_checkpoint_contract.py tests/test_recovery_discovery_handoff.py tests/test_api_inventory.py tests/test_coverage_unlock_seam.py`는 588건 통과했다. 전체 스위트의 실패 92건은 수정 전 트리(`d3ff0b2`)에서도 같은 92건이 실패한다. 변경 파일은 Ruff 검사를 통과했다. 모의 전송과 스크립트 모델로만 확인했으며 실제 대상 재실행과 Claude의 독립 설계·구현 검토는 수행하지 않았다.
+
+#### 교차 검토와 직접 수정
+
+기준 커밋 `f41af17`. 인수 기준은 자격 증명 준비 중 오류 시 공개 보류, 사전 검증 거부 시 공개 유지, 첫 공백의 생산자·순번 보존, 재개 전후 이벤트 한 건이다. 수정 전 쿠키 헤더 준비 후 오류와 파생값 등록 후 오류가 모두 `raw`로 처리됐다. 동시 수집과 재진입에서는 첫 공백의 생산자가 `tool_capture`에서 `secret_registration`으로, 두 순번이 모두 1에서 2로 바뀌었다. 이벤트 콜백이 수집 스레드를 기다리면 해당 스레드도 이벤트 잠금을 기다렸다. 강제 종료된 실행의 복사본에 첫 공백이 있으면 복구가 두 번째 이벤트를 추가했다.
+
+인증 저장소가 자격 증명을 준비하기 전의 검증 거부만 명시적으로 확인한다. 트랜잭션 저장소는 최초 전환과 같은 잠금 구간에서 이벤트 필드를 확정한다. 엔진은 시작 전 공백을 인계받고, 이벤트 잠금 경합 시 전달을 대기시키며, 실행 종료 시 리스너를 해제한다. 복구 계획은 공개 SQLite 이벤트에서 기존 첫 공백 유무를 읽고, 복구 실행의 비밀 범위는 계속 불완전으로 표시한다.
+
+Linux, Python 3.12.14, pytest 9.2.0. 위 집중 테스트 명령의 14개 파일과 `tests/test_enh06_recovery.py`, `tests/test_auth_context_store.py`를 `.venv/bin/python -m pytest -o addopts='' -q`로 실행해 722건이 통과했다. Ruff 0.17.5로 원 변경과 직접 수정에 포함된 Python 파일을 확인했다. 검증 범위는 로컬 모의 전송, 스크립트 모델, 실제 SQLite 강제 종료·복구까지다. 별도 Claude 설계·구현 검토와 실제 대상 재실행은 미수행이다.
 
 ## 나중에 고칠 항목
 

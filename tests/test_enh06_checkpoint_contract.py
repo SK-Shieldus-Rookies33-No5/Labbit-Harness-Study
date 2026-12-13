@@ -227,6 +227,17 @@ def test_proof_reports_an_index_that_keeps_changing() -> None:
 
 
 # --------------------------------------------------------------------------- store and writer
+def test_checkpoint_support_preserves_positional_budget_and_traffic_hooks():
+    restored = []
+    support = CheckpointSupport(
+        TransactionStore(), "run", tuple, lambda: None, lambda cb: None, lambda: None,
+        lambda: 4, restored.append, lambda: 17,
+    )
+    support.set_gap_listener(None)
+    support.restore_login_floor(3)
+    assert (support.login_floor(), restored, support.traffic_seq()) == (4, [3], 17)
+
+
 def _writer(tmp_path: Path, store: TransactionStore | None = None):
     run_dir = tmp_path / "run"
     run_dir.mkdir(mode=0o700)

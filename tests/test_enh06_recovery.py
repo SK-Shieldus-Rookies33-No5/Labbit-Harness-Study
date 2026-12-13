@@ -155,8 +155,13 @@ def test_unbound_run_has_no_store_and_no_witness(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- recovery
-def test_crashed_run_is_continued_once_from_its_last_round_commit(twin: Path) -> None:
+@pytest.mark.parametrize("prior_gap", [False, True])
+def test_crashed_run_is_continued_once_from_its_last_round_commit(twin: Path, prior_gap) -> None:
     run_dir = twin / RUN
+    gap = {"gap": "capture_unattested", "producer": "tool_capture", "capture_seq": 1,
+           "traffic_seq": 1}
+    if prior_gap:
+        _append_event(run_dir, "secret_coverage_first_gap", round_index=2, data=gap)
     before = _events(run_dir)
     assert before[-1][1] != "engine_run_finished"
     assert run_lock.probe(run_dir) == "terminated"
@@ -187,6 +192,12 @@ def test_crashed_run_is_continued_once_from_its_last_round_commit(twin: Path) ->
     assert snapshot.status is RunLifecycleStatus.COMPLETED
     assert model.planner_rounds == [3]  # round 2 is burned, never planned again
     after = _events(run_dir)
+    gaps = [body["data"] for _, name, body in after if name == "secret_coverage_first_gap"]
+    assert len(gaps) == 1
+    if prior_gap:
+        assert gaps == [gap]
+    else:
+        assert (gaps[0]["gap"], gaps[0]["producer"]) == ("resumed", "run_recovery")
     # The archive prefix is untouched; one run_recovered follows the crashed tail.
     assert [(s, n) for s, n, _b in after[: len(before)]] == [(s, n) for s, n, _b in before]
     recovered = [b for _s, n, b in after if n == "run_recovered"]

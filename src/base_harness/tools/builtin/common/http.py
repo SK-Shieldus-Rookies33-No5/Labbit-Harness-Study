@@ -15,7 +15,7 @@ import sys
 import time
 import zlib
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -345,16 +345,25 @@ _active_auth: set[tuple[AuthContextStore, str]] = set()
 class _WireProgress:
     """How far one exchange got toward the wire (Iter58a); private to `send_recorded`.
 
-    `credential_applied`: an auth context or variant credential was injected into the wire
-    headers, or a cookie session was attached. `transport_attempted`: the HTTP client was
-    entered (the request may have been built, gated or sent).
+    Credential preparation may create private headers or derived values before the
+    injector returns. Only a refusal attested by its preflight clears that signal.
     """
 
-    __slots__ = ("credential_applied", "transport_attempted")
+    __slots__ = ("credential_preparation_started", "transport_attempted")
 
     def __init__(self) -> None:
-        self.credential_applied = False
+        self.credential_preparation_started = False
         self.transport_attempted = False
+
+    @contextmanager
+    def preparing_credentials(self) -> Iterator[None]:
+        self.credential_preparation_started = True
+        try:
+            yield
+        except AuthContextError as exc:
+            if exc.refused_before_credentials:
+                self.credential_preparation_started = False
+            raise
 
 
 def _refused_before_wire(record: Record, wire: _WireProgress) -> bool:
@@ -364,7 +373,7 @@ def _refused_before_wire(record: Record, wire: _WireProgress) -> bool:
     prepared request digest, a response) keeps the exchange on the fail-closed path."""
     execution = record.get("execution") or {}
     return (
-        not wire.credential_applied
+        not wire.credential_preparation_started
         and not wire.transport_attempted
         and record.get("response") is None
         and "prepared_request_sha256" not in execution
@@ -398,7 +407,7 @@ def send_recorded(
     calls it for each request it forwards, so both leave the same record: the same proxy
     binding, auth context injection, redirect policy, body cap and secret capture provenance
     (`raw`, or `unattested` when a credential was used and no response was read). A host
-    refusal before any credential was injected or the client was entered (Iter58a: an
+    refusal before any credential was prepared or the client was entered (Iter58a: an
     `AuthContextError` from `inject`, a configuration error) sent nothing and stays `raw`:
     its record holds only the caller's own request, so it cannot hide a secret. A failed
     exchange is stored too and returned with `response` None or `execution.error` set.
@@ -694,21 +703,21 @@ def _exchange(
             # Recorded first, so a refused variant is never read as the context's own capture.
             record["request"]["credential_variant"] = credential_variant.label
             secret_store = store
-            headers = auth_store.inject_variant(
-                auth_context_id, url, headers, credential_variant, method=method,
-                register_secrets=lambda values: secret_store.register_run_secrets(
-                    context.run_id, *values
-                ),
-            )
-            wire.credential_applied = True
+            with wire.preparing_credentials():
+                headers = auth_store.inject_variant(
+                    auth_context_id, url, headers, credential_variant, method=method,
+                    register_secrets=lambda values: secret_store.register_run_secrets(
+                        context.run_id, *values
+                    ),
+                )
         elif auth_context_id is not None:
             if auth_store is None:
                 raise AuthContextError(_AUTH_NOT_CONFIGURED)
-            headers = auth_store.inject(
-                auth_context_id, url, headers, method=method,
-                identity_proof_id=f"{context.run_id}:{context.call_id}",
-            )
-            wire.credential_applied = True
+            with wire.preparing_credentials():
+                headers = auth_store.inject(
+                    auth_context_id, url, headers, method=method,
+                    identity_proof_id=f"{context.run_id}:{context.call_id}",
+                )
             identity_check = method == "GET" and auth_store.is_identity_url(auth_context_id, url)
         if auth_context_id is not None:
             wire_headers.update(
@@ -728,7 +737,7 @@ def _exchange(
         )
         with session_scope as session:
             if session is not None:
-                wire.credential_applied = True
+                wire.credential_preparation_started = True
                 session_jar = _cookies_for_url(session.cookies, url)
                 client_kwargs["cookies"] = session_jar
             if network_budget is not None and not network_budget.reserve("http_tool"):

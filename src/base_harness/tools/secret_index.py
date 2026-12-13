@@ -7,7 +7,6 @@ The index keeps only keyed HMAC fingerprints; no raw secret value survives `add_
 from __future__ import annotations
 
 import hmac
-import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -70,9 +69,8 @@ class _RunSecretIndex:
         self.capture_count = 0
         # Insertion order records the first-transition reason; counts carry no values.
         self.gaps: dict[CoverageGap, int] = {}
-        # Set once, when the first gap's transition (complete -> incomplete) was reported.
-        self.first_gap_reported = False
-        self.first_gap_thread: int | None = None
+        # Application setup can open the gap before the engine installs its listener.
+        self.pending_first_gap: dict[str, Any] | None = None
 
     @property
     def complete(self) -> bool:
@@ -82,9 +80,6 @@ class _RunSecretIndex:
     def record_gap(self, reason: CoverageGap) -> bool:
         """Count one coverage gap; True when this is the first occurrence of `reason`."""
         reason = CoverageGap(reason)
-        if not self.gaps and not self.first_gap_reported:
-            # The complete -> incomplete transition: the recording thread reports it once.
-            self.first_gap_thread = threading.get_ident()
         count = self.gaps.get(reason, 0)
         self.gaps[reason] = count + 1
         return count == 0
