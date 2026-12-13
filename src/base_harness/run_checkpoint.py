@@ -690,6 +690,10 @@ class CheckpointSupport:
     ensure_run_index: Callable[[], None] = lambda: None
     set_observer: Callable[[Callable[[tuple[str, ...]], None] | None], None] = lambda _cb: None
     mark_resumed: Callable[[], None] = lambda: None
+    # Iter58a: the run's first coverage-gap listener (enum codes and counters, no values).
+    set_gap_listener: Callable[[Callable[[dict[str, Any]], None] | None], None] = (
+        lambda _cb: None
+    )
     login_floor: Callable[[], int] = lambda: 0
     restore_login_floor: Callable[[int], None] = lambda _n: None
     traffic_seq: Callable[[], int] = lambda: 0

@@ -88,6 +88,7 @@ from base_harness.tools.har_sanitize import _DroppedField as _DroppedField
 from base_harness.tools.har_sanitize import _header_line_value as _header_line_value
 from base_harness.tools.har_sanitize import _malformed_section_secrets as _malformed_section_secrets
 from base_harness.tools.har_sanitize import _members_field as _members_field
+from base_harness.tools.secret_index import GapProducer
 from base_harness.tools.transactions import REFERENCE_KEY, SCHEMA_VERSION, TransactionStore
 from base_harness.types import (
     EvidenceRef,
@@ -339,7 +340,9 @@ def sqlmap_scan_tool(
             )
         finally:
             if launched and not attested:
-                store.mark_run_secret_coverage_incomplete(context.run_id)
+                store.mark_run_secret_coverage_incomplete(
+                    context.run_id, producer=GapProducer.SQLMAP
+                )
         # Every value the auth context injected is a secret of the finding as well, whatever
         # its header is named: an opaque header may carry the credential.
         supplied = arguments.get("headers", {})

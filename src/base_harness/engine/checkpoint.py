@@ -268,6 +268,8 @@ TAIL_TABLE: Mapping[str, str] = {
     EngineEventType.RUN_PAUSED.value: PAUSE_EVENT,
     EngineEventType.RUN_RESUMED.value: PAUSE_EVENT,
     EngineEventType.DISCOVERY_RELEASE_CHANGED.value: RELEASE,
+    # Diagnostic only; a recovered run is marked incomplete again (`resumed`).
+    EngineEventType.SECRET_COVERAGE_FIRST_GAP.value: RELEASE,
     EngineEventType.LATE_RESULT_DISCARDED.value: LATE,
     EngineEventType.VULNERABILITY_RECORDED.value: "refuse:tail_state_published",
     EngineEventType.FINAL_REVIEW_SWEEP_STARTED.value: "refuse:tail_state_published",

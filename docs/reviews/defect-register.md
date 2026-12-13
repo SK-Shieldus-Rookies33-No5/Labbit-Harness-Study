@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-13 23:50 KST (UTC+09:00)
+수정 일시: 2026-12-14 02:21 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2617,6 +2617,14 @@ Linux, Python 3.12.14, pytest 9.2.0에서 신규 `tests/test_bola_post_gate_writ
 조회 후 가드가 바인딩과 사례 경로를 다시 대조하지 않아 전송을 허용했고, 바인딩 교체 뒤에도 이전 프록시 통과권이 유효했다(P1). 바인딩마다 통과권을 보관하고 조회 결과를 적용하는 잠금 안에서 바인딩과 경로를 다시 검사하도록 수정했다. 경로 키가 원문 표기를 사용해 동등한 관찰 경로에 일반 쓰기를 허용한 문제(P1)도 수정했다. 경로 분류에는 HTTPX 전송 표기와 퍼센트 인코딩 정규화를 적용한다. 정확 승인은 계속 원래 URL과 준비 요청 다이제스트를 대조한다. 티켓 조회에서 URL 사용자 정보가 정규화 과정에 빠져 다른 URL과 일치하던 문제도 차단했다.
 
 Linux, Python 3.12.14, pytest 9.2.0에서 바인딩·승격 4건과 경로 표기 3건, 티켓의 사용자 정보 거부 단언은 각 수정 전 실패했다. 수정 후 `.venv/bin/python -m pytest -o addopts='' -q tests/test_bola_post_gate_write_policy.py tests/test_bola_stage_tool_scope.py tests/test_worker_profiles.py` 80건이 통과했다. 같은 명령으로 `tests/test_bola_post_gate.py`, `tests/test_proxy_default_port.py`, `tests/test_proxy.py`, `tests/test_write_policy.py`, `tests/test_write_policy_multipart.py`, `tests/test_bola_post_review_book.py` 276건이 통과했다. Ruff 0.17.5는 검토 대상 Python 파일에서 통과했고 저장소 전체 검사에서는 해당 파일 밖에 209건이 남았다. 검증 범위는 로컬 테스트까지다. 실제 제공자·외부 대상 실행과 Claude의 독립 설계·구현 검토는 수행하지 않았다.
+
+### 12월 14일 — Iter58a · 전송 전 인증 문맥 거부 1건이 실행 전체의 비밀 범위를 닫음
+
+실행 `758938ff`(R4, 트래픽 순번 25)에서 자격 증명 요청이 `AuthContextStore.inject`의 `identity revalidation is unavailable`로 거부되었다. 요청은 만들어지지도 전송되지도 않았다(`response` 없음, `prepared_request_sha256` 없음). 그런데 `send_recorded`는 "자격 증명 요청이고 응답이 없음"만 보고 이 기록을 `unattested`로 저장했고, `TransactionStore.add`가 `capture_unattested` 공백을 열었다. 공백은 실행 단위로 해제되지 않으므로 R4–R25 동안 `run_notes` 전달 71건 중 56건 보류, 메모 쓰기 21건 거부, 발견 5건 보류, `run_api_inventory` 차단(`secret_coverage_incomplete`)이 이어졌다.
+
+수정: `_exchange`가 `_WireProgress`에 자격 증명 주입(문맥·변형 주입 성공, 쿠키 세션 부착)과 클라이언트 진입을 표시한다. `send_recorded`는 넷 다 없고 `prepared_request_sha256`과 응답도 없는 오류 기록만 전송 전 거부로 보고 `raw`로 저장한다. 이 기록에는 호출자가 넘긴 요청만 있으므로 원본 그대로 색인된다. 주입 뒤 예산 거부, 전송 시도 뒤 오류, 준비 요청이나 응답이 있는 미증명 기록은 그대로 `capture_unattested`다. 또한 실행의 비밀 색인이 처음 불완전해질 때 엔진 이벤트 `secret_coverage_first_gap`을 한 번 남긴다(`gap`, `producer`, `capture_seq`, `traffic_seq`; 값·다이제스트·URL 없음).
+
+Linux, Python 3.12, pytest 9.2.0에서 신규 `tests/test_presend_secret_coverage.py` 13건이 통과했고, 그중 전송 전 거부 2건은 `http.py` 판정만 되돌린 트리에서 실패했다. `uv run pytest tests/test_presend_secret_coverage.py tests/test_run_secret_coverage.py tests/test_run_secret_coverage_rule.py tests/test_run_notes.py tests/test_run_api_inventory.py tests/test_run_api_inventory_pages.py tests/test_auth_context_handoff.py tests/test_browser_login_secret_coverage.py tests/test_sqlmap_attestation.py tests/test_http_tools.py tests/test_enh06_checkpoint_contract.py tests/test_recovery_discovery_handoff.py tests/test_api_inventory.py tests/test_coverage_unlock_seam.py`는 588건 통과했다. 전체 스위트의 실패 92건은 수정 전 트리(`d3ff0b2`)에서도 같은 92건이 실패한다. 변경 파일은 Ruff 검사를 통과했다. 모의 전송과 스크립트 모델로만 확인했으며 실제 대상 재실행과 Claude의 독립 설계·구현 검토는 수행하지 않았다.
 
 ## 나중에 고칠 항목
 

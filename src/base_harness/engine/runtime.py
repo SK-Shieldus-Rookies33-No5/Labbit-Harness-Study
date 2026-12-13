@@ -743,6 +743,14 @@ class ExplorationEngine:
             counts=dict(counts),
         )
         checkpoint_support = self.checkpoint_support
+        if checkpoint_support is not None:
+            # Iter58a: registered before mark_resumed so a recovery's own gap is reported too.
+            checkpoint_support.set_gap_listener(
+                lambda data: emit(
+                    EngineEventType.SECRET_COVERAGE_FIRST_GAP, round_index=acc.round_index,
+                    **data,
+                )
+            )
         if resume is not None:
             # J-5, in this order, before the first snapshot, planner state or prerequisite:
             # coverage is marked incomplete, then the collections are restored (and, with

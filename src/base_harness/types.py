@@ -2467,6 +2467,9 @@ class EngineEventType(StrEnum):
     # closed (its witness; `reason` is a run_checkpoint.CloseReason value and nothing else).
     RUN_RECOVERED = "run_recovered"
     CHECKPOINT_CLOSED = "checkpoint_closed"
+    # Iter58a: the run-secret index first became incomplete (once per run). `gap` is a
+    # CoverageGap value, `producer` a GapProducer value; counters only, never a secret.
+    SECRET_COVERAGE_FIRST_GAP = "secret_coverage_first_gap"
 
 
 @dataclass(frozen=True, slots=True)

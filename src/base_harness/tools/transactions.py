@@ -37,6 +37,7 @@ from base_harness.tools.secret_index import (
 )
 from base_harness.tools.secret_index import (
     CoverageGap,
+    GapProducer,
     _ProxySecretCapture,
     _RunSecretIndex,
 )
@@ -77,6 +78,34 @@ def _notifies_run_secret_observer(method: Callable[..., Any]) -> Callable[..., A
                             callback(forms)
 
     return wrapper
+
+
+def _reports_first_coverage_gap(
+    producer: GapProducer,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Iter58a: report a run's first coverage gap (complete -> incomplete) once per run.
+
+    The decorated method records gaps under the store lock; the index remembers which thread
+    opened its first gap. After the method returns, that same thread claims the transition and
+    calls the run's gap listener outside the lock with enum codes and counters only: never a
+    value, a digest or a URL. A `producer` keyword argument of the call overrides `producer`.
+    A listener that raises does not reach the capture site.
+    """
+
+    def decorate(method: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(method)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                source = kwargs.get("producer") or producer
+                for callback, data in self._claim_first_gaps(source):
+                    with suppress(Exception):
+                        callback(data)
+
+        return wrapper
+
+    return decorate
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +258,8 @@ class TransactionStore:
         # forms in memory, after the store lock is released, on the capturing thread.
         self._run_secret_observers: dict[str, Callable[[tuple[str, ...]], None]] = {}
         self._secret_forms = threading.local()
+        # Iter58a: per planner run, one listener for the first coverage-gap transition.
+        self._run_secret_gap_listeners: dict[str, Callable[[dict[str, Any]], None]] = {}
 
     @property
     def durable_sink(self) -> Any | None:
@@ -579,6 +610,59 @@ class TransactionStore:
             else:
                 self._run_secret_observers[run_id] = callback
 
+    def set_run_secret_gap_listener(
+        self, run_id: str, callback: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        """Iter58a: register the first-gap listener of planner run `run_id`, or remove it.
+
+        It is called at most once per run, when the run's secret index first becomes
+        incomplete, with `{"gap", "producer", "capture_seq", "traffic_seq"}`: two enum codes
+        and two counters, never a secret value or digest. A gap opened while no listener is
+        registered is not reported later.
+        """
+        with self._lock:
+            if callback is None:
+                self._run_secret_gap_listeners.pop(run_id, None)
+            else:
+                self._run_secret_gap_listeners[run_id] = callback
+
+    def _claim_first_gaps(
+        self, producer: GapProducer | str
+    ) -> list[tuple[Callable[[dict[str, Any]], None], dict[str, Any]]]:
+        """Claim the first-gap transitions this thread opened; deliveries for the caller."""
+        thread = threading.get_ident()
+        try:
+            source = GapProducer(producer)
+        except ValueError:
+            source = GapProducer.UNSPECIFIED
+        claimed: list[tuple[str, Callable[[dict[str, Any]], None] | None, dict[str, Any]]] = []
+        with self._lock:
+            for run_id, index in self._run_secret_indices.items():
+                if index.first_gap_reported or index.first_gap_thread != thread or not index.gaps:
+                    continue
+                index.first_gap_reported = True
+                index.first_gap_thread = None
+                claimed.append((
+                    run_id, self._run_secret_gap_listeners.get(run_id),
+                    {
+                        "gap": str(next(iter(index.gaps))),
+                        "producer": str(source),
+                        "capture_seq": index.capture_count,
+                    },
+                ))
+            sink = self._durable_sink
+        deliveries: list[tuple[Callable[[dict[str, Any]], None], dict[str, Any]]] = []
+        for run_id, callback, data in claimed:
+            if callback is None:
+                continue
+            traffic_seq = 0
+            last_seq = getattr(sink, "last_seq", None)
+            if callable(last_seq):
+                with suppress(Exception):
+                    traffic_seq = int(last_seq(run_id))
+            deliveries.append((callback, {**data, "traffic_seq": traffic_seq}))
+        return deliveries
+
     def _queue_secret_forms(self, run_id: str, forms: tuple[str, ...]) -> None:
         # Caller holds self._lock; the forms are delivered by _notifies_run_secret_observer.
         if forms and run_id in self._run_secret_observers:
@@ -593,11 +677,13 @@ class TransactionStore:
             self._run_capture_workers.pop(run_id, None)
             self._run_capture_ids.pop(run_id, None)
             self._retired_inputs.pop(run_id, None)
+            self._run_secret_gap_listeners.pop(run_id, None)
             self._proxy_secret_captures = {
                 key: capture for key, capture in self._proxy_secret_captures.items()
                 if capture.parent_run_id != run_id
             }
 
+    @_reports_first_coverage_gap(GapProducer.PROXY_CAPTURE)
     @_notifies_run_secret_observer
     def observe_proxy_secret_capture(
         self, parent_run_id: str, worker_run_id: str, record: Record
@@ -757,6 +843,7 @@ class TransactionStore:
                 return False
 
     @_notifies_run_secret_observer
+    @_reports_first_coverage_gap(GapProducer.SECRET_REGISTRATION)
     def register_run_secrets(self, worker_run_id: str, *secrets: str) -> None:
         """Fingerprint browser-login credentials without retaining raw values or adding captures."""
         with self._lock:
@@ -773,10 +860,14 @@ class TransactionStore:
             except (TypeError, ValueError, RecursionError, UnicodeError):
                 index.record_gap(CoverageGap.INVALID_SECRET)
 
+    @_reports_first_coverage_gap(GapProducer.UNSPECIFIED)
     def mark_run_secret_coverage_incomplete(
-        self, worker_run_id: str, reason: CoverageGap = CoverageGap.PRODUCER_UNATTESTED
+        self, worker_run_id: str, reason: CoverageGap = CoverageGap.PRODUCER_UNATTESTED,
+        *, producer: GapProducer = GapProducer.UNSPECIFIED,
     ) -> None:
-        """Fail closed when a producer cannot attest its raw credential-bearing data."""
+        """Fail closed when a producer cannot attest its raw credential-bearing data.
+
+        `producer` only names the caller's category in the first-gap diagnostic event."""
         reason = CoverageGap(reason)
         with self._lock:
             binding = self._worker_bindings.get(worker_run_id)
@@ -808,6 +899,7 @@ class TransactionStore:
         finally:
             self.unbind_worker(worker_run_id)
 
+    @_reports_first_coverage_gap(GapProducer.TOOL_CAPTURE)
     @_notifies_run_secret_observer
     def add(
         self,

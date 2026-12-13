@@ -342,6 +342,36 @@ _active_calls: set[tuple[TransactionStore, str, str]] = set()
 _active_auth: set[tuple[AuthContextStore, str]] = set()
 
 
+class _WireProgress:
+    """How far one exchange got toward the wire (Iter58a); private to `send_recorded`.
+
+    `credential_applied`: an auth context or variant credential was injected into the wire
+    headers, or a cookie session was attached. `transport_attempted`: the HTTP client was
+    entered (the request may have been built, gated or sent).
+    """
+
+    __slots__ = ("credential_applied", "transport_attempted")
+
+    def __init__(self) -> None:
+        self.credential_applied = False
+        self.transport_attempted = False
+
+
+def _refused_before_wire(record: Record, wire: _WireProgress) -> bool:
+    """A strictly pre-send host refusal: nothing was injected, built, sent or received.
+
+    Every signal must agree; any one of them (an injected credential, a client entered, a
+    prepared request digest, a response) keeps the exchange on the fail-closed path."""
+    execution = record.get("execution") or {}
+    return (
+        not wire.credential_applied
+        and not wire.transport_attempted
+        and record.get("response") is None
+        and "prepared_request_sha256" not in execution
+        and execution.get("error") is not None
+    )
+
+
 class RecordedSendRefused(Exception):
     """`send_recorded` did not send: the transaction ID or the auth context is already in use."""
 
@@ -367,7 +397,10 @@ def send_recorded(
     `http_request` and `http_send` use it through `_capture`, and a host verifier's gateway
     calls it for each request it forwards, so both leave the same record: the same proxy
     binding, auth context injection, redirect policy, body cap and secret capture provenance
-    (`raw`, or `unattested` when a credential was used and no response was read). A failed
+    (`raw`, or `unattested` when a credential was used and no response was read). A host
+    refusal before any credential was injected or the client was entered (Iter58a: an
+    `AuthContextError` from `inject`, a configuration error) sent nothing and stays `raw`:
+    its record holds only the caller's own request, so it cannot hide a secret. A failed
     exchange is stored too and returned with `response` None or `execution.error` set.
 
     `producer_call_id`, when given, is written to the record: the tool call that caused this
@@ -401,6 +434,7 @@ def send_recorded(
         if auth_key is not None:
             _active_auth.add(auth_key)
     try:
+        wire = _WireProgress()
         record = _exchange(
             arguments,
             body,
@@ -414,11 +448,15 @@ def send_recorded(
             bola_post_gate=bola_post_gate,
             bola_read_gate=bola_read_gate,
             credential_variant=credential_variant,
+            wire=wire,
         )
         if producer_call_id:
             record["producer_call_id"] = producer_call_id
         credentialed = "auth_context_id" in arguments or "session_id" in arguments
         attested = record["response"] is not None and record["execution"]["error"] is None
+        # Iter58a: a refusal before the wire sent zero bytes and put no credential in a
+        # header, so its record is a complete raw capture; it must not poison the run.
+        refused_before_wire = not attested and _refused_before_wire(record, wire)
         store.add(
             context.run_id, record,
             raw_request_body=(
@@ -426,7 +464,8 @@ def send_recorded(
                 else body.encode("utf-8") if body is not None else None
             ),
             secret_capture_provenance=(
-                "unattested" if credentialed and not attested else "raw"
+                "unattested" if credentialed and not attested and not refused_before_wire
+                else "raw"
             ),
         )
     finally:
@@ -553,8 +592,11 @@ def _exchange(
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
     credential_variant: CredentialVariant | None = None,
+    wire: _WireProgress | None = None,
 ) -> Record:
     """요청 1건을 보내고 결과(실패 포함)를 트랜잭션 레코드로 만든다."""
+    if wire is None:
+        wire = _WireProgress()
     method = arguments.get("method", "GET")
     url = arguments["url"]
     headers = dict(arguments.get("headers", {}))
@@ -658,6 +700,7 @@ def _exchange(
                     context.run_id, *values
                 ),
             )
+            wire.credential_applied = True
         elif auth_context_id is not None:
             if auth_store is None:
                 raise AuthContextError(_AUTH_NOT_CONFIGURED)
@@ -665,6 +708,7 @@ def _exchange(
                 auth_context_id, url, headers, method=method,
                 identity_proof_id=f"{context.run_id}:{context.call_id}",
             )
+            wire.credential_applied = True
             identity_check = method == "GET" and auth_store.is_identity_url(auth_context_id, url)
         if auth_context_id is not None:
             wire_headers.update(
@@ -684,6 +728,7 @@ def _exchange(
         )
         with session_scope as session:
             if session is not None:
+                wire.credential_applied = True
                 session_jar = _cookies_for_url(session.cookies, url)
                 client_kwargs["cookies"] = session_jar
             if network_budget is not None and not network_budget.reserve("http_tool"):
@@ -693,6 +738,7 @@ def _exchange(
                 auth_store.snapshot_id(identity_context_id, url)
                 if identity_context_id is not None and auth_store is not None else ""
             )
+            wire.transport_attempted = True
             with (
                 _client(client_kwargs) as client,
                 closing(_send_prepared(

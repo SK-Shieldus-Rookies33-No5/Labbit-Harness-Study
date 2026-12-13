@@ -389,7 +389,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     _approved_query_request,
     normalize_external_static_origin,
 )
-from base_harness.tools.secret_index import CoverageGap
+from base_harness.tools.secret_index import CoverageGap, GapProducer
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
@@ -1181,7 +1181,10 @@ class Harness:
             ensure_run_index=lambda: run_store.register_run_secrets(run_id),
             set_observer=lambda callback: run_store.set_run_secret_observer(run_id, callback),
             mark_resumed=lambda: run_store.mark_run_secret_coverage_incomplete(
-                run_id, CoverageGap.RESUMED
+                run_id, CoverageGap.RESUMED, producer=GapProducer.RUN_RECOVERY
+            ),
+            set_gap_listener=lambda callback: run_store.set_run_secret_gap_listener(
+                run_id, callback
             ),
             login_floor=auth_store.login_floor if auth_store is not None else (lambda: 0),
             restore_login_floor=(
