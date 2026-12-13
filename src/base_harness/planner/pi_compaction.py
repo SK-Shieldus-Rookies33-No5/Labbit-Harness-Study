@@ -47,7 +47,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from base_harness.deadline import DeadlineExceeded
-from base_harness.discovery_release import WITHHELD_TEXT, rule_d_matches
+from base_harness.discovery_release import WITHHELD_TEXT, rule_d_matches, unreleased_records
+from base_harness.discovery_release import needles as release_needles
 from base_harness.errors import ModelError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import ModelClient, complete_phase, decision_outcome
@@ -396,10 +397,25 @@ def find_cut_point(
 
 
 # ----------------------------------------------------------------------------- serialization
+def _slice_head_utf16(text: str, max_units: int) -> str:
+    """Pi's `sliceHead`: the first `max_units` UTF-16 code units, never ending on the high half
+    of a surrogate pair."""
+    units = text.encode("utf-16-le", "surrogatepass")
+    head = units[:2 * max_units]
+    if head and 0xD800 <= int.from_bytes(head[-2:], "little") <= 0xDBFF:
+        head = head[:-2]
+    return head.decode("utf-16-le", "surrogatepass")
+
+
 def _truncate_for_summary(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
+    """Pi's `truncateForSummary`: lengths in UTF-16 code units, as JavaScript counts them."""
+    length = _js_length(text)
+    if length <= max_chars:
         return text
-    return f"{text[:max_chars]}\n\n[... {len(text) - max_chars} more characters truncated]"
+    return (
+        f"{_slice_head_utf16(text, max_chars)}\n\n"
+        f"[... {length - max_chars} more characters truncated]"
+    )
 
 
 def serialize_conversation(
@@ -446,8 +462,22 @@ def get_summarization_failure(response: ModelResponse, label: str) -> str | None
     return None
 
 
+# Called once per summary request the client attempted (a model step), with the usage of its
+# response: an empty mapping when the request failed without one. Rejected replies (length,
+# error, refusal, tool call, empty) report their usage too: their tokens were spent.
+AttemptCallback = Callable[[Mapping[str, int]], None]
+
+
+def _usage_of(response: ModelResponse) -> dict[str, int]:
+    return {
+        str(key): value for key, value in dict(response.usage or {}).items()
+        if type(value) is int and not isinstance(value, bool)
+    }
+
+
 def _complete_summarization(
-    model: ModelClient, prompt_text: str, label: str, phase: str
+    model: ModelClient, prompt_text: str, label: str, phase: str,
+    on_attempt: AttemptCallback | None = None,
 ) -> tuple[str, dict[str, int]]:
     """One stateless request without tools: the summarization system prompt and one user
     message. The exchange record is closed accepted or rejected."""
@@ -457,16 +487,17 @@ def _complete_summarization(
     except DeadlineExceeded:
         raise
     except ModelError as exc:
+        if on_attempt is not None:
+            on_attempt({})
         raise PiCompactionError(f"{label} failed: {exc}") from exc
+    usage = _usage_of(response)
+    if on_attempt is not None:
+        on_attempt(usage)
     failure = get_summarization_failure(response, label)
     if failure is not None:
         decision_outcome(model, "not_checked", "rejected")
         raise PiCompactionError(failure)
     decision_outcome(model, "not_checked", "accepted")
-    usage = {
-        str(key): value for key, value in dict(response.usage or {}).items()
-        if type(value) is int
-    }
     return response.message.content, usage
 
 
@@ -477,6 +508,7 @@ def generate_summary(
     previous_summary: str | None = None,
     custom_instructions: str | None = None,
     phase: str = SUMMARY_PHASE,
+    on_attempt: AttemptCallback | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Pi's `generateSummaryWithUsage`: the update prompt when a summary exists."""
     base_prompt = UPDATE_SUMMARIZATION_PROMPT if previous_summary else SUMMARIZATION_PROMPT
@@ -486,7 +518,7 @@ def generate_summary(
     if previous_summary:
         prompt_text += f"<previous-summary>\n{previous_summary}\n</previous-summary>\n\n"
     prompt_text += base_prompt
-    return _complete_summarization(model, prompt_text, "Summarization", phase)
+    return _complete_summarization(model, prompt_text, "Summarization", phase, on_attempt)
 
 
 def generate_turn_prefix_summary(
@@ -495,6 +527,7 @@ def generate_turn_prefix_summary(
     *,
     custom_instructions: str | None = None,
     phase: str = SUMMARY_PHASE,
+    on_attempt: AttemptCallback | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Pi's `generateTurnPrefixSummary`."""
     prompt_text = (
@@ -503,7 +536,9 @@ def generate_turn_prefix_summary(
     )
     if custom_instructions:
         prompt_text = f"{prompt_text}\n\nAdditional focus: {custom_instructions}"
-    return _complete_summarization(model, prompt_text, "Turn prefix summarization", phase)
+    return _complete_summarization(
+        model, prompt_text, "Turn prefix summarization", phase, on_attempt
+    )
 
 
 def combine_usage(first: Mapping[str, int], second: Mapping[str, int]) -> dict[str, int]:
@@ -586,12 +621,20 @@ def prepare_compaction(
     )
 
 
+def summary_requests(preparation: CompactionPreparation) -> int:
+    """How many summary requests `run_compaction` sends for `preparation` (model steps)."""
+    if preparation.is_split_turn and preparation.turn_prefix_messages:
+        return 1 + bool(preparation.messages_to_summarize)
+    return 1
+
+
 def run_compaction(
     preparation: CompactionPreparation,
     model: ModelClient,
     *,
     custom_instructions: str | None = None,
     phase: str = SUMMARY_PHASE,
+    on_attempt: AttemptCallback | None = None,
 ) -> PiCompactionResult:
     """Pi's `compact`: one summary, or for a split turn the history summary (or the previous
     summary when nothing else precedes the turn) and a turn-prefix summary merged into one.
@@ -606,18 +649,18 @@ def run_compaction(
         if prep.messages_to_summarize:
             history, usage = generate_summary(
                 prep.messages_to_summarize, model, previous_summary=prep.previous_summary,
-                custom_instructions=custom_instructions, phase=phase,
+                custom_instructions=custom_instructions, phase=phase, on_attempt=on_attempt,
             )
         prefix, prefix_usage = generate_turn_prefix_summary(
             prep.turn_prefix_messages, model, custom_instructions=custom_instructions,
-            phase=phase,
+            phase=phase, on_attempt=on_attempt,
         )
         summary = f"{history}\n\n---\n\n**Turn Context (split turn):**\n\n{prefix}"
         usage = combine_usage(usage, prefix_usage)
     else:
         summary, usage = generate_summary(
             prep.messages_to_summarize, model, previous_summary=prep.previous_summary,
-            custom_instructions=custom_instructions, phase=phase,
+            custom_instructions=custom_instructions, phase=phase, on_attempt=on_attempt,
         )
     # Counted as sent: the summary inside its user message (Pi's estimate of a summary entry
     # counts the summary text alone).
@@ -651,6 +694,10 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _term_digest(term: str) -> str:
+    return hashlib.sha256(term.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
 _FENCE = re.compile(r"\A\s*```(?:json)?\s*\n(?P<body>.*)\n\s*```\s*\Z", re.DOTALL)
 
 
@@ -673,6 +720,76 @@ def _decision_shape(content: str) -> tuple[str | None, tuple[str, ...]] | None:
 
 
 # ----------------------------------------------------------------------------- rule D scrub
+@dataclass(frozen=True, slots=True)
+class Withholding:
+    """What a planner request built from the current state must not show (Iter43 rule D).
+
+    `needles` are rule D's needles (the shown text and note of every unreleased record), `ids`
+    the discovery IDs of those records. A message of the conversation was built from an
+    earlier state, so it may still carry a record withdrawn since (or withheld by a resume):
+    every message is scrubbed with the current withholding whenever it is sent. A discovery
+    row naming a withheld ID is withheld whole, so its source metadata goes with it.
+    `released` are the needles and IDs of the records shown now; a payload item that matches
+    one that was withheld at an earlier send is sent again (`PiTranscriptState.draft`).
+    """
+
+    needles: frozenset[str] = frozenset()
+    ids: frozenset[str] = frozenset()
+    released: frozenset[str] = frozenset()
+
+    @property
+    def terms(self) -> frozenset[str]:
+        return self.needles | self.ids
+
+    @classmethod
+    def of(cls, value: Withholding | Iterable[str] | None) -> Withholding:
+        """A Withholding, or one of plain rule D needles."""
+        if isinstance(value, Withholding):
+            return value
+        return cls(needles=frozenset(value or ()))
+
+    @classmethod
+    def from_state(cls, state: Any) -> Withholding:
+        withheld = unreleased_records(state)
+        withheld_ids = {record.discovery_id for record in withheld}
+        shown = [
+            record for summary in state.summaries for record in summary.discoveries
+            if record.discovery_id not in withheld_ids
+        ]
+        return cls(
+            needles=frozenset(release_needles(withheld)),
+            ids=frozenset(i for i in withheld_ids if i),
+            released=frozenset(
+                {*release_needles(shown), *(r.discovery_id for r in shown if r.discovery_id)}
+            ),
+        )
+
+
+_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_SIMPLE_ESCAPE = re.compile(r'\\([\\/"bfnrt])')
+_SIMPLE_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _unescaped(text: str) -> str:
+    """`text` with JSON-style escapes (`\\uXXXX`, `\\/`, ...) decoded, so an escaped record
+    is still found in a message that is not one plain JSON value."""
+    if "\\" not in text:
+        return text
+    decoded = _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    decoded = _SIMPLE_ESCAPE.sub(lambda m: _SIMPLE_ESCAPES.get(m.group(1), m.group(1)), decoded)
+    try:  # join escaped surrogate pairs
+        return decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    except UnicodeDecodeError:
+        return decoded
+
+
+def _hits(text: str, terms: frozenset[str]) -> bool:
+    """Rule D's match on `text` and on its unescaped form."""
+    if not terms or not text:
+        return False
+    return rule_d_matches(text, terms) or rule_d_matches(_unescaped(text), terms)
+
+
 def _strings(value: Any) -> Iterable[str]:
     stack = [value]
     while stack:
@@ -687,48 +804,93 @@ def _strings(value: Any) -> Iterable[str]:
             stack.extend(item)
 
 
-def _scrub_value(value: Any, needles: frozenset[str]) -> Any:
+class _KeyWithheld(Exception):
+    """An object key matches: the message cannot keep its shape."""
+
+
+def _withheld_row(value: Any, ids: frozenset[str]) -> bool:
+    return isinstance(value, dict) and value.get("discovery_id") in ids
+
+
+def _scrub_value(value: Any, withholding: Withholding) -> Any:
+    terms = withholding.terms
     if isinstance(value, str):
-        return WITHHELD_TEXT if rule_d_matches(value, needles) else value
+        return WITHHELD_TEXT if _hits(value, terms) else value
+    if _withheld_row(value, withholding.ids):
+        return WITHHELD_TEXT  # the row and its source metadata
     if isinstance(value, dict):
-        return {
-            (WITHHELD_TEXT if rule_d_matches(key, needles) else key): _scrub_value(item, needles)
-            for key, item in value.items()
-        }
+        if any(_hits(key, terms) for key in value):
+            raise _KeyWithheld
+        return {key: _scrub_value(item, withholding) for key, item in value.items()}
     if isinstance(value, list):
-        return [_scrub_value(item, needles) for item in value]
+        return [_scrub_value(item, withholding) for item in value]
     return value
 
 
-def scrub_text(content: str, needles: frozenset[str]) -> str:
-    """`content` with every text rule D now matches withheld; unchanged when none matches.
+def _carries(value: Any, withholding: Withholding) -> bool:
+    if any(_hits(text, withholding.terms) for text in _strings(value)):
+        return True
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if _withheld_row(item, withholding.ids):
+            return True
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
 
-    A JSON message keeps its shape with each matching string (or key) reading `[withheld]`;
-    other text is withheld line by line, and whole when a match spans lines.
+
+def _parsed_json(content: str) -> Any:
+    """The JSON object or array of `content` (an outer code fence removed), else None."""
+    match = _FENCE.match(content)
+    for text in (content, match.group("body")) if match else (content,):
+        try:
+            value = json.loads(text)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, (dict, list)):
+            return value
+    return None
+
+
+def scrub_text(
+    content: str, withholding: Withholding | Iterable[str], *, structured: bool = True
+) -> str:
+    """`content` with everything the current withholding covers withheld; unchanged when
+    nothing matches.
+
+    A JSON message (also inside an outer code fence) keeps its shape: each matching string
+    and each discovery row naming a withheld ID reads `[withheld]`; a matching key withholds
+    the whole message. Strings are matched as written and with JSON escapes decoded.
+    `structured` messages (the planner's own JSON messages and the model's decisions) that
+    are not one JSON value are withheld whole as soon as anything is withheld (fail closed,
+    as `round_session` treats them). Free text (`structured=False`, a compaction summary) is
+    withheld line by line, matched also with escapes decoded, and whole when a match spans
+    lines.
     """
-    if not needles:
+    withholding = Withholding.of(withholding)
+    terms = withholding.terms
+    if not terms:
         return content
-    try:
-        value = json.loads(content)
-    except (ValueError, RecursionError):
-        value = None
-        parsed = False
-    else:
-        parsed = isinstance(value, (dict, list))
-    if parsed:
-        if not any(rule_d_matches(text, needles) for text in _strings(value)) and not (
-            rule_d_matches(content, needles)
-        ):
+    value = _parsed_json(content)
+    if value is not None:
+        if not _carries(value, withholding):
             return content
-        scrubbed = _json(_scrub_value(value, needles))
-        return WITHHELD_TEXT if rule_d_matches(scrubbed, needles) else scrubbed
-    if not rule_d_matches(content, needles):
+        try:
+            scrubbed = _json(_scrub_value(value, withholding))
+        except (_KeyWithheld, RecursionError):
+            return WITHHELD_TEXT
+        return WITHHELD_TEXT if _hits(scrubbed, terms) else scrubbed
+    if structured:
+        return WITHHELD_TEXT
+    if not _hits(content, terms):
         return content
-    lines = [
-        WITHHELD_TEXT if rule_d_matches(line, needles) else line for line in content.split("\n")
-    ]
-    joined = "\n".join(lines)
-    return WITHHELD_TEXT if rule_d_matches(joined, needles) else joined
+    joined = "\n".join(
+        WITHHELD_TEXT if _hits(line, terms) else line for line in content.split("\n")
+    )
+    return WITHHELD_TEXT if _hits(joined, terms) else joined
 
 
 # ----------------------------------------------------------------------------- state
@@ -766,13 +928,15 @@ class RoundDraft:
     value_hashes: dict[str, str]
     withdrawn: list[str]
     notes_consumed: int
+    # Digests of `withheld_seen` terms this message sends again (removed when committed).
+    resurfaced: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "round_index": self.round_index, "user_content": self.user_content,
             "item_hashes": {k: list(v) for k, v in self.item_hashes.items()},
             "value_hashes": dict(self.value_hashes), "withdrawn": list(self.withdrawn),
-            "notes_consumed": self.notes_consumed,
+            "notes_consumed": self.notes_consumed, "resurfaced": list(self.resurfaced),
         }
 
     @classmethod
@@ -786,6 +950,7 @@ class RoundDraft:
                 value_hashes={str(k): str(v) for k, v in data["value_hashes"].items()},
                 withdrawn=[str(k) for k in data["withdrawn"]],
                 notes_consumed=data["notes_consumed"],
+                resurfaced=[str(k) for k in data.get("resurfaced", ())],
             )
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError("invalid pi transcript draft") from exc
@@ -856,6 +1021,10 @@ class PiTranscriptState:
     pending: PendingRound | None = None
     # Engine adjustments of recorded decisions not yet reported to the model.
     host_notes: list[dict[str, Any]] = field(default_factory=list)
+    # Digests of rule D terms (needles and discovery IDs) some send of this conversation
+    # withheld. A record released again is then sent again (`draft`). Digests only: the
+    # checkpoint never stores a withheld text.
+    withheld_seen: set[str] = field(default_factory=set)
 
     # ------------------------------------------------------------------ views
     @property
@@ -873,21 +1042,33 @@ class PiTranscriptState:
                 return entry.round_index
         return None
 
-    def conversation(self, needles: frozenset[str] = frozenset()) -> list[Message]:
-        """The committed messages (no system prompt, no summary), scrubbed with `needles`."""
-        return [Message(e.role, scrub_text(e.content, needles)) for e in self.entries]
+    def conversation(
+        self, withholding: Withholding | Iterable[str] = frozenset()
+    ) -> list[Message]:
+        """The committed messages (no system prompt, no summary), scrubbed with the current
+        `withholding` (structured: a message that is not one JSON value is withheld whole
+        when anything is withheld)."""
+        return [Message(e.role, scrub_text(e.content, withholding)) for e in self.entries]
 
-    def summary_text(self, needles: frozenset[str] = frozenset()) -> str | None:
-        return None if self.summary is None else scrub_text(self.summary, needles)
+    def summary_text(self, withholding: Withholding | Iterable[str] = frozenset()) -> str | None:
+        if self.summary is None:
+            return None
+        return scrub_text(self.summary, withholding, structured=False)
 
-    def project(self, system_prompt: str, needles: frozenset[str] = frozenset()) -> list[Message]:
+    def project(
+        self, system_prompt: str, withholding: Withholding | Iterable[str] = frozenset()
+    ) -> list[Message]:
         """`[system, (compaction summary)?, kept messages...]` as sent to the planner model."""
         out = [Message("system", system_prompt)]
-        summary = self.summary_text(needles)
+        summary = self.summary_text(withholding)
         if summary is not None:
             out.append(CompactionSummaryMessage(summary).to_message())
-        out.extend(self.conversation(needles))
+        out.extend(self.conversation(withholding))
         return out
+
+    def note_withheld(self, withholding: Withholding) -> None:
+        """Remember (as digests) every term a send of this conversation withholds."""
+        self.withheld_seen.update(_term_digest(term) for term in withholding.terms)
 
     def projected_usage_index(self) -> int | None:
         """`last_usage_entry` as an index of `project(...)`."""
@@ -923,6 +1104,7 @@ class PiTranscriptState:
         for key in draft.withdrawn:
             self.value_hashes.pop(key, None)
             self.item_hashes.pop(key, None)
+        self.withheld_seen.difference_update(draft.resurfaced)
         del self.host_notes[:draft.notes_consumed]
         if pending.usage_tokens is not None and pending.usage_tokens > 0:
             self.last_usage_tokens = pending.usage_tokens
@@ -939,10 +1121,25 @@ class PiTranscriptState:
             })
 
     def draft(
-        self, payload: Mapping[str, Any], round_index: int, initial_content: str
+        self, payload: Mapping[str, Any], round_index: int, initial_content: str,
+        withholding: Withholding | None = None,
     ) -> RoundDraft:
         """This round's user message. The first one is `initial_content`, the whole payload;
-        later ones hold what is new or changed since the committed conversation."""
+        later ones hold what is new or changed since the committed conversation.
+
+        An item or value that matches a record released now but withheld at an earlier send
+        (`withheld_seen`) is sent again: the copy the conversation holds reads `[withheld]`.
+        """
+        released = withholding.released if withholding is not None else frozenset()
+        resurfaced_terms = frozenset(
+            term for term in released if _term_digest(term) in self.withheld_seen
+        )
+
+        def resurfaces(value: Any) -> bool:
+            return bool(resurfaced_terms) and _carries(
+                value, Withholding(needles=resurfaced_terms)
+            )
+
         item_add: dict[str, list[str]] = {}
         value_set: dict[str, str] = {}
         withdrawn: list[str] = []
@@ -957,7 +1154,7 @@ class PiTranscriptState:
                 fresh = []
                 for item in value:
                     digest = _digest(item)
-                    if digest in known or digest in added:
+                    if digest in added or (digest in known and not resurfaces(item)):
                         continue
                     added.append(digest)
                     fresh.append(item)
@@ -967,11 +1164,14 @@ class PiTranscriptState:
                     results[key] = fresh
             else:
                 digest = _digest(value)
-                if self.value_hashes.get(key) != digest:
+                if self.value_hashes.get(key) != digest or resurfaces(value):
                     value_set[key] = digest
                     results[key] = value
+        resurfaced = sorted(_term_digest(term) for term in resurfaced_terms)
         if first:
-            return RoundDraft(round_index, initial_content, item_add, value_set, [], 0)
+            return RoundDraft(
+                round_index, initial_content, item_add, value_set, [], 0, resurfaced
+            )
         for key in sorted({*self.value_hashes, *self.item_hashes}):
             if key not in payload:
                 withdrawn.append(key)
@@ -988,7 +1188,8 @@ class PiTranscriptState:
             if key in payload:
                 update[key] = payload[key]
         return RoundDraft(
-            round_index, _json(update), item_add, value_set, withdrawn, len(self.host_notes)
+            round_index, _json(update), item_add, value_set, withdrawn, len(self.host_notes),
+            resurfaced,
         )
 
     def accept(
@@ -1026,6 +1227,7 @@ class PiTranscriptState:
             "last_usage_entry": self.last_usage_entry,
             "pending": None if self.pending is None else self.pending.to_dict(),
             "host_notes": [dict(note) for note in self.host_notes],
+            "withheld_seen": sorted(self.withheld_seen),
         }
 
     @classmethod
@@ -1047,6 +1249,7 @@ class PiTranscriptState:
                     None if data["pending"] is None else PendingRound.from_dict(data["pending"])
                 ),
                 host_notes=[dict(note) for note in data["host_notes"]],
+                withheld_seen={str(d) for d in data.get("withheld_seen", ())},
             )
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError("invalid pi transcript state") from exc
@@ -1086,9 +1289,11 @@ class PiRound:
 
     def __init__(
         self, owner: PlannerPiTranscripts, run_id: str, epoch: int, draft: RoundDraft,
-        messages: list[Message],
+        messages: list[Message], summary_requests: int = 0,
     ) -> None:
         self._owner = owner
+        # Summary requests this round attempted (model steps charged to the round).
+        self.summary_requests = summary_requests
         self._run_id = run_id
         self._epoch = epoch
         self.draft = draft
@@ -1158,88 +1363,149 @@ class PlannerPiTranscripts:
         round_index: int,
         system_prompt: str,
         initial_content: str,
-        needles: frozenset[str],
+        withholding: Withholding | Iterable[str],
         model: ModelClient,
         settings: PiCompactionSettings,
         extra_messages: Sequence[Message] = (),
         on_event: Callable[..., None] | None = None,
         on_usage: Callable[[Mapping[str, int]], None] | None = None,
+        on_step: Callable[[], None] | None = None,
+        max_summary_requests: int | None = None,
+        client_over: Callable[[Sequence[Message]], bool] | None = None,
     ) -> PiRound:
-        """Settle the previous round, draft this round's user message, compact when the
-        estimated request exceeds `context_window - reserve_tokens`, and return the round.
+        """Settle the previous round, draft this round's user message, compact when needed,
+        and return the round.
 
+        Compaction runs when the Pi estimate exceeds `context_window - reserve_tokens`, or
+        when `client_over(request)` says the planner client's own preflight would refuse the
+        request (its estimate over its input budget). It needs every summary request to fit
+        `max_summary_requests` (the round's planner steps left for summaries; each request,
+        accepted or not, is a step: `on_step`, and its usage goes to `on_usage`). A summary is
+        kept only when the request it produces is smaller than the request it replaces.
         `extra_messages` are the round's host briefs (sent after the messages, counted).
-        A failed compaction is reported (`on_event`) and the round continues uncompacted while
-        the request still fits the context window; otherwise PiCompactionError is raised.
+        A compaction that is skipped, fails or does not help is reported (`on_event`); the
+        round then continues uncompacted while the request fits the context window, and
+        PiCompactionError is raised otherwise.
         """
+        withholding = Withholding.of(withholding)
         with self._lock:
             slot = self._slot(run_id)
+            if not _belongs(slot.state, decisions):
+                # A new run under a reused run ID (or a conversation of another run): start
+                # again, so no earlier history is sent.
+                slot.state = PiTranscriptState()
             slot.epoch += 1
             epoch = slot.epoch
             state = slot.state
             state.settle(decisions)
-            draft = state.draft(payload, round_index, initial_content)
-            draft_message = Message("user", scrub_text(draft.user_content, needles))
-            projected = state.project(system_prompt, needles)
+            draft = state.draft(payload, round_index, initial_content, withholding)
+            state.note_withheld(withholding)
+            draft_message = Message("user", scrub_text(draft.user_content, withholding))
+            projected = state.project(system_prompt, withholding)
             usage_index = state.projected_usage_index()
-            conversation = state.conversation(needles)
-            previous_summary = state.summary_text(needles)
+            usage_tokens = state.last_usage_tokens
+            conversation = state.conversation(withholding)
+            previous_summary = state.summary_text(withholding)
+            compactions = state.compaction_count
         window = resolve_context_window(settings, model)
         request = [*projected, draft_message, *extra_messages]
-        estimate = estimate_context_tokens(request, state.last_usage_tokens, usage_index)
-        if should_compact(estimate.tokens, window, settings):
-            fixed = sum(
-                estimate_tokens(m) for m in (projected[0], draft_message, *extra_messages)
+        estimate = estimate_context_tokens(request, usage_tokens, usage_index)
+        client_refuses = client_over is not None and client_over(request)
+        if not (should_compact(estimate.tokens, window, settings) or client_refuses):
+            return PiRound(self, run_id, epoch, draft, [*projected, draft_message])
+        event = {
+            "round_index": round_index, "tokens_before": estimate.tokens,
+            "context_window": window, "reserve_tokens": settings.reserve_tokens,
+            "client_preflight_over": client_refuses,
+        }
+
+        def give_up(status: str, reason: str, error: PiCompactionError | None = None) -> None:
+            if on_event is not None:
+                on_event(status=status, reason=reason, compaction_count=compactions, **event)
+            if estimate.tokens > window:
+                raise error or PiCompactionError(
+                    f"{reason}: the planner context exceeds the context window"
+                )
+
+        fixed = (projected[0], draft_message, *extra_messages)
+        preparation = prepare_compaction(
+            conversation, settings, previous_summary=previous_summary,
+            tokens_before=estimate.tokens,
+            fixed_tokens=sum(estimate_tokens(m) for m in fixed),
+        )
+        if preparation is None:
+            give_up(STATUS_SKIPPED, "nothing_to_compact")
+            return PiRound(self, run_id, epoch, draft, [*projected, draft_message])
+        needed = summary_requests(preparation)
+        if max_summary_requests is not None and needed > max_summary_requests:
+            give_up(STATUS_SKIPPED, "planner_step_budget")
+            return PiRound(self, run_id, epoch, draft, [*projected, draft_message])
+        steps = 0
+
+        def on_attempt(usage: Mapping[str, int]) -> None:
+            nonlocal steps
+            steps += 1
+            if on_step is not None:
+                on_step()
+            if on_usage is not None and usage:
+                on_usage(usage)
+
+        try:
+            result = run_compaction(preparation, model, on_attempt=on_attempt)
+        except PiCompactionError as exc:
+            if on_event is not None:
+                on_event(status=STATUS_FAILED, error=str(exc)[:300],
+                         compaction_count=compactions, **event)
+            if estimate.tokens > window:
+                raise
+            return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
+        compacted = [
+            projected[0], CompactionSummaryMessage(result.summary).to_message(),
+            *conversation[result.first_kept_index:], draft_message,
+        ]
+        before_full = sum(estimate_tokens(m) for m in request)
+        after_full = sum(estimate_tokens(m) for m in (*compacted, *extra_messages))
+        if after_full >= before_full:
+            # A summary as large as what it replaces would only lose detail.
+            if on_event is not None:
+                on_event(status=STATUS_FAILED, reason="summary_not_smaller",
+                         error="the summary does not reduce the planner context",
+                         estimated_tokens_after=after_full,
+                         compaction_count=compactions, **event)
+            if estimate.tokens > window:
+                raise PiCompactionError("the summary does not reduce the planner context")
+            return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
+        with self._lock:
+            current = self._current(run_id, epoch)
+            if current is None:
+                raise PiCompactionError("the round was superseded")
+            current.state.apply_compaction(result)
+            projected = current.state.project(system_prompt, withholding)
+            compactions = current.state.compaction_count
+            first_kept = current.state.first_kept_round_index
+        if on_event is not None:
+            on_event(
+                status=STATUS_COMPACTED,
+                estimated_tokens_after=result.estimated_tokens_after,
+                first_kept_round=first_kept if first_kept is not None else round_index,
+                compaction_count=compactions,
+                is_split_turn=result.is_split_turn,
+                summary_chars=len(result.summary),
+                **event,
             )
-            preparation = prepare_compaction(
-                conversation, settings, previous_summary=previous_summary,
-                tokens_before=estimate.tokens, fixed_tokens=fixed,
-            )
-            event = {
-                "round_index": round_index, "tokens_before": estimate.tokens,
-                "context_window": window, "reserve_tokens": settings.reserve_tokens,
-            }
-            if preparation is None:
-                if on_event is not None:
-                    on_event(status=STATUS_SKIPPED, compaction_count=state.compaction_count,
-                             **event)
-                if estimate.tokens > window:
-                    raise PiCompactionError(
-                        "nothing to compact and the planner context exceeds the context window"
-                    )
-            else:
-                try:
-                    result = run_compaction(preparation, model)
-                except PiCompactionError as exc:
-                    if on_event is not None:
-                        on_event(status=STATUS_FAILED, error=str(exc)[:300],
-                                 compaction_count=state.compaction_count, **event)
-                    if estimate.tokens > window:
-                        raise
-                else:
-                    if on_usage is not None and result.usage:
-                        on_usage(result.usage)
-                    with self._lock:
-                        current = self._current(run_id, epoch)
-                        if current is None:
-                            raise PiCompactionError("the round was superseded")
-                        current.state.apply_compaction(result)
-                        projected = current.state.project(system_prompt, needles)
-                        compactions = current.state.compaction_count
-                        first_kept = current.state.first_kept_round_index
-                    if on_event is not None:
-                        on_event(
-                            status=STATUS_COMPACTED,
-                            estimated_tokens_after=result.estimated_tokens_after,
-                            first_kept_round=(
-                                first_kept if first_kept is not None else round_index
-                            ),
-                            compaction_count=compactions,
-                            is_split_turn=result.is_split_turn,
-                            summary_chars=len(result.summary),
-                            **event,
-                        )
-        return PiRound(self, run_id, epoch, draft, [*projected, draft_message])
+        return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
+
+
+def _belongs(state: PiTranscriptState, decisions: Sequence[Any]) -> bool:
+    """Whether `state` can be this run's conversation: no decision recorded means a run that
+    has not decided anything (a conversation it holds is another run's), and every committed
+    decision must be a round the engine recorded."""
+    if not decisions:
+        return state.empty and state.pending is None
+    recorded = {getattr(d, "round_index", None) for d in decisions}
+    return all(
+        entry.round_index in recorded for entry in state.entries if entry.role == "assistant"
+    )
 
 
 __all__ = [
@@ -1264,6 +1530,7 @@ __all__ = [
     "PiTranscriptState",
     "PlannerPiTranscripts",
     "TranscriptEntry",
+    "Withholding",
     "calculate_context_tokens",
     "estimate_context_tokens",
     "estimate_tokens",
@@ -1279,5 +1546,6 @@ __all__ = [
     "serialize_conversation",
     "should_compact",
     "summary_message_text",
+    "summary_requests",
     "to_llm_messages",
 ]

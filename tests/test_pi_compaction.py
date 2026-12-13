@@ -482,10 +482,15 @@ def test_compaction_triggers_over_the_threshold_and_planning_continues() -> None
         f"<conversation>\n{folded}\n</conversation>\n\n"
         "<previous-summary>\n## Goal\nS1\n</previous-summary>\n\n"
         f"{UPDATE_SUMMARIZATION_PROMPT}")
-    assert fourth == [
+    assert fourth[:-1] == [
         probe[3][0], Message("user", pc.summary_message_text("## Goal\nS2")),
-        third[4], Message("assistant", go(3).message.content), probe[3][-1],
+        third[4], Message("assistant", go(3).message.content),
     ]
+    # The summary request of round 3 was a planner step: only the remaining budget differs.
+    expected, sent = json.loads(probe[3][-1].content), json.loads(fourth[-1].content)
+    assert sent["remaining_budgets"] != expected["remaining_budgets"]
+    assert {k: v for k, v in sent.items() if k != "remaining_budgets"} == {
+        k: v for k, v in expected.items() if k != "remaining_budgets"}
     compacted, again = guard(events)
     assert compacted["status"] == again["status"] == pc.STATUS_COMPACTED
     assert compacted["tokens_before"] == tokens[2]
@@ -592,7 +597,9 @@ def test_rule_d_withholds_a_sent_text_from_every_later_request(monkeypatch) -> N
     from base_harness.planner import planning
 
     needles: list[frozenset[str]] = [frozenset()]
-    monkeypatch.setattr(planning, "planner_needles", lambda _state: needles[0])
+    monkeypatch.setattr(
+        planning, "pi_withholding", lambda _state: pc.Withholding(needles=needles[0])
+    )
     secret_reply = _decision_json("continue", "look at SECRETROUTE", [_intent_dict("i1")])
     model = PiModel([secret_reply, go(2)])
     planner = Planner(model, ToolRegistry())
@@ -806,3 +813,229 @@ def test_provider_usage_of_the_last_decision_drives_the_next_estimate(usage) -> 
     assert event["status"] == pc.STATUS_SKIPPED  # one turn only: nothing older to summarize
     assert event["tokens_before"] == 99_000 + estimate_tokens(model.calls[1][-1])
     assert model.summary_calls == [] and len(model.calls) == 2
+
+
+# ============================================================================ review fixes (R1)
+
+
+def _summary_of(intent, round_index: int, **changes: Any):
+    artifact = FakeWorker().execute_intent(intent, run_id="r", round_index=round_index)
+    return replace(artifact.summary, **changes)
+
+
+def drive(planner: Planner, objective: ObjectiveSpec, rounds: int, *, sink: Any = None,
+          state: ExplorationState | None = None) -> ExplorationState:
+    """Decide `rounds` rounds as the engine would: record each decision and its worker."""
+    state = state or ExplorationState(run_id="r")
+    for _ in range(rounds):
+        n = state.round_index + 1
+        decision = planner.decide(objective, state, event_sink=sink)
+        summaries = tuple(_summary_of(intent, n) for intent in decision.intents)
+        state = replace(state, round_index=n, decisions=(*state.decisions, decision),
+                        summaries=(*state.summaries, *summaries))
+    return state
+
+
+class Sink:
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+        self.usage: list[Any] = []
+        self.steps = 0
+
+    def emit(self, _event, **data) -> None:
+        self.events.append(data)
+
+    def _record_planner_usage(self, usage) -> None:
+        self.usage.append(dict(usage))
+
+    def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
+        self.steps += steps
+
+    def pi(self) -> list[dict[str, Any]]:
+        return [e for e in self.events if e.get("kind") == pc.EVENT_KIND]
+
+
+def _drive_probe(rounds: int = 3) -> list[list[Message]]:
+    model = PiModel([go(n) for n in range(1, rounds + 1)])
+    drive(Planner(model, ToolRegistry()), spec(PiCompactionConfig(context_window=10_000_000)),
+          rounds)
+    return model.calls
+
+
+def _tokens(call: list[Message]) -> int:
+    return sum(estimate_tokens(m) for m in call)
+
+
+# (1) withdrawn discovery IDs and their source metadata never replay, also after a restore.
+def test_a_withdrawn_or_restored_discovery_never_replays_and_returns_when_released() -> None:
+    from base_harness.types import Discovery, DiscoveryReleaseState
+
+    record = Discovery("disc-7f3a", "url", "https://t.test/hidden-admin-path", "i1",
+                       "w-i1", "call-source-91")
+    open_release = DiscoveryReleaseState()
+    model = PiModel([go(1), go(2)])
+    planner = Planner(model, ToolRegistry())
+    objective = spec(max_rounds=6)
+    state = ExplorationState(run_id="r", discovery_release=open_release)
+    decision = planner.decide(objective, state)
+    state = replace(state, round_index=1, decisions=(decision,),
+                    summaries=(_summary_of(decision.intents[0], 1, discoveries=(record,)),))
+    planner.decide(objective, state)
+    shown = model.calls[1][-1].content
+    assert "disc-7f3a" in shown and "call-source-91" in shown  # paired: released is shown
+
+    # A checkpoint restore withholds every restored discovery (release suspended).
+    exported = planner.pi_transcript_export("r")
+    resumed_model = PiModel([go(3), go(4)])
+    resumed = Planner(resumed_model, ToolRegistry())
+    resumed.pi_transcript_restore("r", json.loads(json.dumps(exported)))
+    state = replace(state, round_index=2, decisions=(*state.decisions, decision),
+                    discovery_release=DiscoveryReleaseState(suspended=True))
+    resumed.decide(objective, state)
+    sent = json.dumps([m.content for m in resumed_model.calls[0]])
+    for text in ("disc-7f3a", "hidden-admin-path", "call-source-91"):
+        assert text not in sent
+    # Released again: the row is sent again, since the copy the conversation holds is withheld.
+    state = replace(state, round_index=3, decisions=(*state.decisions, decision),
+                    discovery_release=open_release)
+    resumed.decide(objective, state)
+    update = json.loads(resumed_model.calls[1][-1].content)
+    rows = update["round_results"]["discoveries"]
+    assert [row["discovery_id"] for row in rows] == ["disc-7f3a"]
+
+
+def test_a_discovery_row_is_withheld_whole_with_its_source_metadata() -> None:
+    row = {"discovery_id": "disc-1", "kind": "url", "value": "v", "source_call_id": "c-77"}
+    content = json.dumps({"discoveries": [row, {"discovery_id": "disc-2"}],
+                          "unfollowed_discovery_ids": ["disc-1", "disc-2"]})
+    out = json.loads(pc.scrub_text(content, pc.Withholding(ids=frozenset({"disc-1"}))))
+    assert out == {"discoveries": ["[withheld]", {"discovery_id": "disc-2"}],
+                   "unfollowed_discovery_ids": ["[withheld]", "disc-2"]}
+    assert pc.scrub_text(content, pc.Withholding(ids=frozenset({"disc-9"}))) == content
+
+
+# (2) fenced or unicode-escaped records are withheld (fail closed).
+def test_fenced_or_escaped_records_are_withheld() -> None:
+    withholding = pc.Withholding(needles=frozenset({"SECRETROUTE"}))
+    fenced = '```json\n{"action": "continue", "summary": "see \\u0053ECRETROUTE"}\n```'
+    assert json.loads(pc.scrub_text(fenced, withholding)) == {
+        "action": "continue", "summary": "[withheld]"}
+    # Not one JSON value: a structured message is withheld whole while anything is withheld.
+    prose = 'Decision: {"summary": "\\u0053ECRETROUTE"} and more'
+    assert pc.scrub_text(prose, withholding) == "[withheld]"
+    # Free text (a summary) is withheld line by line, escaped forms included.
+    summary = "## Goal\nvisit \\u0053ECRETROUTE now\n- keep"
+    assert pc.scrub_text(summary, withholding, structured=False) == (
+        "## Goal\n[withheld]\n- keep")
+    # Paired allow cases: nothing withheld, nothing changed.
+    for text in (fenced, prose, summary):
+        assert pc.scrub_text(text, pc.Withholding()) == text
+    clean = '```json\n{"summary": "fine"}\n```'
+    assert pc.scrub_text(clean, withholding) == clean
+
+
+# (3) a fresh run under a reused run ID gets no earlier history.
+def test_a_fresh_run_reusing_a_run_id_starts_a_new_conversation() -> None:
+    model = PiModel([go(1), go(2), go(1)])
+    planner = Planner(model, ToolRegistry())
+    objective = spec(max_rounds=4)
+    drive(planner, objective, 2)
+    assert len(model.calls[1]) == 4
+    planner.decide(objective, ExplorationState(run_id="r"))  # a new run, same ID
+    assert model.calls[2] == model.calls[0]
+    # A conversation whose decisions the engine never recorded is not this run's either.
+    stale = PiTranscriptState(entries=[pc.TranscriptEntry("user", "{}", 5),
+                                       pc.TranscriptEntry("assistant", "{}", 5)])
+    assert not pc._belongs(stale, (replace(go_decision(), round_index=1),))
+
+
+def go_decision():
+    from base_harness.types import PlannerAction, PlannerDecision
+
+    return PlannerDecision(round_index=1, action=PlannerAction.CONTINUE, summary="s")
+
+
+# (4) every summary attempt is a planner step with its usage; the step cap is enforced.
+def test_summary_attempts_are_planner_steps_with_usage_even_when_rejected() -> None:
+    probe = _drive_probe()
+    window = _tokens(probe[2]) + 10
+    reserve = window - _tokens(probe[1])
+    keep = estimate_tokens(probe[2][3]) + estimate_tokens(probe[2][4])
+    rejected = ModelResponse(Message("assistant", "partial"), FinishReason.LENGTH,
+                             usage={"prompt_tokens": 900, "completion_tokens": 64})
+    model = PiModel([go(1), go(2), go(3)], [rejected])
+    sink = Sink()
+    state = drive(Planner(model, ToolRegistry()), spec(PiCompactionConfig(
+        reserve_tokens=reserve, keep_recent_tokens=keep, context_window=window)), 3, sink=sink)
+    assert {"prompt_tokens": 900, "completion_tokens": 64} in sink.usage
+    assert sink.steps == 3 + 1  # three decision requests and the rejected summary request
+    assert state.decisions[-1].planner_steps == 2  # summary request + the decision
+    (event,) = sink.pi()
+    assert event["status"] == pc.STATUS_FAILED
+
+
+def test_a_summary_that_would_exceed_the_round_step_cap_is_not_requested() -> None:
+    probe = _drive_probe()
+    window = _tokens(probe[2]) + 10
+    reserve = window - _tokens(probe[1])
+    keep = estimate_tokens(probe[2][3]) + estimate_tokens(probe[2][4])
+    model = PiModel([go(1), go(2), go(3)], [summary_reply("S")])
+    sink = Sink()
+    drive(Planner(model, ToolRegistry()), spec(PiCompactionConfig(
+        reserve_tokens=reserve, keep_recent_tokens=keep, context_window=window),
+        max_planner_steps_per_round=1), 3, sink=sink)
+    assert model.summary_calls == [] and sink.steps == 3  # the decision requests only
+    (event,) = sink.pi()
+    assert (event["status"], event["reason"]) == (pc.STATUS_SKIPPED, "planner_step_budget")
+    assert model.calls[2] == probe[2]
+
+
+# (5) compaction runs before the client's own preflight would refuse the request.
+def test_compaction_runs_when_the_client_preflight_estimate_is_over_its_budget() -> None:
+    from base_harness.context_compaction import estimate_client_input_tokens
+
+    probe = _drive_probe()
+    client = [estimate_client_input_tokens(PiModel([]), call, []) for call in probe]
+    budget = (client[1] + client[2]) // 2
+    assert client[1] <= budget < client[2]
+    keep = estimate_tokens(probe[2][3]) + estimate_tokens(probe[2][4])
+    model = PiModel([go(1), go(2), go(3)], [summary_reply("S")])
+    model.model_config = SimpleNamespace(
+        context_window_tokens=budget + 1000, context_output_reserve_tokens=1000,
+        max_output_tokens=None)
+    sink = Sink()
+    # Pi's own threshold is far away: only the client's preflight would refuse round 3.
+    drive(Planner(model, ToolRegistry()), spec(PiCompactionConfig(
+        keep_recent_tokens=keep, context_window=10_000_000)), 3, sink=sink)
+    (event,) = sink.pi()
+    assert event["status"] == pc.STATUS_COMPACTED and event["client_preflight_over"] is True
+    assert model.calls[2][1] == Message("user", pc.summary_message_text("S"))
+
+
+# (6) a summary larger than what it replaces is never kept.
+def test_a_summary_that_does_not_shrink_the_request_is_not_kept() -> None:
+    probe = _drive_probe()
+    window = _tokens(probe[2]) + 10
+    reserve = window - _tokens(probe[1])
+    keep = estimate_tokens(probe[2][3]) + estimate_tokens(probe[2][4])
+    bloated = summary_reply("x" * 40_000)
+    model = PiModel([go(1), go(2), go(3)], [bloated])
+    sink = Sink()
+    planner = Planner(model, ToolRegistry())
+    drive(planner, spec(PiCompactionConfig(
+        reserve_tokens=reserve, keep_recent_tokens=keep, context_window=window)), 3, sink=sink)
+    (event,) = sink.pi()
+    assert (event["status"], event["reason"]) == (pc.STATUS_FAILED, "summary_not_smaller")
+    assert model.calls[2] == probe[2]  # the fitting history was kept
+    assert planner.pi_transcripts.state("r").summary is None
+
+
+# (7) tool results are truncated in UTF-16 code units, as JavaScript's sliceHead.
+def test_tool_result_truncation_counts_utf16_code_units() -> None:
+    emoji = "\U0001F600"
+    text = serialize_conversation([tool(emoji * 1001)])
+    assert text == "[Tool result]: " + emoji * 1000 + "\n\n[... 2 more characters truncated]"
+    # A cut inside a surrogate pair keeps the whole characters before it.
+    text = serialize_conversation([tool("a" + emoji * 1000)])
+    assert text == "[Tool result]: a" + emoji * 999 + "\n\n[... 1 more characters truncated]"
+    assert serialize_conversation([tool(emoji * 1000)]) == "[Tool result]: " + emoji * 1000

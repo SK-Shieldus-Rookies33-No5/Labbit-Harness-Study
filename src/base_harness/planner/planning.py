@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -126,6 +126,7 @@ from .pi_compaction import (
     PiCompactionSettings,
     PiRound,
     PlannerPiTranscripts,
+    Withholding,
 )
 from .projection import LedgerProjector, SlidingWindowProjector
 
@@ -215,6 +216,11 @@ def _recorded_decision(
         round_index, str(getattr(decision.action, "value", decision.action)), decision.summary,
         tuple(item.id for item in decision.intents),
     )
+
+
+def pi_withholding(state: ExplorationState) -> Withholding:
+    """What a pi_compaction request built from `state` must not show (rule D, Iter43)."""
+    return Withholding.from_state(state)
 
 
 def _decision_shape_of(decision: PlannerDecision) -> tuple[str | None, tuple[str, ...]]:
@@ -1631,6 +1637,8 @@ class Planner:
                 briefs, event_sink,
             )
             messages = pi_round.messages
+            # Summary requests are planner steps of this round.
+            planner_steps += pi_round.summary_requests
         # For a model that resumes sessions or replays the transcript this may be the previous
         # round's conversation plus one state update instead of the two messages built above
         # (see round_session); the round's briefs follow either form. A pi_compaction round is
@@ -2327,7 +2335,10 @@ class Planner:
 
         A compaction that cannot keep the request within the context window is a planner
         error of the round; a failed compaction of a request that still fits is reported as a
-        `guard` event and the round continues uncompacted.
+        `guard` event and the round continues uncompacted. Every summary request is a planner
+        step of the round (its cost and token usage reach the sink); summaries may use every
+        step but the one the decision needs. Compaction also runs when the client's own
+        preflight estimate is over the client's input budget, so it is never refused first.
         """
 
         def on_event(**data: Any) -> None:
@@ -2337,6 +2348,16 @@ class Planner:
                 )
 
         record_usage = getattr(event_sink, "_record_planner_usage", None)
+        record_cost = getattr(event_sink, "_record_planner_cost", None)
+        input_budget = input_token_budget(getattr(self._model, "model_config", None))
+        tool_names = spec.constraints.planner_tools
+        schemas = RestrictedCatalog(self._catalog, tool_names).schemas() if tool_names else []
+
+        def client_over(request: Sequence[Message]) -> bool:
+            return input_budget is not None and (
+                estimate_client_input_tokens(self._model, request, schemas) > input_budget
+            )
+
         try:
             return self._pi_transcripts.begin(
                 state.run_id,
@@ -2345,12 +2366,17 @@ class Planner:
                 round_index=round_index,
                 system_prompt=messages[0].content,
                 initial_content=messages[1].content,
-                needles=planner_needles(state),
+                withholding=pi_withholding(state),
                 model=self._model,
                 settings=PiCompactionSettings.from_config(spec.pi_compaction),
                 extra_messages=briefs,
                 on_event=on_event,
                 on_usage=record_usage,
+                on_step=(lambda: record_cost(steps=1)) if record_cost is not None else None,
+                max_summary_requests=max(
+                    0, spec.constraints.max_planner_steps_per_round - 1
+                ),
+                client_over=client_over,
             )
         except PiCompactionError as exc:
             raise PlannerError(f"pi compaction failed: {exc}") from exc
