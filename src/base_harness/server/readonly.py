@@ -260,6 +260,11 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
         self._verify_stream_archive()
         if cursor > snapshot.last_event_seq:
             raise _HttpApiError(400, "invalid_query_param", "cursor is beyond the archive")
+        self._stream_last_seq = snapshot.last_event_seq
+
+    def _validate_stream_end(self, snapshot, cursor):
+        if cursor != snapshot.last_event_seq or cursor != self._stream_last_seq:
+            raise ValueError("incomplete archive event stream")
 
     def _verify_stream_archive(self):
         if self._stream_stamp != _archive_stamp(self._stream_path) or any(
@@ -272,6 +277,12 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
         self._verify_stream_archive()
         page = super()._stream_page(run_id, cursor, limit, intent_id)
         self._verify_stream_archive()
+        if page.has_more and not page.events:
+            raise ValueError("archive event stream made no progress")
+        for event in page.events:
+            if type(event.seq) is not int or not cursor < event.seq <= self._stream_last_seq:
+                raise ValueError("invalid archive event sequence")
+            cursor = event.seq
         return page
 
     def _write_sse_frame(self, event_name, data, *, event_id):

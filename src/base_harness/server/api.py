@@ -1650,6 +1650,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
     def _validate_stream_start(self, run_id: str, cursor: int) -> None:
         self.server.manager.get_snapshot(run_id)
 
+    def _validate_stream_end(self, snapshot: RunSnapshot, cursor: int) -> None:
+        """Filtered streams may end before the run's last event."""
+
     def _handle_stream_events(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query, {"after_seq", "cursor", "intent_id"})
         cursor = self._parse_stream_cursor(query)
@@ -1719,6 +1722,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     if drain_timed_out or time.monotonic() >= deadline:
                         self._emit_sse_timeout(run_id, cursor)
                     else:
+                        self._validate_stream_end(snap, cursor)
                         self._set_remaining_socket_timeout(deadline)
                         self._write_sse_frame(
                             "stream_end",

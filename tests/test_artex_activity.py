@@ -5,7 +5,9 @@ import select
 import socket
 import sqlite3
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from shutil import copy2
 from threading import Event, Thread
 
 import httpx
@@ -14,6 +16,7 @@ from test_read_runs import GATEWAY_READY, audit_codes, read_service, request, sn
 
 from base_harness.engine import RunManager
 from base_harness.run_db import MAX_REPORT, NAME, RunDB
+from base_harness.server import LocalRunServer
 from base_harness.server.readonly import LocalReadOnlyRunServer
 from base_harness.settlement import Criteria, SettlementStore
 from base_harness.traffic.store import TrafficStore
@@ -523,6 +526,83 @@ def test_readonly_distinguishes_unpublished_missing_and_damaged(tmp_path):
                 assert corrupt_traffic.status_code == 500
                 assert corrupt_traffic.json()["error"]["code"] == "traffic_store_unreadable"
     assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("case", [
+    "short", "duplicate", "reverse", "empty-more", "changed-last", "replace",
+    "complete", "resume", "empty", "filtered",
+])
+def test_sse_terminal_cursor_and_progress(tmp_path, case):
+    root = tmp_path / "reader"
+    output = root / RUN / NAME
+    output.parent.mkdir(parents=True)
+    archive = RunDB(tmp_path / "publisher.db")
+    archive.initialize(RUN)
+    if case != "empty":
+        write_activity(archive, RUN, [
+            ("intent_scheduled", "first" if seq <= 10 else "second", "")
+            for seq in range(1, 13)
+        ])
+    publish_activity(archive, RUN, {"run_id": RUN})
+    archive.backup(output)
+    replacement = tmp_path / "replacement.db"
+    if case == "replace":
+        copy2(output, replacement)
+    before = snapshot(root)
+    cursors = []
+
+    class PagedArchive(RunManager):
+        def get_snapshot(self, run_id):
+            snap = super().get_snapshot(run_id)
+            if case == "changed-last" and cursors:
+                return replace(snap, last_event_seq=13)
+            return snap
+
+        def get_events(self, run_id, *, after_seq=0, limit=None, intent_id=None):
+            cursors.append(after_seq)
+            page = super().get_events(run_id, after_seq=after_seq, limit=10, intent_id=intent_id)
+            if case == "short":
+                if after_seq == 10:
+                    return replace(page, events=(), next_cursor=10, has_more=False)
+                return replace(page, has_more=False)
+            if case == "empty-more" and len(cursors) == 1:
+                return replace(page, events=(), next_cursor=0, has_more=True)
+            if after_seq == 10:
+                if case == "replace":
+                    replacement.replace(output)
+                if case in ("duplicate", "reverse"):
+                    stale = replace(page.events[0], seq=10 if case == "duplicate" else 9)
+                    return replace(page, events=(stale, *page.events))
+            return page
+
+    manager = PagedArchive(lambda *_: None, out_dir=root, read_only=True)
+    if case == "filtered":
+        server = LocalRunServer(manager, owns_manager=True)
+        query = "?intent_id=first"
+    else:
+        server = LocalReadOnlyRunServer(manager, port=0)
+        query = "?after_seq=12" if case == "resume" else ""
+    with server, httpx.Client(base_url=server.url, trust_env=False, timeout=3) as client:
+        response = client.get(f"/runs/{RUN}/events/stream{query}")
+    assert response.status_code == 200
+    assert "HTTP/1." not in response.text and "stream_timeout" not in response.text
+    assert snapshot(root) == before
+    frames = [
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+    ]
+    expected = {"complete": 12, "resume": 12, "empty": 0, "filtered": 10}
+    if case in expected:
+        last = expected[case]
+        assert response.text.count("event: stream_end") == 1
+        assert frames[-1]["last_seq"] == last
+        start = 12 if case == "resume" else 0
+        assert [row["seq"] for row in frames[:-1]] == list(range(start + 1, last + 1))
+    else:
+        assert "stream_end" not in response.text
+        if case == "empty-more":
+            assert cursors == [0]
+        elif case != "changed-last":
+            assert [row["seq"] for row in frames] == list(range(1, 11))
 
 
 @pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
