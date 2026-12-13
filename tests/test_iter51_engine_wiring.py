@@ -1189,3 +1189,46 @@ def test_h26_replan_keeps_the_proposal_review_on_the_single_intent() -> None:
     assert result.state.decisions[1].proposal_reviews[0]["intent_ids"] == ("b1",)
     assert engine.core_compat_state.proposals.status("P1") == "adopted"
     assert engine.core_compat_state.proposals.bound_intents("P1") == ("b1",)
+
+
+# ============================================================================ review round 3
+
+
+@pytest.mark.parametrize("spec", [CORE, ObjectiveSpec("o")], ids=["core_compat", "default"])
+@pytest.mark.parametrize("lineage", [False, True], ids=["legacy", "lineage"])
+def test_permission_intents_map_keys_are_never_echoed(spec, lineage) -> None:
+    """R3 P1: a decimal key under permission_intents ("9137": [] fails minItems) is written as
+    `<key>` in the schema error path; a canonical request position (< 20) is still shown."""
+    from jsonschema import Draft202012Validator
+
+    from base_harness.planner.iterative import (
+        _lineage_schema_error_messages,
+        _schema_error_message,
+    )
+
+    schema = decision_schema(_registry(), LoopLimits(), None)
+    data = {"action": "continue", "summary": "go", "intents": [],
+            "permission_intents": {"9137": [], "1": []}}
+    errors = list(Draft202012Validator(schema).iter_errors(data))
+    messages = (_lineage_schema_error_messages(errors) if lineage
+                else [_schema_error_message(e) for e in errors])
+    text = "\n".join(messages)
+    assert errors and "9137" not in text
+    assert "invalid decision at permission_intents.<key>: min_items" in messages
+    assert "invalid decision at permission_intents.1: min_items" in messages
+    # Through a real planner run: neither the MODEL_ERROR event nor the retry prompt has it.
+    body = json.dumps(data)
+    events: list[Any] = []
+    model = ScriptedClient([_text(body), _decision_json("complete")])
+    planner = Planner(model, _registry(), snapshot=load_snapshot())
+    engine = ExplorationEngine(planner, ProposingWorker({}), assurance_policy=AssurancePolicy())
+    result = engine.run(ObjectiveSpec(
+        "Assess the target", scope=ScopeSpec(allowed_hosts=(HOST,), target_urls=(TARGET + "/",)),
+        constraints=RunConstraints(max_rounds=2, max_run_seconds=None),
+        core_compat=spec.core_compat,
+    ), on_event=events.append)
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED, result.error
+    errors_seen = [e for e in events if e.event == "model_error"]
+    assert errors_seen
+    assert "9137" not in json.dumps([to_jsonable(e) for e in events], default=str)
+    assert "9137" not in model.calls[1][0][-1].content

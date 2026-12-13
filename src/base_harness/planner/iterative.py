@@ -435,11 +435,42 @@ def _requirement_schema_path(path: Sequence[Any]) -> str | None:
     return None
 
 
+# `permission_intents` keys name a permission request by position; the schema allows at most
+# this many requests, so only a canonical index below it is a host position (Iter51 round 3).
+_MAX_PERMISSION_KEY = 20
+
+
+def _permission_key(key: Any) -> str:
+    """A `permission_intents` key as an error may show it: a canonical request position
+    (`0`..`19`) as is, anything else (larger decimals included) as `<key>`, never echoed."""
+    if (
+        isinstance(key, str) and _CANONICAL_INDEX.fullmatch(key)
+        and int(key) < _MAX_PERMISSION_KEY
+    ):
+        return key
+    return "<key>"
+
+
+def _permission_schema_path(path: Sequence[Any]) -> str | None:
+    """The rebuilt path of any schema error at or inside `permission_intents`, or None
+    elsewhere. Its message (which can quote keys or the whole mapping) is never used."""
+    parts = list(path)
+    if not parts or parts[0] != "permission_intents":
+        return None
+    rebuilt = ["permission_intents"]
+    if len(parts) >= 2:
+        rebuilt.append(_permission_key(parts[1]))
+    rebuilt.extend(str(p) if type(p) is int else "*" for p in parts[2:4])
+    return ".".join(rebuilt)
+
+
 def _schema_error_message(error: Any) -> str:
     if error.validator == "required" and "then" in error.absolute_schema_path \
             and "'proposed_outcome'" in error.message:
         return _MISSING_TERMINAL_OUTCOME
     requirement_path = _requirement_schema_path(error.absolute_path)
+    if requirement_path is None:
+        requirement_path = _permission_schema_path(error.absolute_path)
     if requirement_path is not None:
         # Position and validator keyword only (Iter49 review): no model-supplied value.
         keyword = _LINEAGE_SCHEMA_KEYWORDS.get(error.validator, "other")
@@ -465,6 +496,7 @@ _LINEAGE_SCHEMA_KEYWORDS = {
     "uniqueItems": "unique_items",
     "maxLength": "max_length",
     "minLength": "min_length",
+    "maxProperties": "max_properties",
 }
 
 
@@ -487,12 +519,7 @@ def _lineage_id_path(path: Sequence[Any]) -> str | None:
             return f"intents.{parts[1]}.{parts[2]}.{parts[3]}"
         return None
     if len(parts) in (2, 3) and parts[0] == "permission_intents":
-        key = parts[1]
-        rebuilt = (
-            str(int(key))
-            if isinstance(key, str) and _CANONICAL_INDEX.fullmatch(key)
-            else "*"
-        )
+        rebuilt = _permission_key(parts[1])
         if len(parts) == 2:
             return f"permission_intents.{rebuilt}"
         if type(parts[2]) is int:
