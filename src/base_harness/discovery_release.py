@@ -219,6 +219,12 @@ def withheld_ids(state: ExplorationState) -> frozenset[str]:
     return frozenset(r.discovery_id for r in unreleased_records(state))
 
 
+def withholding(state: ExplorationState) -> Callable[[str], bool]:
+    """Rule D's match for the planner request built from `state` (its decoded forms too)."""
+    terms = needles(unreleased_records(state))
+    return lambda text: _matches(text, terms)
+
+
 def withheld_count(state: ExplorationState) -> int:
     """Recorded IDs the planner payload does not show (`discovery_withheld_count`)."""
     return len(withheld_ids(state))

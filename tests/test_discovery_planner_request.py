@@ -209,8 +209,17 @@ def test_c10_a_suspension_that_ends_sends_one_snapshot_then_continues(client):
     assert not _is_snapshot(fourth)
 
 
-def test_c10_a_stamp_of_the_counter_alone_would_continue_the_never_released_case(monkeypatch):
-    """Mutation check: with `scrubbed` dropped from the stamp the raw summary is re-sent."""
+@pytest.mark.parametrize("bug29_layers", [False, True], ids=["stamp only", "all layers"])
+def test_c10_a_stamp_of_the_counter_alone_would_continue_the_never_released_case(
+    monkeypatch, bug29_layers,
+):
+    """Mutation check: with `scrubbed` dropped from the stamp the raw summary is re-sent.
+
+    Since BUG-29 two more checks of `round_session` guard the same case on their own: the
+    withheld record IDs must equal the base's, and replayed model text is checked against
+    rule D's needles. With only the stamp mutated the request is still a snapshot; with
+    those disabled as well the raw summary is re-sent, so each layer is shown to matter.
+    """
     from base_harness.planner import planning
 
     states, first_summary, needle = _cases()["never_released"]
@@ -220,6 +229,12 @@ def test_c10_a_stamp_of_the_counter_alone_would_continue_the_never_released_case
             state.discovery_release.withdrawals if state.discovery_release else 0, frozenset()
         ),
     )
+    if bug29_layers:
+        monkeypatch.setattr(planning, "withheld_ids", lambda state: frozenset())
+        monkeypatch.setattr(planning, "withholding", lambda state: lambda text: False)
     model = Releasing([_decision(1, first_summary), _decision(2, "next")])
     _drive(model, states)
-    assert needle in _contents(model.calls[1])
+    if bug29_layers:
+        assert needle in _contents(model.calls[1])
+    else:
+        assert _is_snapshot(model.calls[1]) and needle not in _contents(model.calls[1])

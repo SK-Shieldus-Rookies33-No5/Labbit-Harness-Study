@@ -30,15 +30,19 @@ makes the next round a snapshot again:
   treated as revoked guidance (a brief added this round is sent after the update);
 * too many or too large updates, a conversation near the input budget.
 
-Rule R (`release_stamp`) has one narrower path for a transcript-replay client (BUG-29): when
-the stamps differ only because the decision of the round being extended now matches rule D,
-with the same withdrawals and the same records withheld (`withheld`) as its base, that
-decision is the one message of the conversation that carries the text. It was never part of
-a state message (a state lists earlier rounds' decisions only), so the round is continued
+A round is continued only with the records rule D withholds (`withheld`) of its base: other
+needles were never checked against what the conversation carries. Model text the round
+would replay is checked against those needles (`withholds`, rule D's own match, decoded
+forms included). Rule R (`release_stamp`) has one narrower path for a transcript-replay
+client (BUG-29): when the stamps differ only because the decision of the round being
+extended now matches rule D, with the same withdrawals, that decision was never part of a
+state message (a state lists earlier rounds' decisions only). The round is then continued
 with the base round's own exchange (rejected attempts, corrections, reply) replaced by its
-accepted reply with `summary` and `stop_reason` reading `[withheld]`, as the state shows it.
-A reply that is not a JSON object, or that repeats either text elsewhere, is a snapshot.
-A resuming client keeps the reply as written in its session, so it always takes a snapshot.
+accepted reply with `summary` and `stop_reason` reading `[withheld]`, as the state shows it,
+and every other string of it that rule D matches reading `[withheld]` too. The same collapse
+applies when the stamp is unchanged but a message of the exchange matches. A reply that is
+not a JSON object, earlier model text that matches, or a resuming client (its session keeps
+the reply as written) makes the round a snapshot.
 
 Each run has its own conversation and its own `prompt_cache_key`, so two runs that share a
 planner never share a client session. When a run starts again from a snapshot, the sessions
@@ -229,6 +233,7 @@ class RoundTurn:
         self._instructions: tuple[Message, ...] = ()
         self._release_stamp: tuple[int, frozenset[int]] = (0, frozenset())
         self._withheld: frozenset[str] = frozenset()
+        self._withholds: Callable[[str], bool] = _withholds_nothing
         self._opening = 0  # messages sent before this round's replies and corrections
         self._carried = 0  # messages of a continued round carried over unchanged
 
@@ -268,6 +273,7 @@ class RoundTurn:
         instructions: Sequence[Message] = (),
         release_stamp: tuple[int, frozenset[int]] = (0, frozenset()),
         withheld: Iterable[str] = (),
+        withholds: Callable[[str], bool] | None = None,
     ) -> list[Message]:
         """The messages this round sends first: `snapshot` itself, or a continued list.
 
@@ -286,11 +292,14 @@ class RoundTurn:
         withdrawn record or a summary rule D now withholds is sent again. `withheld` are the
         IDs of the records rule D withholds from this request; with the same IDs as the
         base, a replay client may continue a round whose stamp differs only by the base
-        round's own decision (module docstring, BUG-29).
+        round's own decision (module docstring, BUG-29); with other IDs the round is a
+        snapshot. `withholds(text)` is rule D's match against this request's needles: model
+        text the round would replay is checked with it (`_replayed`).
         """
         self._instructions = tuple(instructions)
         self._release_stamp = (int(release_stamp[0]), frozenset(release_stamp[1]))
         self._withheld = frozenset(withheld)
+        self._withholds = withholds or _withholds_nothing
         whole = [*snapshot, *self._instructions] if self._instructions else snapshot
         self.messages = whole
         self._opening = len(whole)
@@ -338,14 +347,15 @@ class RoundTurn:
             or base.delta_rounds >= self._session.max_delta_rounds
             or not model_holds_session(self._session._model, run.cache_key)
             or _brief_keys(base.instructions) - _brief_keys(self._instructions)
+            # A record newly withheld (or released) changes rule D's needles: text the
+            # conversation carries was never checked against them (BUG-29 review).
+            or base.withheld != self._withheld
         ):
             return None
-        transcript, carried = base.transcript, len(base.transcript)
-        if base.release_stamp != self._release_stamp:
-            transcript = self._withheld_transcript(base)
-            if transcript is None:
-                return None  # rule R: the earlier conversation is not sent again
-            carried = base.opening
+        replayed = self._replayed(base)
+        if replayed is None:
+            return None  # rule R / rule D: the earlier conversation is not sent again
+        transcript, carried = replayed
         changes = _state_changes(base, state)
         if changes is None or len(_json(changes)) > MAX_DELTA_SHARE * len(state):
             return None
@@ -367,29 +377,50 @@ class RoundTurn:
         self._delta_rounds = base.delta_rounds + 1
         return continued
 
-    def _withheld_transcript(self, base: _Base) -> tuple[Message, ...] | None:
-        """`base.transcript` with its own round's decision text withheld, or None (snapshot).
+    def _replayed(self, base: _Base) -> tuple[tuple[Message, ...], int] | None:
+        """The transcript this round replays and how many of its messages are carried over
+        unchanged, or None when the round must be a snapshot.
 
-        Only for a replay client, and only when the stamps differ by nothing but the base
-        round's decision starting to match rule D while the same records stay withheld:
-        every other message of the transcript was sent under the same release state.
+        Rule D's needles are the base's (same `withheld`). Model text before the base round
+        was checked against them when it was first replayed, and is checked again here. The
+        base round's own exchange (drafts, corrections, reply) is replayed as written only
+        when the stamp is the base's and no message of it matches. Otherwise a replay client
+        gets the exchange collapsed to the accepted reply with every matching string, and,
+        when the stamp differs by the base round's decision (rule R), its `summary` and
+        `stop_reason`, reading `[withheld]`; any other stamp change, a resuming client or a
+        reply that cannot be rewritten is a snapshot.
         """
-        withdrawals, scrubbed = self._release_stamp
-        base_withdrawals, base_scrubbed = base.release_stamp
+        withholds = self._withholds
+        head = base.transcript[:base.opening]
+        exchange = base.transcript[base.opening:]
+        if any(m.role == "assistant" and _carries(m.content, withholds) for m in head):
+            return None
+        collapse = base.release_stamp != self._release_stamp
+        if collapse and not self._only_base_decision_scrubbed(base):
+            return None
+        if not collapse and not any(_carries(m.content, withholds) for m in exchange):
+            return base.transcript, len(base.transcript)
         if (
             not self._session.replays
-            or withdrawals != base_withdrawals
-            or base.withheld != self._withheld
-            or base.round_index in base_scrubbed
-            or scrubbed != base_scrubbed | {base.round_index}
-            or not 0 < base.opening < len(base.transcript)
-            or base.transcript[-1].role != "assistant"
+            or not head
+            or not exchange
+            or exchange[-1].role != "assistant"
         ):
             return None
-        reply = _withheld_reply(base.transcript[-1].content)
+        reply = _withheld_reply(exchange[-1].content, withholds, decision_text=collapse)
         if reply is None:
             return None
-        return (*base.transcript[:base.opening], Message("assistant", reply))
+        return (*head, Message("assistant", reply)), len(head)
+
+    def _only_base_decision_scrubbed(self, base: _Base) -> bool:
+        """Whether the stamps differ only by the base round's decision now matching rule D."""
+        withdrawals, scrubbed = self._release_stamp
+        base_withdrawals, base_scrubbed = base.release_stamp
+        return (
+            withdrawals == base_withdrawals
+            and base.round_index not in base_scrubbed
+            and scrubbed == base_scrubbed | {base.round_index}
+        )
 
     def rebase(self) -> bool:
         """Replace a continued round's earlier rounds by its snapshot, in place.
@@ -439,28 +470,56 @@ def _chars(messages: Sequence[Message]) -> int:
     return sum(len(message.content) for message in messages)
 
 
-def _withheld_reply(content: str) -> str | None:
-    """A decision reply with its `summary` and `stop_reason` withheld, or None.
+def _withholds_nothing(_text: str) -> bool:
+    return False
 
-    None when the reply is not a JSON object with a string `summary`, or when another string
-    of it still contains either withheld text (a quote rule D would not see).
-    """
+
+def _parsed(content: str) -> object:
     try:
-        decision = json.loads(content)
+        return json.loads(content)
     except ValueError:
         return None
+
+
+def _carries(content: str, withholds: Callable[[str], bool]) -> bool:
+    """Whether a message, or any string of it read as JSON, matches rule D."""
+    return withholds(content) or any(withholds(text) for text in _strings(_parsed(content)))
+
+
+def _withheld_reply(
+    content: str, withholds: Callable[[str], bool], *, decision_text: bool
+) -> str | None:
+    """A decision reply with every string rule D matches reading `[withheld]`, or None.
+
+    `decision_text`: `summary` and `stop_reason` read `[withheld]` whatever they hold (the
+    decision is in rule R's `scrubbed`). None when the reply is not a JSON object with a
+    string `summary`, when a key matches, or when the result still matches.
+    """
+    decision = _parsed(content)
     if not isinstance(decision, dict) or not isinstance(decision.get("summary"), str):
         return None
-    texts = [
-        decision[key] for key in _WITHHELD_KEYS
-        if isinstance(decision.get(key), str) and decision[key]
-    ]
-    for key in _WITHHELD_KEYS:
-        if isinstance(decision.get(key), str) and decision[key]:
-            decision[key] = WITHHELD_TEXT
-    if any(text in value for value in _strings(decision) for text in texts):
+    if decision_text:
+        for key in _WITHHELD_KEYS:
+            if isinstance(decision.get(key), str) and decision[key]:
+                decision[key] = WITHHELD_TEXT
+    try:
+        reply = _json(_scrub(decision, withholds))
+    except ValueError:
         return None
-    return _json(decision)
+    return None if _carries(reply, withholds) else reply
+
+
+def _scrub(value: object, withholds: Callable[[str], bool]) -> object:
+    """`value` with each string rule D matches replaced; ValueError when a key matches."""
+    if isinstance(value, str):
+        return WITHHELD_TEXT if withholds(value) else value
+    if isinstance(value, dict):
+        if any(withholds(key) for key in value):
+            raise ValueError("a key matches rule D")
+        return {key: _scrub(item, withholds) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub(item, withholds) for item in value]
+    return value
 
 
 def _strings(value: object) -> Iterator[str]:

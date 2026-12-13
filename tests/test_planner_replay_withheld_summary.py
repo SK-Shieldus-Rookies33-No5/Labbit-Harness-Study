@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from urllib.parse import quote
 
 import pytest
 from discovery_release_support import record
@@ -131,15 +132,65 @@ def test_a_newly_withheld_record_still_resets_the_conversation():
     assert all(MARKER not in _contents(call) for call in model.calls)
 
 
-def test_a_reply_that_repeats_its_summary_elsewhere_is_a_snapshot():
-    """The withheld text would survive in another field of the reply: no replay."""
-    summary = f"follow up {MARKER}"
-    echoing = _decision_json("continue", summary, [_intent_dict("i1", task=summary)])
-    model = ReplayModel([echoing, _quoting(2)], rounds=ROUNDS)
+def _assistant_text(call) -> str:
+    return "\n".join(m.content for m in call.messages if m.role == "assistant")
+
+
+@pytest.mark.parametrize("summary_quotes", [True, False], ids=["rule R", "stamp equal"])
+def test_a_withheld_route_nested_in_an_intent_is_withheld_literal_and_encoded(summary_quotes):
+    """Review P1 1: rule D's needles, not the summary text, decide what the reply keeps."""
+    encoded = quote(MARKER, safe="")
+    summary = f"follow up {MARKER}" if summary_quotes else "follow up the route"
+    nested = _decision_json("continue", summary, [
+        _intent_dict("n1", task=f"GET {MARKER} once", max_steps=1),
+        _intent_dict("n2", intent=f"Explore {encoded}", max_steps=1),
+    ])
+    model = ReplayModel([nested, _quoting(2)], rounds=ROUNDS)
     events = Events()
     _drive(model, _suspended(2), events)
-    assert [s["mode"] for s in events.shapes()] == [SHAPE_SNAPSHOT, SHAPE_SNAPSHOT]
-    assert summary not in _contents(model.calls[1])
+    second = model.calls[1]
+    assert [s["mode"] for s in events.shapes()] == [SHAPE_SNAPSHOT, SHAPE_DELTA]
+    replayed = json.loads(next(m.content for m in second.messages if m.role == "assistant"))
+    assert replayed["intents"][0]["task"] == "[withheld]"
+    assert replayed["intents"][1]["intent"] == "[withheld]"
+    assert replayed["summary"] == ("[withheld]" if summary_quotes else summary)
+    assert MARKER not in _assistant_text(second) and encoded not in _assistant_text(second)
+
+
+def test_a_rejected_draft_of_an_older_round_is_never_carried_into_a_later_collapse():
+    """Review P1 2: a draft quoting the route is dropped when its own round is replayed."""
+    draft = f"draft {MARKER}"
+    rejected = _text(json.dumps({"action": "bogus", "summary": draft}))
+    model = ReplayModel(
+        [rejected, _decision(1, "clean"), _quoting(2), _quoting(3)], rounds=ROUNDS,
+    )
+    events = Events()
+    _drive(model, _suspended(3), events)
+    assert [s["mode"] for s in events.shapes()] == [
+        SHAPE_SNAPSHOT, SHAPE_SNAPSHOT, SHAPE_DELTA, SHAPE_DELTA,
+    ]
+    for call in model.calls[2:]:  # the requests of later rounds
+        assert draft not in _contents(call)
+        assert MARKER not in _assistant_text(call)
+    assert _assistant_summaries(model.calls[-1]) == ["clean", "[withheld]"]
+
+
+def test_a_newly_withheld_note_with_an_equal_stamp_resets_the_conversation():
+    """Review P1 3: other withheld IDs, same stamp: the replayed reply is not trusted."""
+    note = "MRK-note-bug29"
+    noted = record("https://t.test/noted-bug29", note=note)
+    # Round 1's reply names the note in an intent but not in its summary: the stamp stays.
+    reply = _decision_json(
+        "continue", "plain", [_intent_dict("i1", task=f"use {note}", max_steps=1)],
+    )
+    states = _suspended(1) + _suspended(1, record(MARKER), noted)
+    for client in ("replay", "resuming"):
+        model = (ReplayModel([reply, _decision(2, "two")], rounds=ROUNDS)
+                 if client == "replay" else Releasing([reply, _decision(2, "two")]))
+        _drive(model, states)
+        second = model.calls[1]
+        assert [m.role for m in second.messages] == ["system", "user"], client
+        assert note not in _assistant_text(second)
 
 
 def test_a_summary_that_does_not_match_keeps_the_reply_as_written():
