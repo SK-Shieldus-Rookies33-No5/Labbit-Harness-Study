@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import partial
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -434,6 +434,37 @@ def _enabled_submit(
                 raise BrowserLoginError("login_submit", "element is disabled") from exc
     submit, _ = _validated_submit(page, args)
     return submit
+
+
+# Valueless Set-Cookie attribute flags that older ``http.cookies`` releases do
+# not know (Python 3.12 rejects the whole header on ``Partitioned``).  They
+# carry no value, so dropping them cannot hide a secret.
+_VALUELESS_SET_COOKIE_FLAGS = frozenset({"partitioned"})
+
+
+def _parse_set_cookie(raw: str) -> SimpleCookie:
+    """Parse a Set-Cookie value; empty result means unparseable.
+
+    The raw header is tried first.  Only if that yields nothing is a copy
+    retried with known valueless flags removed from each line's attribute
+    segments (never the leading ``name=value`` pair).
+    """
+    parsed = SimpleCookie()
+    parsed.load(raw)
+    if parsed:
+        return parsed
+    lines = []
+    for line in raw.splitlines():
+        head, *attrs = line.split(";")
+        kept = [
+            attr for attr in attrs
+            if attr.strip().lower() not in _VALUELESS_SET_COOKIE_FLAGS
+        ]
+        lines.append(";".join([head, *kept]))
+    normalized = "\n".join(lines)
+    if normalized != raw:
+        parsed.load(normalized)
+    return parsed
 
 
 def _origin(url: str) -> str:
@@ -1296,21 +1327,31 @@ def browser_login_tool(
         def observe_cookie_header(raw: str | None) -> None:
             if transaction_store is None:
                 return
+            # Coverage contract: an unreadable header (None / non-str) or a
+            # non-blank header SimpleCookie cannot parse may hide a secret, so
+            # it fails closed.  A blank header or parsed morsels whose values
+            # are all empty (cookie deletion such as ``sid=; Max-Age=0``)
+            # carry nothing to redact and must not poison run coverage.
             try:
-                parsed = SimpleCookie()
-                if raw is None:
+                if not isinstance(raw, str):
                     raise ValueError("cookie header unavailable")
-                parsed.load(raw)
+                if not raw.strip():
+                    return
+                parsed = _parse_set_cookie(raw)
+                if not parsed:
+                    raise ValueError("cookie header could not be parsed")
                 values = tuple(
                     value
                     for morsel in parsed.values()
                     for value in (morsel.value, morsel.coded_value)
                     if value
                 )
-                if not values:
-                    raise ValueError("cookie header could not be parsed")
-                transaction_store.register_run_secrets(context.run_id, *values)
-            except (TypeError, ValueError, RecursionError, UnicodeError):
+                if values:
+                    transaction_store.register_run_secrets(context.run_id, *values)
+            except (
+                CookieError, TypeError, ValueError, AttributeError,
+                RecursionError, UnicodeError,
+            ):
                 transaction_store.mark_run_secret_coverage_incomplete(context.run_id)
         try:
             if transaction_store is not None:
