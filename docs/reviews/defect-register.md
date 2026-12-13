@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-13 23:45 KST (UTC+09:00)
+수정 일시: 2026-12-13 23:50 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -576,6 +576,12 @@ Linux, Python 3.12.14, pytest 9.2.0에서 `0acb0156`의 두 본문을 실제 `ht
 - **검증.** Python 3.12.14에서 `.venv/bin/python -m pytest -q tests/test_run_notes.py tests/test_worker_profiles.py tests/test_iter52_compact_schema.py tests/test_pi_compaction.py` 241개, `tests/test_ui_node_trace.py tests/test_enh06_checkpoint_contract.py` 43개가 통과했다. 변경 Python 파일의 `ruff check`와 `git diff --check`는 통과했다. 저장소 전체 `ruff check`에는 변경 파일 밖의 진단 209개가 남았다.
 - **기본값 대조.** 동일한 스크립트 모델·UUID·시각으로 세 문맥 모드의 두 라운드를 실행했다. 선언하지 않은 도구 이름으로 호출하는 사례도 포함했다. 기준 리비전, 새 리비전의 기본값, 명시적 `false` 사이에서 설정·호환 문서, 모델 요청, 워커 로그, 노드 트레이스, 결과·보고서를 포함한 SQLite 논리 덤프 등 32개 산출물의 바이트를 대조했다.
 - **범위.** 운영 재개 시 비밀 색인이 불완전하다고 표시되므로 해당 메모는 복원에서 제외된다. 정상 자료의 왕복은 별도 SQLite 사본과 판정 가능한 비밀 색인으로 검증했다. 실제 제공자와 별도의 Claude 설계·구현 검토는 이번 작업 범위에서 수행하지 않았다.
+
+### 12월 13일 — Iter57b 워커 종료 후 반사 입력 판정과 비밀 보존
+
+`5ecaa3a`에서 트레이스 표식이 있는 요청은 종료 요약에 본문·URL 전체를 남겼다. 또한 실행 중인 워커의 프록시 전용 행, 마스킹된 캡처, URL 누락을 근거로 트레이스 노출을 확정할 수 있었다. 전체 행 수를 읽은 뒤 다른 워커가 한 행을 기록하면 기존 미상 워커의 행과 집계가 상쇄되는 경우도 SQLite로 재현했다.
+
+워커 종료 시 저장소는 출처와 트레이스 후보의 키 기반 지문을 남긴다. 검증기는 같은 출처의 지문으로 반사를 판별하고, 저장소는 하나의 SQLite 시퀀스에서 영구 행과 원본 캡처를 대조한다. Python 3.12.14에서 `.venv/bin/python -m pytest tests/test_passive_http_verify.py` 178건과 `tests/test_cross_worker_traffic.py tests/test_run_secret_coverage.py tests/test_run_secret_coverage_rule.py` 45건이 통과했다. 새 사례를 원래 코드에 실행한 선택 검증은 15건 실패·3건 통과였다. 변경 Python 파일의 Ruff 검사는 통과했다. 저장소 전체 Ruff에는 변경 파일 밖에 기존 진단 209개가 남았다. 검증에는 MockTransport와 실제 SQLite를 사용했다. 실대상 실행 및 별도 Claude 설계·구현 검토는 수행하지 않았다.
 
 ## 5. 감사 저장소와 내보내기: 읽지 못한 자료를 ‘없음’으로 보고하지 않는다
 

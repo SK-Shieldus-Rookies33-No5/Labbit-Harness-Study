@@ -1,4 +1,5 @@
 # RFC: Coverage Unlock Track (ENH-08 / ENH-09 / ENH-10) — Revision 2
+수정 일시: 2026-12-13 23:48 KST (UTC+09:00)
 
 - Date: 2026-12-12 KST · Base: `07bbae3` (`ctype-lab/coverage-unlock-design`) · Status: DESIGN DRAFT, Revision 2 (no code changed; design re-review pending)
 - Inputs: coordinator brief (runs `73611f85`, `1128a4a2`), `docs/engineering/known-issues.md` ENH-08/09/10, source read at the base commit, the Rev 1 design review (verdict DESIGN BLOCK, five P1).
@@ -259,6 +260,8 @@ Match rules for the content rows (close B4)
 - M1 Whole token, never substring. In a JSON body the secret must equal a complete scalar (a string, or an integer by its decimal text). In any other body it must not be preceded or followed by a letter or digit.
 - M2 Short secrets. A secret shorter than 8 characters or made only of digits (every PIN) is a FAIL only as a JSON scalar **under a credential-named key** (the W4 set: password, passwd, pwd, pin, otp, passcode, secret). A whole-token hit anywhere else is REVIEW `SHORT_SECRET_AMBIGUOUS`; a number that merely contains the PIN is no hit at all.
 - M3 Run input is not a witness. If the matched text (the secret or the trace text) occurs in the URL, query or body of any request this run stored for the same origin, the result is REVIEW `REFLECTED_RUN_INPUT`. The host scans raw stored requests of every worker of the run. One exemption, for the credential row only: an occurrence as the value of a credential-named field of a request body (how a login submits it) does not count, since echoing a submitted password back is the finding itself.
+- M3 completeness, per origin (Iter57b). When a bound worker finishes, `TransactionStore.discard` retains a keyed fingerprint of each request's canonical origin, its capture completeness, and keyed fingerprints of possible whitespace-normalized stack-trace witnesses. This includes decoded URL, JSON and form values. The verifier can recognize a reflected trace after teardown. A finished same-origin request still leaves credential coverage incomplete.
+- `run_input_history` reconciles live and retired inputs against non-reference SQLite rows at one sequence number. A proxy-only or sanitized request leaves its own origin incomplete. An unbound-before-discard worker, a missing origin, or an unaccounted durable row leaves every origin incomplete. For an otherwise unexplained disclosure witness the result in either case is REVIEW `RUN_INPUT_UNAVAILABLE`.
 - M4 Cookie rows parse with the exported `contracts.py` cookie grader, which keeps its non-empty-value guard (F10); `is_session_like_set_cookie` only selects candidate names (F15).
 
 Notes

@@ -35,7 +35,7 @@ from base_harness.tools.builtin.common.auth_handoff import (
     ensure_account_context,
 )
 from base_harness.tools.builtin.oracle.adapter import artifact_directory
-from base_harness.tools.transactions import TransactionStore
+from base_harness.tools.transactions import RunInputHistory, TransactionStore
 from base_harness.types import (
     CompactionPolicy,
     EvidenceRef,
@@ -47,7 +47,15 @@ from base_harness.types import (
 )
 from base_harness.worker_profiles import PASSIVE_HTTP_CHECKS, PASSIVE_HTTP_VERIFY_TOOL
 
-from .checks import HEADER_CHECKS, Grade, PassiveReason, RunInputs, grade
+from .checks import (
+    HEADER_CHECKS,
+    Grade,
+    PassiveReason,
+    RetiredInput,
+    RunInputs,
+    grade,
+    retired_input,
+)
 
 MANIFEST_SCHEMA = "base-harness-passive-http-1"
 READ_SUFFIX = ".read"
@@ -198,7 +206,7 @@ def _plain_url(value: Any) -> str | None:
 
 def _in_worker_scope(store: TransactionStore, worker_run_id: str, url: str) -> bool:
     """The worker's bound objective scope check (`TransactionStore.bind_worker`) for `url`;
-    True when none is bound. Read from the store's private map, as `run_requests` reads."""
+    True when none is bound. Read from the store's private map (it has no public reader)."""
     lock = getattr(store, "_lock", None)
     scopes = getattr(store, "_worker_scopes", None)
     if lock is None or not isinstance(scopes, dict):
@@ -214,72 +222,67 @@ def _in_worker_scope(store: TransactionStore, worker_run_id: str, url: str) -> b
     return allowed is True
 
 
-def _history_complete(
-    store: TransactionStore, parent: str, workers: set[str], resident: set[str],
-    first_worker: str, multiple: bool,
-) -> bool:
-    """Whether the raw requests of `resident` workers are every capture of this run (M3).
+_ORIGIN_KEY = _secrets.token_bytes(32)
 
-    A worker that finished is unbound and its raw records are discarded, but the store still
-    remembers the run's first capturing worker and whether another one captured. If the first
-    is gone, or several workers captured and the durable sink holds rows of a worker that is
-    no longer bound, the run's input history is incomplete. With several capturing workers and
-    no sink that can count rows, completeness cannot be shown, so the answer is False."""
-    if first_worker and first_worker not in resident:
-        return False
-    if not multiple:
-        return True
-    count = getattr(store.durable_sink, "count", None)
-    if not callable(count):
-        return False
+
+def _origin_token(origin: str) -> str:
+    # Even a canonical hostname may contain a credential in a subdomain.
+    return hashlib.blake2b(origin.encode(), key=_ORIGIN_KEY, digest_size=32).hexdigest()
+
+
+def summarize_retired_request(request: Any, captured: bool) -> tuple[str, RetiredInput]:
+    """The `TransactionStore` retired-input summarizer of this tool (M3): the request's
+    keyed canonical-origin token ("" when unknown, which matches every origin) and its
+    `RetiredInput`. Registered by `passive_http_verify_tool`."""
+    origin = _input_origin(request)
+    if not origin:
+        return "", RetiredInput(False)
+    return _origin_token(origin), retired_input(request, captured=captured)
+
+
+def _input_origin(request: Any) -> str:
+    url = request.get("url") if isinstance(request, Mapping) else None
     try:
-        total = count(run_id=parent)
-        covered = sum(count(run_id=parent, worker_run_id=worker) for worker in workers)
-    except Exception:  # any sink failure only makes the history incomplete (fail closed)
-        return False
-    return type(total) is int and total == covered
+        return canonical_http_origin(url) if isinstance(url, str) else ""
+    except ValueError:
+        return ""
 
 
-def run_requests(store: TransactionStore, worker_run_id: str, origin: str):
+def run_requests(
+    store: TransactionStore, worker_run_id: str, origin: str,
+) -> tuple[list[Mapping[str, Any]], bool, list[RetiredInput]]:
     """Raw requests every worker of this worker's engine run stored for `origin` (M3).
 
-    Returns (requests, complete). The store has no public raw cross-worker reader, so this
-    reads its private maps under its own lock; when they are not there (a store this code
-    does not know) it answers incomplete, and no content row can FAIL. It also answers
-    incomplete when a worker of the run that captured has finished and its raw records were
-    discarded (`_history_complete`): its requests cannot be ruled out as the source."""
-    lock = getattr(store, "_lock", None)
-    runs = getattr(store, "_runs", None)
-    bindings = getattr(store, "_worker_bindings", None)
-    captures = getattr(store, "_run_capture_workers", None)
-    if (
-        lock is None
-        or not isinstance(runs, dict)
-        or not isinstance(bindings, dict)
-        or not isinstance(captures, dict)
-    ):
-        return [], False
-    with lock:
-        parent = bindings.get(worker_run_id, (worker_run_id, ""))[0]
-        workers = {worker for worker, binding in bindings.items() if binding[0] == parent}
-        workers.update({worker_run_id, parent})
-        resident = {worker for worker in workers if runs.get(worker)}
-        records = [
-            record for worker in workers for record in dict(runs.get(worker, {})).values()
-        ]
-        first_worker, multiple = captures.get(parent, ("", False))
-    complete = _history_complete(store, parent, workers, resident, first_worker, multiple)
+    Returns (requests, complete, retired). `complete` is the run-level answer: False when a
+    capture of the run cannot be attributed to an origin (a store this code does not know, a
+    worker that finished without a summary, durable rows of an unknown worker). `retired` is
+    what `discard` kept of finished workers' requests to `origin` only: a finished worker's
+    requests to another origin never make this origin incomplete."""
+    history_of = getattr(store, "run_input_history", None)
+    if not callable(history_of):
+        return [], False, []
+    history: RunInputHistory = history_of(worker_run_id)
+    complete = (
+        not history.untracked
+        and all(retired.summaries is not None for retired in history.retired.values())
+        and history.sink_accounted
+    )
     requests = []
-    for record in records:
+    for record in history.records:
         request = record.get("request") if isinstance(record, Mapping) else None
-        url = request.get("url") if isinstance(request, Mapping) else None
-        try:
-            same = isinstance(url, str) and canonical_http_origin(url) == origin
-        except ValueError:
-            same = False
-        if same:
+        request_origin = _input_origin(request)
+        if not request_origin:
+            complete = False
+        elif request_origin == origin:
             requests.append(request)
-    return requests, complete
+    origin_token = _origin_token(origin)
+    summaries = (worker.summaries or () for worker in history.retired.values())
+    retired = [
+        item if isinstance(item, RetiredInput) else RetiredInput(False)
+        for group in (history.partial, *summaries)
+        for token, item in group if token in (origin_token, "")
+    ]
+    return requests, complete, retired
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +310,10 @@ def passive_http_verify_tool(
     - `declared_secrets`: original declared passwords and PINs scoped to the supplied URL's
       origin (section 4.2 M2);
     - `artifact_root`: where each call's manifest is written (attestation, F8)."""
+    # M3: a finishing worker's request inputs are summarized before its raw records go.
+    set_summarizer = getattr(store, "set_retired_input_summarizer", None)
+    if callable(set_summarizer):
+        set_summarizer(summarize_retired_request)
     # One probe origin per tool instance (one per run): never resolvable (.invalid).
     probe_origin = f"https://pv-{_secrets.token_hex(6)}.invalid"
 
@@ -414,8 +421,8 @@ def passive_http_verify_tool(
         graded_secrets = declared if check == "credential_value_disclosure" else ()
 
         def inputs() -> RunInputs:
-            requests, complete = run_requests(store, context.run_id, origin)
-            return RunInputs.from_requests(requests, complete=complete)
+            requests, complete, retired = run_requests(store, context.run_id, origin)
+            return RunInputs.from_requests(requests, complete=complete, retired=retired)
 
         graded = grade(
             check, record, url=url, probe_origin=probe_origin, secrets=graded_secrets,
@@ -586,4 +593,5 @@ __all__ = [
     "READ_SUFFIX",
     "passive_http_verify_tool",
     "run_requests",
+    "summarize_retired_request",
 ]
