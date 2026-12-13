@@ -1,0 +1,1 @@
+- prior_intent_refs: only earlier intent_ledger cards with vis `shareable` the intent needs (clean=false allowed). retry_of: the source_intent_id of an answered lineage_unresolved.retry_requests row.

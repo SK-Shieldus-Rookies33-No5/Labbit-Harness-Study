@@ -108,6 +108,7 @@ from base_harness.types import (
     PERMISSION_REQUEST_TOOLS,
     PLANNER_GUIDANCE_METADATA_KEY,
     PLANNER_GUIDANCE_PROFILE,
+    PLANNER_PROMPT_MODE_COMPACT,
     Discovery,
     EventType,
     ExplorationState,
@@ -899,12 +900,24 @@ def _add_core_compat_payload(
 
 
 def _requirements_schema_argument(spec: ObjectiveSpec) -> dict[str, Any]:
-    """The opt-in `decision_schema` keywords of `spec`: Iter49 requirements and Iter51
-    core_compat. A run with neither gets none, so its schema is unchanged."""
+    """The opt-in `decision_schema` keywords of `spec`: Iter49 requirements, Iter51
+    core_compat and the Iter52 `compact_schema` requirement enum (`U1..Un`, run-fixed). A run
+    with none of them gets none, so its schema is unchanged. Shared by the prompt and the
+    validator, so both read the same schema."""
+    compact = spec.planner_prompt_mode == PLANNER_PROMPT_MODE_COMPACT
     return {
         **({"requirements": True} if spec.requirements else {}),
         **({"core_compat": True} if spec.core_compat else {}),
+        **(
+            {"requirement_enum": requirement_ids_of(spec)}
+            if compact and spec.requirements else {}
+        ),
     }
+
+
+def requirement_ids_of(spec: ObjectiveSpec) -> tuple[str, ...]:
+    """The run's requirement IDs `U1..Un` in issue order (`base_harness.requirements`)."""
+    return tuple(f"U{index}" for index in range(1, len(spec.requirements) + 1))
 
 
 def run_proposal_ledger(
@@ -1017,6 +1030,7 @@ def decision_schema(
     card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     requirements: bool = False,
     core_compat: bool = False,
+    requirement_enum: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Return the JSON Schema for an iterative PlannerDecision.
 
@@ -1036,7 +1050,15 @@ def decision_schema(
 
     `core_compat=True` (Iter51, `spec.core_compat`) adds the decision's `proposal_reviews`;
     without it the schema is unchanged.
+
+    `requirement_enum` (Iter52 `compact_schema`, with `requirements=True`) narrows every
+    requirement ID item (`requirement_ids` and `requirement_closures[].id`) from the ID pattern
+    to exactly these IDs. Empty keeps the pattern.
     """
+    requirement_id_item: dict[str, Any] = (
+        {"enum": list(requirement_enum)} if requirement_enum
+        else {"type": "string", "pattern": REQUIREMENT_ID_PATTERN}
+    )
     del max_intents
     profile_snapshot = snapshot or load_snapshot()
     lineage = lineage_mode(context_mode)
@@ -1065,7 +1087,7 @@ def decision_schema(
             "minItems": 1,
             "maxItems": MAX_REQUIREMENTS,
             "uniqueItems": True,
-            "items": {"type": "string", "pattern": REQUIREMENT_ID_PATTERN},
+            "items": requirement_id_item,
             "description": _REQUIREMENT_IDS_DESCRIPTION,
         }}
         if requirements
@@ -1081,7 +1103,7 @@ def decision_schema(
                 "additionalProperties": False,
                 "required": ["id", "status", "reports", "reason"],
                 "properties": {
-                    "id": {"type": "string", "pattern": REQUIREMENT_ID_PATTERN},
+                    "id": dict(requirement_id_item),
                     "status": {"enum": list(CLOSURE_STATUSES)},
                     "reports": {
                         "type": "array",
@@ -1569,6 +1591,85 @@ def _without_permission_tools_bullet(system_prompt: str) -> str:
     return "\n".join(lines)
 
 
+# Iter52 `planner_prompt_mode="compact_schema"`: the lean planner system prompt and its
+# run-fixed rule snippets. Each tool rule is selected by the tools a run profile can reach (the
+# profile cards' public tools plus their private tools), never by the round state, so the
+# rendered prompt is byte-identical in every round of the run (prefix cache, cross_round_delta).
+_COMPACT_SYSTEM_PROMPT = "planner/iterative_system_compact.md"
+_COMPACT_TOOL_RULES: tuple[tuple[Callable[[str], bool], str], ...] = (
+    (lambda name: name in ("http_request", "http_send"), "planner/compact/sessions.md"),
+    (
+        lambda name: name in ("browser_login", "xss_browser_cookie_login"),
+        "planner/compact/login.md",
+    ),
+    (lambda name: name == "prepare_e2e_body", "planner/compact/prepare_e2e_body.md"),
+    (lambda name: name == "browser_e2e_discover", "planner/compact/browser_e2e.md"),
+    (lambda name: name == "api_inventory", "planner/compact/api_inventory.md"),
+    (lambda name: name.startswith("api_verify_"), "planner/compact/api_policy.md"),
+)
+
+
+def run_reachable_tool_names(
+    snapshot: CapabilitySnapshot, catalog: ToolCatalog
+) -> frozenset[str]:
+    """Every tool some run profile's worker receives: its public tools in this registry and
+    its private tools. Run-fixed (snapshot and catalog only)."""
+    public = {name for names in profile_tool_names(snapshot, catalog).values() for name in names}
+    private = {name for profile in snapshot.profiles.values() for name in profile.private_tools}
+    return frozenset(public | private)
+
+
+def compact_system_prompt(
+    spec: ObjectiveSpec,
+    catalog: ToolCatalog,
+    snapshot: CapabilitySnapshot,
+    schema: Mapping[str, Any],
+    *,
+    permission_names: Sequence[str],
+    planner_instruction: str,
+    run_guidance: frozenset[str],
+    lineage: bool,
+) -> str:
+    """The Iter52 `compact_schema` planner system prompt (before the run-fixed prefix and
+    planner-tool suffix the caller adds for every mode).
+
+    Built from run-invariant inputs only: the spec's opt-ins (context mode, required_work,
+    requirements, core_compat), the tools the run's profiles reach, the run-fixed domain
+    procedures and the schema. A rule for a tool no profile reaches is left out; the standards
+    reporting and E2E crypto paragraphs of the legacy prompt have no compact counterpart. The
+    schema is serialized without spaces."""
+    reachable = run_reachable_tool_names(snapshot, catalog)
+    rules = [load_prompt("planner/compact/lineage.md")] if lineage else []
+    rules.append(
+        load_prompt(
+            "planner/compact/permissions.md",
+            permission_tools=permission_tools_text(permission_names),
+        )
+        if permission_names else "- " + NO_PERMISSION_TOOLS_TEXT
+    )
+    rules.extend(
+        load_prompt(path) for selects, path in _COMPACT_TOOL_RULES
+        if any(selects(name) for name in sorted(reachable))
+    )
+    if spec.requirements:
+        rules.append(load_prompt("planner/compact/requirements.md"))
+    if spec.core_compat:
+        rules.append(load_prompt("planner/compact/core_compat.md"))
+    suffix = "_lineage" if lineage else ""
+    return load_prompt(
+        _COMPACT_SYSTEM_PROMPT,
+        history=load_prompt(f"planner/compact/history{suffix}.md"),
+        run_rules="".join(rule + "\n" for rule in rules),
+        required_work=(
+            load_prompt(f"planner/compact/required_work{suffix}.md") + "\n"
+            if spec.required_work else ""
+        ),
+        domain_procedures=_domain_procedures_text(run_guidance),
+        planner_instruction=planner_instruction,
+        schema=json.dumps(schema, separators=(",", ":")),
+    )
+
+
 def _has_transformed_e2e(state: ExplorationState) -> bool:
     return any(
         field.verdict == "transformed"
@@ -1675,7 +1776,12 @@ def build_decision_messages(
         if planner_tool_names
         else "planner/iterative_instruction_no_tools.md"
     )
-    system_prompt = load_prompt(
+    compact = spec.planner_prompt_mode == PLANNER_PROMPT_MODE_COMPACT
+    system_prompt = compact_system_prompt(
+        spec, catalog, capability, schema,
+        permission_names=permission_names, planner_instruction=planner_instruction,
+        run_guidance=run_guidance, lineage=lineage is not None,
+    ) if compact else load_prompt(
         prompt("planner/iterative_system.md"),
         permission_tools=permission_tools_text(permission_names),
         planner_instruction=planner_instruction,
@@ -1691,7 +1797,7 @@ def build_decision_messages(
         domain_procedures=_domain_procedures_text(run_guidance),
         schema=json.dumps(schema),
     )
-    if not permission_names:
+    if not permission_names and not compact:
         system_prompt = _without_permission_tools_bullet(system_prompt)
     if snapshot is not None and "general" not in snapshot.profiles:
         selected = ", ".join(sorted(snapshot.profiles))

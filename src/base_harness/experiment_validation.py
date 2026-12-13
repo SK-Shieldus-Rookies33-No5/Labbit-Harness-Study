@@ -92,6 +92,8 @@ from base_harness.types import (
     MAX_RETRY_CAP,
     PLANNER_GUIDANCE_FAMILIES,
     PLANNER_GUIDANCE_PROFILE,
+    PLANNER_PROMPT_MODE_DEFAULT,
+    PLANNER_PROMPT_MODES,
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
@@ -283,6 +285,7 @@ def _validate_experiment(
             "ledger_projection",
             "ledger_fold_threshold_bytes",
             "core_compat",
+            "planner_prompt_mode",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -298,6 +301,10 @@ def _validate_experiment(
         except RequirementError as exc:
             raise r.fail("$.requirements", str(exc)) from None
     ledger_projection, ledger_fold_threshold_bytes, core_compat = _load_ledger_options(r, top)
+    planner_prompt_mode = top.get("planner_prompt_mode", PLANNER_PROMPT_MODE_DEFAULT)
+    if type(planner_prompt_mode) is not str or planner_prompt_mode not in PLANNER_PROMPT_MODES:
+        # Iter52 opt-in: the accepted values only, never the given one.
+        raise r.fail("$.planner_prompt_mode", f"must be one of {list(PLANNER_PROMPT_MODES)}")
     if "scan_profiles" in top:
         # Legacy name written by earlier scan-launch jobs: the same list, read as worker_profiles.
         if "worker_profiles" in top:
@@ -651,6 +658,7 @@ def _validate_experiment(
         ledger_projection=ledger_projection,
         ledger_fold_threshold_bytes=ledger_fold_threshold_bytes,
         core_compat=core_compat,
+        planner_prompt_mode=planner_prompt_mode,
     )
 
 

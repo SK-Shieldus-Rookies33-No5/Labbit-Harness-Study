@@ -1,0 +1,1 @@
+- prepare_e2e_body inspect mode needs no permission request.

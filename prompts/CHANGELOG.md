@@ -7,6 +7,16 @@
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
 
+## 2026-12-13 (Iter52 Track A) 선택형 간결 플래너 프롬프트 `planner_prompt_mode: "compact_schema"`
+
+근거: Orca 작업 `task_8a3ab935534c`. 기존 플래너 system 프롬프트(`iterative_system.md` 13,483바이트, `iterative_system_lineage.md` 14,184바이트)는 실행에 없는 도구의 단락(브라우저 E2E, API 정책 검증, 표준 보고)과 JSON 스키마·코드가 이미 강제하는 규칙을 매 라운드 싣는다. `intent-lineage-core`의 `planner_protocol.md`(1.45KB)·`decision_schema`처럼 짧은 원칙과 구조화된 스키마로 나눴다. 기본값(`default`)은 바이트가 그대로이고, 켠 실행만 새 문장을 읽는다. 스크립트 모델 시험(`tests/test_iter52_compact_schema.py`)으로만 확인했고 실제 제공자 모델이 짧은 프롬프트로 같은 품질의 결정을 내리는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system_compact.md` (신규, 2,078바이트) | 승인된 방어 평가 경계, 신뢰하지 않는 자료와 지시의 구분, 비밀값 금지, `continue`·`complete`·`abort`와 `proposed_outcome`, 한국어 요약과 정확한 식별자, 프로필 선택, 같은 결정 안 중복 작업 금지, 예산·재시도, `depends_on`·`inputs`, `discovery_ids`만 남겼다 | 핵심 결정 원칙만 매 라운드 싣는다 |
+| `prompts/planner/compact/*.md` (신규) | 실행 선택에 따라 붙는 조각: `lineage`(`prior_intent_refs`는 vis `shareable`만, `retry_of`), `permissions`(`permission_requests`·`permission_intents`) 또는 권한 도구 없음 문장, 프로필이 받는 도구가 있을 때만 `sessions`·`login`·`prepare_e2e_body`·`browser_e2e`·`api_inventory`·`api_policy`, `requirements`, `core_compat`(`proposal_reviews`), `required_work`(모드별), `history`(모드별) | 실행에 없는 도구의 단락을 싣지 않고, 선택은 실행 고정 입력으로만 해 system 프롬프트가 라운드마다 같다 |
+| 표준 보고(WSTG·ASVS·ISO) 단락 | 간결 모드에 대응 조각이 없다 | 이 저장소에 등록되는 표준 보고 도구가 없다 |
+
 ## 2026-12-13 (Iter48 BUG-32) 저장형 POST 체인의 쓰기 도구와 `xss_send_planned_post` 구분
 
 근거: 실행 `bank-full-checklist-basalt-qwen4-c1-coverage-0acb0156`과 Orca 작업 `task_fef8f47739ca`. 15라운드 플래너가 `stored_post` 의도에 `xss_send_planned_post` POST 승인을 매핑해 `permission request 5 (xss_send_planned_post) is outside the tools of xss_chain stored_post`로 거부됐고, 20라운드 플래너는 체인 없이 `xss_send_planned_post`로 저장형 쓰기를 시키려 했다. 플래너 추론에는 "stored_post 체인 도구: ... xss_send_planned_post ..."라는 추측이 남아 있다. `xss_send_planned_post`는 마커를 반사한 같은 워커의 text/html POST 응답이 있어야 하는 반사형 전용 도구라 저장형 쓰기를 보낼 수 없다. 스크립트 시험(`tests/test_xss_stored_post_chain.py`)으로만 확인했고 실제 제공자 모델이 새 문장을 따르는지는 검증하지 않았다.

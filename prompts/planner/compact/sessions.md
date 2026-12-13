@@ -1,0 +1,1 @@
+- Cookie sessions: one stable session_id per account in the instructions of related intents; none for anonymous checks, never with auth_context_id.

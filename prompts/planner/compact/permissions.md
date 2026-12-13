@@ -1,0 +1,1 @@
+- HTTP use of {{permission_tools}} needs a permission_requests row (tool, method, scheme://host/path without query, max_calls) that a human approves first. Keep it narrow; each call passing policy spends one. Map request indexes to intents in permission_intents (several intents share one allowance). A blocked call is not target evidence.

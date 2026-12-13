@@ -1,0 +1,1 @@
+- Review each pending_proposals row once in proposal_reviews (adopt/reframe only with this decision's intents). complete is refused while one is pending.

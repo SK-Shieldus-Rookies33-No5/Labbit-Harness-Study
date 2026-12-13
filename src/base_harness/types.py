@@ -1399,6 +1399,24 @@ LEDGER_PROJECTION_DEFAULT = "sliding_window"
 LEDGER_PROJECTIONS = (LEDGER_PROJECTION_DEFAULT, "stable_prefix")
 
 
+# Iter52: the planner system prompt an experiment may select. `default` is the legacy prompt
+# (`iterative_system.md` / `iterative_system_lineage.md`); `compact_schema` is the lean
+# run-invariant prompt `iterative_system_compact.md` with run-fixed conditional blocks and the
+# strict requirement enum in the decision schema (`planner.iterative`).
+PLANNER_PROMPT_MODE_DEFAULT = "default"
+PLANNER_PROMPT_MODE_COMPACT = "compact_schema"
+PLANNER_PROMPT_MODES = (PLANNER_PROMPT_MODE_DEFAULT, PLANNER_PROMPT_MODE_COMPACT)
+
+
+def check_planner_prompt_mode(planner_prompt_mode: Any) -> None:
+    """Raise ValueError unless `planner_prompt_mode` is one of PLANNER_PROMPT_MODES. The
+    message names the accepted values only, never the given value."""
+    if type(planner_prompt_mode) is not str or planner_prompt_mode not in PLANNER_PROMPT_MODES:
+        raise ValueError(
+            "planner_prompt_mode must be one of: " + ", ".join(PLANNER_PROMPT_MODES)
+        )
+
+
 def check_ledger_options(
     ledger_projection: Any, ledger_fold_threshold_bytes: Any, core_compat: Any,
 ) -> None:
@@ -1443,6 +1461,11 @@ class ObjectiveSpec:
         default=None, metadata={"omit_default": True}
     )
     core_compat: bool = dc_field(default=False, metadata={"omit_default": True})
+    # Iter52 opt-in: the planner system prompt (`default` or `compact_schema`); omitted from
+    # serialized output and the spec shape digest at its default.
+    planner_prompt_mode: str = dc_field(
+        default=PLANNER_PROMPT_MODE_DEFAULT, metadata={"omit_default": True}
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -1496,6 +1519,7 @@ class ObjectiveSpec:
         check_ledger_options(
             self.ledger_projection, self.ledger_fold_threshold_bytes, self.core_compat,
         )
+        check_planner_prompt_mode(self.planner_prompt_mode)
 
 
 @dataclass(frozen=True, slots=True)

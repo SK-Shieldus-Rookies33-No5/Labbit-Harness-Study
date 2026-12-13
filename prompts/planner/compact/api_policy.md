@@ -1,0 +1,1 @@
+- api_verify_*: needs an authoritative policy reference and records; never invent rules, fields, rate thresholds or lifecycles. The rate verifier only reviews captures.

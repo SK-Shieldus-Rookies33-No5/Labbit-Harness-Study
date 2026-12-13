@@ -40,6 +40,7 @@ from base_harness.run_checkpoint import (
 )
 from base_harness.types import (
     LEDGER_PROJECTION_DEFAULT,
+    PLANNER_PROMPT_MODE_DEFAULT,
     EngineEventType,
     IncompleteWork,
     IntentTask,
@@ -589,6 +590,12 @@ def spec_shape_digest(spec: ObjectiveSpec) -> str:
             if spec.ledger_fold_threshold_bytes is not None else {}
         ),
         **({"core_compat": True} if spec.core_compat else {}),
+        # Iter52: a compact_schema run resumes only under the same planner prompt mode (its
+        # decision schema is stricter); a run at the default keeps its digest.
+        **(
+            {"planner_prompt_mode": spec.planner_prompt_mode}
+            if spec.planner_prompt_mode != PLANNER_PROMPT_MODE_DEFAULT else {}
+        ),
         "metadata": {
             key: spec.metadata[key] for key in SPEC_SHAPE_METADATA_KEYS if key in spec.metadata
         },

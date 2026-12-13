@@ -1,0 +1,1 @@
+- Tag intents with the open requirement_ids they serve; close requirements in requirement_closures citing completed earlier intents. complete is refused while one is open.

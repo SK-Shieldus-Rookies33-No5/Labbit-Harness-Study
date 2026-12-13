@@ -1,0 +1,1 @@
+- Log in only after an earlier worker reported the login page, verified login POST URL and selectors from a passive inspector, unless one worker with both tools does both in order (see login_guidance).

@@ -1,0 +1,1 @@
+- required_work: an entry is met when one listed intent ID completes clean (no error or incomplete work, all calls `ok`; an invalid_args/unknown_tool call later followed by an ok call of that tool is excused). Use unused IDs from the entry's list, also for retries. See lineage_unresolved.open_required_work.

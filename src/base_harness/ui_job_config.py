@@ -465,6 +465,7 @@ _EXPERIMENT_TOP_FIELDS = frozenset({
     "worker_profiles",
     "scan_profiles", "planner_guidance", "required_work", "requirements",
     "ledger_projection", "ledger_fold_threshold_bytes", "core_compat",
+    "planner_prompt_mode",
 })
 _INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
 _UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"
@@ -797,6 +798,8 @@ def _save_job_locked(
         "ledger_projection",
         "ledger_fold_threshold_bytes",
         "core_compat",
+        # Iter52: the file-only planner prompt mode, kept by an unrelated save.
+        "planner_prompt_mode",
     ):
         if not create_only and key in stored:
             doc[key] = copy.deepcopy(stored[key])

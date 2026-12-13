@@ -30,6 +30,7 @@ from base_harness.tools.builtin.oracle.catalog import kinds_for_bundles
 from base_harness.types import (
     LEDGER_PROJECTION_DEFAULT,
     ORACLE_KINDS_METADATA_KEY,
+    PLANNER_PROMPT_MODE_DEFAULT,
     ObjectiveOutcome,
     RunConstraints,
 )
@@ -265,6 +266,10 @@ class ExperimentConfig:
     ledger_projection: str = dataclasses.field(default=LEDGER_PROJECTION_DEFAULT, kw_only=True)
     ledger_fold_threshold_bytes: int | None = dataclasses.field(default=None, kw_only=True)
     core_compat: bool = dataclasses.field(default=False, kw_only=True)
+    # Iter52 opt-in (`$.planner_prompt_mode`); absent from `to_dict` at its default.
+    planner_prompt_mode: str = dataclasses.field(
+        default=PLANNER_PROMPT_MODE_DEFAULT, kw_only=True
+    )
 
     def objective_options(self) -> dict[str, Any]:
         """The `ObjectiveSpec` keyword arguments of the run-level opt-ins, shared by the CLI
@@ -275,6 +280,7 @@ class ExperimentConfig:
             "ledger_projection": self.ledger_projection,
             "ledger_fold_threshold_bytes": self.ledger_fold_threshold_bytes,
             "core_compat": self.core_compat,
+            "planner_prompt_mode": self.planner_prompt_mode,
         }
 
     @property
@@ -432,6 +438,10 @@ class ExperimentConfig:
                 if self.ledger_fold_threshold_bytes is not None else {}
             ),
             **({"core_compat": True} if self.core_compat else {}),
+            **(
+                {"planner_prompt_mode": self.planner_prompt_mode}
+                if self.planner_prompt_mode != PLANNER_PROMPT_MODE_DEFAULT else {}
+            ),
             "target": target,
             "budgets": c,
             "loop": lp,

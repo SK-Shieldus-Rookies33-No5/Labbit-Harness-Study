@@ -787,6 +787,14 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 | `ledger_fold_threshold_bytes` | 양의 정수 또는 `null`, `stable_prefix`에서만 허용 | 플래너가 `LedgerProjector.project(threshold_bytes=…)`로 넘긴다. `null`이면 플래너 입력 예산의 절반(토큰당 3바이트), 예산을 모르면 196608바이트 |
 | `core_compat` | `true`·`false`(기본) | 켜지면 플래너 검증과 엔진 차단이 같은 규칙을 쓴다(`core_compat_wiring`). 목표가 ID나 `task_1`·`r1t1` 같은 자리표시자인 intent는 위치만 밝혀 거부한다. 워커 제안(`IntentExecutionSummary.proposals`)은 공유 프로필이고 비공개 입력이 없는 intent의 것만 호스트 ID `P1..Pn`으로 `pending_proposals`에 보이고, 결정마다 `proposal_reviews`로 모두 검토해야 한다. intent-lineage 모드에서는 그 회차 입력의 공개 상태(공유 가능·미가림·미제외 기록, 제외 문구 없음)를 통과한 제안만 원장에 들어간다. 한 결정이 검토할 대기 제안은 최대 64건이고 나머지는 순서대로 줄을 선다. 검토가 잘못되면 행동과 관계없이 결정 이벤트 전에 실행을 실패로 닫는다. 대기·보류·줄 선 제안이 남으면 `complete`를 거부하고, 스윕이 붙잡아 둔 `complete`도 되살리지 않는다. 한 `continue` 결정 안에서 같은 작업(프로필·대상·정규화한 목표와 지시·참조·도구가 같은 intent, ID 차이는 무시)이 두 번 나오면 워커를 하나도 실행하지 않고 결정 전체를 위치만 밝혀 다시 요청한다(intent-lineage-core H26, c9b3032). 검토는 `prior_intent_refs`를 추가하거나 공개 범위를 넓히지 않는다. 제안 원장은 기록된 결정·요약에서 재생하므로 따로 저장하지 않는다. `U1..Un` 요구사항과 `Q1..Qn` 질문은 섞지 않는다 |
 
+### Iter52 실행 선택 항목 (`planner_prompt_mode`)
+
+실험 JSON 최상위의 선택 키이며 파일에만 둔다(관련 없는 UI 저장에도 남는다). 키가 없거나 `default`이면 플래너 system 프롬프트·결정 스키마·사용자 입력·스펙 JSON·`spec_shape_digest`가 `d3cc6b6`과 바이트가 같다(`tests/fixtures/iter52/default_parity_d3cc6b6.json`).
+
+| 계약 | 값 | 누가 쓰고 누가 읽는가 |
+|---|---|---|
+| `planner_prompt_mode` | `default`(기본)·`compact_schema` | 실험 검증이 읽어 `ObjectiveSpec`에 고정하고 `ExperimentConfig.objective_options()`로 `run_plan`과 `ui_jobs`(시작·복구)에 같은 값을 넘긴다. `compact_schema`이면 `planner.iterative.compact_system_prompt`가 `prompts/planner/iterative_system_compact.md`(2,078바이트, 기존 13,483바이트)와 `prompts/planner/compact/*.md` 조각으로 system 프롬프트를 만든다. 조각은 스펙(문맥 모드·`required_work`·`requirements`·`core_compat`)과 실행 프로필이 받는 도구로만 고르므로 실행 내내 같은 바이트다(접두 캐시·`cross_round_delta` 유지). 회차마다 바뀌는 상태는 사용자 입력에만 있다. 결정 스키마는 공백 없이 직렬화하고, `requirements`가 있으면 `requirement_ids`·`requirement_closures[].id`를 `U1..Un` enum으로 좁힌다(검증기도 같은 스키마를 쓴다). 켜진 실행은 `spec_shape_digest`에 묶인다 |
+
 ### 커버리지 정산 계약 (1a단계)
 
 정산(`src/base_harness/settlement.py`)이 읽고 공개 `run.sqlite3`·보고서에 그대로 남는 문자열이다. 1a단계는 계약만 넣었고, 장부를 계산하는 엔진 코드와 선언 필드는 아래 1b단계 표가 더했다(BOLA 읽기만). 장부를 계산하는 코드가 없는 점검(`xss`·`sqli`·`file_download`)은 범위 문법이 받지 않는다. [결함 원장](docs/reviews/defect-register.md)의 12월 3일 `required_work` 항목에 범위와 검증 기록이 있다.

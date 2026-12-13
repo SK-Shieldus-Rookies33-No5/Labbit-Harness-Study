@@ -1,0 +1,1 @@
+- api_inventory: fetch next_fetches scripts via approved GETs; declared or JavaScript paths are unverified, and no inventory is complete without server-side route data.
