@@ -1012,6 +1012,18 @@ def _attested_read(
     )
     control: dict | None = None
     if "unknown" in access:
+        # A partial inventory is still the operator's word: whatever it does state about
+        # these principals and objects is honored before ownership is derived. Derivation only
+        # fills the gaps it leaves; it never overrides a stated grant or a stated owner.
+        if access[2] in {"owner", "delegated"}:
+            # The requester is known to own or be delegated the target: never unauthorized.
+            return "AUTHORIZED_ACCESS"
+        if any(value not in {"owner", "unknown"} for value in access[:2]) or (
+            auth_store.object_access(owner_context, requester_object) in {"owner", "delegated"}
+        ):
+            # A baseline object the inventory assigns elsewhere, or an owner known to hold the
+            # requester's object, contradicts the disjoint ownership the derivation asserts.
+            return "CONFLICTING_CONTEXT"
         basis = OWNERSHIP_BASELINES
         found = _anonymous_control(cross["request"]["url"], controls, run_id)
         if isinstance(found, str):

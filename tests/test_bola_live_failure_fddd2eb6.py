@@ -22,6 +22,7 @@ is produced by the real `http_request` and `auth_context_handoff` over a mock tr
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from base_harness.config import LoopLimits
 from base_harness.loop import AgentLoop
@@ -254,3 +255,130 @@ def test_r20_limits_order_with_identical_bodies_is_accepted_by_the_gate_and_stay
     assert finding.verdict is Verdict.REVIEW
     assert finding.collection["read_attestation"]["reason"] == "CONFLICTING_CONTEXT"
     assert any(SAME_BODY_HINT in hint for hint in finding.next_checks)
+
+
+# ------------------------------------------------------------------ partial inventory honored
+#
+# Review P1 on e906ef6: with host inventory access (unknown, owner, owner) the derived-ownership
+# fallback attested BOLA_CASE_READ_CONFIRMED for a requester the inventory states OWNS the
+# target, and settlement accepted it. A partial inventory is still the operator's word: what it
+# states is honored before ownership is derived, under either baseline collection order.
+
+
+def _owner_first_captures(case: Case) -> None:
+    """The r20 objects in role order: B own, A own, A reads B's."""
+    case.ensure("alice", "ensure-alice")
+    case.ensure("bob", "ensure-bob")
+    case.get(OWN_URL, "bob-own", "ctx-bob")
+    case.get(OWNER_URL, "alice-own", "ctx-alice")
+    case.get(OWN_URL, "alice-cross", "ctx-alice")
+    case.get(OWN_URL, "anon")
+
+
+ORDERINGS = {"requester_first": _r20_captures, "owner_first": _owner_first_captures}
+
+
+def _verify_role_order(case: Case):
+    return case.verify(
+        ["bob-own", "alice-own", "alice-cross"],
+        owner_context_id="ctx-bob", requester_context_id="ctx-alice",
+    )
+
+
+def _access(case: Case) -> tuple[str, str, str]:
+    auth = case.kit.auth
+    return (
+        auth.object_access("ctx-bob", "inq-b"),
+        auth.object_access("ctx-alice", "inq-a"),
+        auth.object_access("ctx-alice", "inq-b"),
+    )
+
+
+@pytest.mark.parametrize("ordering", sorted(ORDERINGS))
+def test_a_requester_the_inventory_names_as_owner_is_never_attested_unauthorized(ordering):
+    case = Case()
+    ORDERINGS[ordering](case)
+    case.kit.auth.declare_owned_objects("ctx-alice", {"inq-a", "inq-b"})
+    assert _access(case) == ("unknown", "owner", "owner")
+    output = _verify_role_order(case)
+    assert not output.is_error, output.content
+    (finding,) = output.findings
+    assert finding.verdict is Verdict.REVIEW
+    assert finding.reason_code != "BOLA_CASE_READ_CONFIRMED"
+    assert finding.collection["read_attestation"] == {
+        "status": "not_attested", "reason": "AUTHORIZED_ACCESS",
+    }
+    _quiet(output.content)
+
+
+@pytest.mark.parametrize("ordering", sorted(ORDERINGS))
+def test_a_requester_the_inventory_names_as_delegate_is_never_attested_unauthorized(ordering):
+    case = Case()
+    ORDERINGS[ordering](case)
+    case.kit.auth.declare_owned_objects("ctx-alice", {"inq-a"})
+    case.kit.auth._get("ctx-alice").delegated_object_ids = frozenset({"inq-b"})
+    assert _access(case) == ("unknown", "owner", "delegated")
+    (finding,) = _verify_role_order(case).findings
+    assert finding.verdict is Verdict.REVIEW
+    assert finding.collection["read_attestation"] == {
+        "status": "not_attested", "reason": "AUTHORIZED_ACCESS",
+    }
+
+
+@pytest.mark.parametrize("ordering", sorted(ORDERINGS))
+def test_an_owner_the_inventory_names_as_holding_the_requester_object_is_not_derived(ordering):
+    """The derivation asserts two disjoint owners; a stated owner of both objects refutes it."""
+    case = Case()
+    ORDERINGS[ordering](case)
+    case.kit.auth.declare_owned_objects("ctx-bob", {"inq-a"})
+    assert case.kit.auth.object_access("ctx-bob", "inq-b") == "unknown"
+    (finding,) = _verify_role_order(case).findings
+    assert finding.verdict is Verdict.REVIEW
+    assert finding.collection["read_attestation"] == {
+        "status": "not_attested", "reason": "CONFLICTING_CONTEXT",
+    }
+
+
+@pytest.mark.parametrize("ordering", sorted(ORDERINGS))
+def test_a_partial_inventory_that_states_nothing_against_the_case_still_derives_fail(ordering):
+    """Paired acceptance: the requester owns only its own object, so the gap is derived and the
+    vulnerable route is still attested FAIL (the fix does not refuse every partial inventory)."""
+    case = Case()
+    ORDERINGS[ordering](case)
+    case.kit.auth.declare_owned_objects("ctx-alice", {"inq-a"})
+    assert _access(case) == ("unknown", "owner", "unknown")
+    (finding,) = _verify_role_order(case).findings
+    assert (finding.verdict, finding.reason_code) == (Verdict.FAIL, "BOLA_CASE_READ_CONFIRMED")
+    assert finding.collection["read_attestation"]["ownership_basis"] == (
+        "disjoint_authenticated_baselines"
+    )
+
+
+def test_settlement_records_no_verified_read_for_a_requester_the_inventory_names_as_owner():
+    """The P1 path end to end: the real AgentLoop offers settlement no verified read."""
+    case = Case()
+    case.kit.auth.declare_owned_objects("ctx-alice", {"inq-a", "inq-b"})
+    handoff = {"action": "ensure", "origin": ORIGIN}
+    calls = [
+        ToolCall("ensure-alice", "auth_context_handoff", {**handoff, "account_id": "alice"}),
+        ToolCall("ensure-bob", "auth_context_handoff", {**handoff, "account_id": "bob"}),
+        ToolCall("alice-own", "http_request", {"url": OWNER_URL, "auth_context_id": "ctx-alice"}),
+        ToolCall("bob-own", "http_request", {"url": OWN_URL, "auth_context_id": "ctx-bob"}),
+        ToolCall("alice-cross", "http_request", {"url": OWN_URL, "auth_context_id": "ctx-alice"}),
+        ToolCall("anon", "http_request", {"url": OWN_URL}),
+        ToolCall("verify", "bola_verify_case", {
+            "operation": "read", "transaction_ids": ["bob-own", "alice-own", "alice-cross"],
+            "owner_context_id": "ctx-bob", "requester_context_id": "ctx-alice",
+            "object_pointer": "/id", "location": "path", "path_index": 2,
+        }),
+    ]
+    case.kit.bind(WORKER)
+    model = ScriptedModel([*(response(call) for call in calls), response(text="done")])
+    result = AgentLoop(
+        model, case.kit.registry, case.kit.executor, Sink(), LoopLimits(),
+        trusted_bola_read_verifier=case.kit.registry.get("bola_verify_case"),
+    ).run("task", run_id=WORKER)
+    (finding,) = result.findings
+    assert finding.verdict is Verdict.REVIEW
+    assert finding.collection["read_attestation"]["status"] == "not_attested"
+    assert result.verified_bola_read_executions == ()
