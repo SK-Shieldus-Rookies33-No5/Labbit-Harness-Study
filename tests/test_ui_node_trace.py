@@ -87,7 +87,8 @@ def _write_worker_log(run_dir: Path) -> None:
     lines = [
         {"seq": 1, "event": "run_start", "data": {"task": "check headers"}},
         {"seq": 2, "event": "model_response", "data": {
-            "step": 1, "finish_reason": "tool_calls", "content": "", "reasoning": "log reasoning",
+            "exchange_seq": 2, "step": 1,
+            "finish_reason": "tool_calls", "content": "", "reasoning": "log reasoning",
             "tool_calls": [{"id": _CALL, "name": "http_request",
                             "arguments": {"url": "https://t.example/", "password": _PASSWORD}}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
@@ -100,12 +101,13 @@ def _write_worker_log(run_dir: Path) -> None:
             "duration_ms": 42, "truncated": False, "content": f"HTTP/1.1 200 {_RESULT_SECRET}",
         }},
         {"seq": 5, "event": "model_response", "data": {
+            "logical_call_id": "w-2", "attempt": 1,
             "step": 2, "finish_reason": "stop", "content": "헤더 2개 누락", "reasoning": "",
             "tool_calls": [], "usage": None, "latency_s": 0.5, "model": "m-1",
         }},
         {"seq": 6, "event": "run_end", "data": {"stop_reason": "completed"}},
     ]
-    text = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n{half"
+    text = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n"
     (directory / f"{_WORKER}.events.jsonl").write_text(text, encoding="utf-8")
 
 
