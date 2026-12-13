@@ -256,6 +256,36 @@ def test_pause_mid_worker_parks_before_next_model_call_and_resume_completes(tmp_
         manager.shutdown()
 
 
+def test_cancel_while_worker_model_in_flight_never_dispatches_returned_call(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    dispatched = []
+
+    class Scenario(_MultiStepWorker):
+        def model(self, messages, tools):
+            response = super().model(messages, tools)
+            if response.message.tool_calls:
+                entered.set()
+                assert release.wait(5)
+            return response
+
+        def tool(self, args, ctx):
+            dispatched.append(args)
+            return "done"
+
+    scenario = Scenario()
+    manager = _manager(tmp_path, scenario)
+    try:
+        manager.start_run("stop", run_id="stop", background=True)
+        assert entered.wait(5)
+        manager.cancel_run("stop")
+        release.set()
+        assert manager.wait("stop", timeout_s=5).status is RunLifecycleStatus.CANCELLED
+        assert scenario.calls() == 1 and dispatched == []
+    finally:
+        release.set()
+        manager.shutdown()
+
+
 def test_cancel_while_worker_parked_wakes_immediately_and_settles_cancelled(tmp_path):
     scenario = _MultiStepWorker()
     manager = _manager(tmp_path, scenario)

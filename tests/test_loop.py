@@ -8,7 +8,7 @@ from uuid import UUID
 import pytest
 
 from base_harness.config import LoopLimits
-from base_harness.deadline import Deadline, deadline_scope
+from base_harness.deadline import Deadline, DeadlineExceeded, deadline_scope
 from base_harness.errors import HarnessError, ModelError, ModelExchangeCaptureError
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.types import (
@@ -307,11 +307,76 @@ def test_truncated_response_without_calls_stops_immediately() -> None:
     assert not executor.calls
 
 
-def test_executor_exception_becomes_error_message() -> None:
-    loop, model, _, sink = setup_loop(
-        [response(call()), response(text="Recovered")], results=[RuntimeError("broken")]
+@pytest.mark.parametrize(("when", "count"), [("model", 0), ("tool", 1), ("never", 2)])
+def test_cancel_before_batch_or_between_calls(when, count):
+    cancelled = False
+
+    class Model(ScriptedModel):
+        def complete(self, messages, tools):
+            nonlocal cancelled
+            cancelled = when == "model"
+            return super().complete(messages, tools)
+
+    class Tools(Executor):
+        def execute(self, call, context):
+            nonlocal cancelled
+            cancelled = when == "tool"
+            return super().execute(call, context)
+
+    model = Model([response(call("a"), call("b")), response(text="summary")])
+    executor, sink = Tools(), Sink()
+    loop = AgentLoop(
+        model, Catalog(), executor, sink, LoopLimits(max_steps=1),
+        cancel_check=lambda: cancelled, enable_wrapup=True,
     )
     result = loop.run("task")
+    assert result.tool_calls == len(executor.calls) == count
+    assert len(model.requests) == (2 if when == "never" else 1)
+    if when != "never":
+        assert result.stop_reason is StopReason.MODEL_ERROR
+        assert result.error == "run cancelled"
+        messages = [m for m in model.live_messages if m.role == "tool"]
+        assert [m.tool_call_id for m in messages] == ["a", "b"]
+        assert all("status=skipped" in m.content and "cancelled" in m.content
+                   for m in messages[count:])
+        assert [e["call_id"] for e in sink.data(EventType.GUARD)
+                if e["kind"] == "cancelled"] == ["a", "b"][count:]
+
+
+def test_cancel_during_wrapup_preserves_prior_text():
+    model = ScriptedModel([response(call(), text="working"), response(text="late")])
+    sink = Sink()
+    loop = AgentLoop(
+        model, Catalog(), Executor(), sink, LoopLimits(max_steps=1),
+        cancel_check=lambda: len(model.requests) == 2, enable_wrapup=True,
+    )
+    result = loop.run("task")
+    assert result.error == "run cancelled" and result.final_text == "working"
+    assert result.stop_reason is StopReason.MODEL_ERROR
+    assert "wrapup_completed" not in sink.data(EventType.RUN_END)[0]
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_executor_deadline_stops_even_the_last_step(extra):
+    calls = [call("a"), call("b")] if extra else [call("a")]
+    loop, model, executor, sink = setup_loop(
+        [response(*calls)], limits=LoopLimits(max_steps=1), results=[DeadlineExceeded()]
+    )
+    with deadline_scope(Deadline.after(5, clock=lambda: 0.0)):
+        result = loop.run("task")
+    assert result.stop_reason is StopReason.TIMEOUT
+    assert sink.data(EventType.RUN_END)[0]["stop_reason"] is StopReason.TIMEOUT
+    assert sink.data(EventType.TOOL_RESULT)[0]["status"] is ToolStatus.ERROR
+    assert result.tool_calls == len(executor.calls) == len(model.requests) == 1
+
+
+@pytest.mark.parametrize("error", [RuntimeError, TimeoutError])
+def test_executor_exception_becomes_error_message(error) -> None:
+    loop, model, _, sink = setup_loop(
+        [response(call()), response(text="Recovered")], results=[error("broken")]
+    )
+    with deadline_scope(Deadline.after(5, clock=lambda: 0.0)):
+        result = loop.run("task")
     assert result.stop_reason is StopReason.COMPLETED
     assert result.tool_calls == 1
     assert tool_lines(model.requests[1][-1])[0::2] == ["[call_id=c1 status=error]", "broken"]
@@ -580,6 +645,7 @@ def test_budget_warnings_channel_four_request_only_and_not_saved(
         executor,
         sink,
         LoopLimits(max_steps=10, max_tool_calls=4),
+        system_prompt="test",  # The default prompt itself mentions [harness notice].
         enable_budget_warnings=True,
     )
     result = loop.run("task")
@@ -604,6 +670,7 @@ def test_budget_warnings_channel_four_request_only_and_not_saved(
         Executor(),
         Sink(),
         LoopLimits(max_steps=2, max_tool_calls=10),
+        system_prompt="test",
         enable_budget_warnings=True,
     )
     last_step_loop.run("task")
