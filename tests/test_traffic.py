@@ -422,6 +422,20 @@ def test_write_schema_rejects_incompatible_keys_atomically(tmp_path, damage):
     assert path.read_bytes() == before
 
 
+def test_reservation_releases_before_send_but_survives_uncertain_dispatch(tmp_path):
+    path = tmp_path / "traffic.db"
+    with TrafficStore(path) as first, TrafficStore(path) as peer:
+        with first._reserve_proxy("r", "w", "tx"), pytest.raises(ValueError, match="duplicate"):
+            peer.append(run_id="r", worker_run_id="w", record={"transaction_id": "tx"})
+        with peer._reserve_proxy("r", "w", "tx") as pending:
+            pending.wire_started = True
+    with TrafficStore(path) as reopened:
+        with pytest.raises(ValueError, match="duplicate"), reopened._reserve_proxy("r", "w", "tx"):
+            pytest.fail("a pending key must not be reused")
+        assert reopened.count(run_id="r") == 0
+        assert reopened.append(run_id="r", worker_run_id="other", record={"transaction_id": "tx"})
+
+
 def test_append_busy_and_auxiliary_constraint_are_not_duplicates(tmp_path):
     path = tmp_path / "traffic.db"
     record = {"transaction_id": "tx", "response": {

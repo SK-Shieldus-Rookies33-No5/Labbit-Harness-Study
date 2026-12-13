@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -9,11 +10,13 @@ import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 from base_harness.capture_generation import record_capture
 from base_harness.errors import TrafficError, TrafficSchemaError, TrafficStoreBusy
@@ -70,6 +73,23 @@ class TrafficStoreClosedError(TrafficError, RuntimeError):
 
 class _DuplicateTransaction(ValueError):
     """The final run, worker and transaction key is already in use."""
+
+
+@dataclass(slots=True)
+class _Reservation:
+    key: str
+    owner: str
+    wire_started: bool = False
+    committed: bool = False
+
+
+def _reservation_key(run_id, worker_run_id, transaction_id):
+    # Keep unredacted client identifiers out of the public metadata table.
+    raw = json.dumps([run_id, worker_run_id, transaction_id], separators=(",", ":"))
+    return "proxy-pending:" + hashlib.sha256(raw.encode()).hexdigest()
+
+
+_proxy_reservation: ContextVar[_Reservation | None] = ContextVar("proxy_reservation", default=None)
 
 
 class _TrafficWriteDenied(TrafficSchemaError):
@@ -662,6 +682,32 @@ class TrafficStore:
                     raise TrafficStoreBusy("traffic store is busy") from exc
                 raise
 
+    @contextmanager
+    def _reserve_proxy(self, run_id, worker_run_id, transaction_id):
+        """Fence the key across writers without holding a write lock over network I/O."""
+        key = _reservation_key(run_id, worker_run_id, transaction_id)
+        reservation = _Reservation(key, uuid4().hex)
+        with self._write(run_id) as db:
+            if db.execute(
+                "SELECT 1 FROM traffic_entries WHERE run_id=? AND worker_run_id=? "
+                "AND transaction_id=?", (run_id, worker_run_id, transaction_id),
+            ).fetchone() or not db.execute(
+                "INSERT INTO traffic_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+                (key, reservation.owner),
+            ).rowcount:
+                raise _DuplicateTransaction("duplicate transaction_id for this run and worker")
+        token = _proxy_reservation.set(reservation)
+        try:
+            yield reservation
+        finally:
+            _proxy_reservation.reset(token)
+            # Once any bytes might have left the process, only a committed capture
+            # may retire the reservation. A failed append must survive a restart.
+            if not reservation.wire_started and not reservation.committed:
+                with self._write(run_id) as db:
+                    db.execute("DELETE FROM traffic_meta WHERE key=? AND value=?",
+                               (key, reservation.owner))
+
     def append(
         self,
         *,
@@ -715,7 +761,16 @@ class TrafficStore:
         record_json = json.dumps(masked, ensure_ascii=False, separators=(",", ":"))
         elements = script_elements(resp) if source == "proxy" else []
 
+        key = _reservation_key(run_id, worker_run_id, transaction_id)
+        reservation = _proxy_reservation.get() if source == "proxy" else None
         with self._write(run_id) as db:
+            if reservation is not None:
+                if key != reservation.key or not db.execute(
+                    "DELETE FROM traffic_meta WHERE key=? AND value=?", (key, reservation.owner),
+                ).rowcount:
+                    raise TrafficError("proxy transaction reservation changed")
+            elif db.execute("SELECT 1 FROM traffic_meta WHERE key=?", (key,)).fetchone():
+                raise _DuplicateTransaction("duplicate traffic entry: transaction reserved")
             cursor = db.execute(
                 """
                 INSERT INTO traffic_entries (
@@ -756,6 +811,8 @@ class TrafficStore:
                     "INSERT INTO capture_script_elements (seq,nodes) VALUES (?,?)",
                     (seq, json.dumps(elements)),
                 )
+        if reservation is not None:
+            reservation.committed = True
         if not self._is_memory and source == "proxy" and status_code is not None:
             record_capture(self._path)
 

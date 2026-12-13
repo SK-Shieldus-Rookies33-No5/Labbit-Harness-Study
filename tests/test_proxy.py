@@ -7,12 +7,13 @@ import http.client
 import http.server
 import json
 import socket
+import sqlite3
 import ssl
 import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,6 +119,30 @@ class _LocalUpstreamHandler(http.server.BaseHTTPRequestHandler):
                 slow_entered.set()
             if slow_gate is not None:
                 slow_gate.wait(timeout=5.0)
+
+        if mode == "framing":
+            size = {"/short": 40, "/over": 101}.get(self.path, 100)
+            payload = b"x" * size
+            self.send_response(204 if self.path == "/empty" else 200)
+            if self.path == "/chunked":
+                self.send_header("Transfer-Encoding", "chunked")
+                payload = b"64\r\n" + payload + b"\r\n0\r\n\r\n"
+            elif self.path != "/unknown":
+                self.send_header("Content-Length", "101" if self.path == "/over" else "100")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD" and self.path != "/empty":
+                self.wfile.write(payload)
+            return
+
+        if self.path == "/storage-fixture":
+            payload = b"<script></script>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
 
         if mode == "redirect":
             self.send_response(302, "Found")
@@ -1007,6 +1032,121 @@ def test_proxy_rejects_unsupported_protocols_non_loopback_and_does_not_follow_re
             assert entries[0].status_code == 302
 
 
+def test_proxy_does_not_relay_incomplete_fixed_length_as_success(tmp_path):
+    with (
+        _local_upstream(_FixtureState(mode="framing")) as (authority, _),
+        TrafficStore(tmp_path / "framing.db") as store,
+        HttpForwardProxy(
+            store, run_id="r", allowed_hosts=(authority,),
+            config=ProxyConfig(max_response_body_bytes=100),
+        ) as proxy,
+        httpx.Client(proxy=proxy.proxy_url, timeout=3) as client,
+    ):
+        for name, status, size in [
+            ("short", 502, 40), ("exact", 200, 100), ("unknown", 200, 100),
+            ("head", 200, 0), ("empty", 204, 0), ("chunked", 200, 100), ("over", 200, 100),
+        ]:
+            response = client.request(
+                "HEAD" if name == "head" else "GET", f"http://{authority}/{name}",
+                headers={CORRELATION_HEADER_TRANSACTION_ID: name},
+            )
+            assert response.status_code == status
+            record = store.get("r", "", name).record
+            assert bool(record["execution"]["error"]) == (name == "short")
+            body = record["response"]["body"]
+            assert body["truncated"] == (name in ("short", "over"))
+            assert body["bytes"] == size
+            if status != 502:
+                assert response.content == b"x" * size
+
+
+def test_proxy_pending_key_excludes_second_writer_without_blocking_other_keys(tmp_path):
+    gate, entered = threading.Event(), threading.Event()
+    state = _FixtureState(mode="slow", slow_gate=gate, slow_entered=entered)
+    path = tmp_path / "race.db"
+    with (
+        _local_upstream(state) as (authority, _),
+        TrafficStore(path) as store,
+        TrafficStore(path) as peer,
+        HttpForwardProxy(store, run_id="r", allowed_hosts=(authority,)) as first,
+        HttpForwardProxy(peer, run_id="r", allowed_hosts=(authority,)) as second,
+        httpx.Client(proxy=first.proxy_url) as client,
+        httpx.Client(proxy=second.proxy_url) as other,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        url = f"http://{authority}/race"
+        headers = {CORRELATION_HEADER_TRANSACTION_ID: "first"}
+        pending = pool.submit(client.get, url, headers=headers)
+        try:
+            assert entered.wait(2)
+            with state.lock:
+                state.mode = "ok"
+            for requester in (client, other):
+                assert requester.get(url, headers=headers).status_code == 409
+            assert len(state.requests) == 1
+            second_headers = {CORRELATION_HEADER_TRANSACTION_ID: "second"}
+            assert other.get(url, headers=second_headers).status_code == 200
+            assert peer.count(run_id="r") == 1
+        finally:
+            gate.set()
+        assert pending.result(timeout=2).status_code == 200
+        assert len(state.requests) == store.count(run_id="r") == 2
+
+
+@pytest.mark.parametrize("failure", ["busy", "released", "disk", "constraint"])
+def test_proxy_storage_failure_after_send_never_replays(tmp_path, failure, monkeypatch):
+    gate, entered = threading.Event(), threading.Event()
+    state = _FixtureState(mode="slow", slow_gate=gate, slow_entered=entered)
+    path = tmp_path / "failure.db"
+    with (
+        _local_upstream(state) as (authority, _),
+        TrafficStore(path) as store,
+        HttpForwardProxy(store, run_id="r", allowed_hosts=(authority,)) as proxy,
+        httpx.Client(proxy=proxy.proxy_url) as client,
+        closing(sqlite3.connect(path)) as peer,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        url = f"http://{authority}/storage-fixture"
+        headers = {CORRELATION_HEADER_TRANSACTION_ID: "tx"}
+        storing = threading.Event()
+        append = store.append
+
+        def observed_append(**kwargs):
+            storing.set()
+            if failure == "disk":
+                raise sqlite3.OperationalError("synthetic disk write failure")
+            return append(**kwargs)
+
+        monkeypatch.setattr(store, "append", observed_append)
+        store._conn.execute("PRAGMA busy_timeout=200")
+        pending = pool.submit(client.get, url, headers=headers)
+        assert entered.wait(2)
+        if failure == "constraint":
+            peer.execute("CREATE TRIGGER reject AFTER INSERT ON capture_script_elements BEGIN "
+                         "SELECT RAISE(ABORT, 'auxiliary failure'); END")
+        if failure in ("busy", "released"):
+            peer.execute("BEGIN IMMEDIATE")
+        gate.set()
+        assert storing.wait(2)
+        if failure == "released":
+            peer.rollback()
+        result = pending.result(timeout=3)
+        peer.rollback()
+        if failure == "released":
+            assert result.status_code == 200
+            assert store.count(run_id="r") == 1
+            assert peer.execute("SELECT seq FROM capture_script_elements").fetchall() == [(1,)]
+        else:
+            assert result.status_code == (503 if failure == "busy" else 500)
+            assert result.json()["transaction_id"] == "tx"
+            assert result.json()["dispatch"] == "sent"
+            assert result.json()["storage"] == "failed"
+            assert store.count(run_id="r") == 0
+            assert peer.execute("SELECT * FROM capture_script_elements").fetchall() == []
+        assert client.get(url, headers=headers).status_code == 409
+        assert len(state.requests) == 1
+
+
 def test_proxy_correlation_checks_and_duplicate_tx_rejection(tmp_path: Path) -> None:
     with (
         _local_upstream() as (authority, upstream),
@@ -1310,6 +1450,106 @@ def test_proxy_bounds_connections_before_header_read_and_caps_slow_trickles(
         assert entry is not None
         assert entry.record["execution"]["timeout"] is True
         assert entry.record["response"] is None
+
+
+@pytest.mark.parametrize("wait_at", ["upstream", "append", "timeout"])
+def test_concurrent_close_owns_resources_until_last_handler(tmp_path, monkeypatch, wait_at):
+    import base_harness.traffic.proxy as proxy_module
+
+    entered, release = threading.Event(), threading.Event()
+    state = _FixtureState(mode="slow" if wait_at == "upstream" else "ok",
+                          slow_gate=release, slow_entered=entered)
+    path = tmp_path / "close.db"
+    callbacks = []
+    with (
+        _local_upstream(state) as (authority, _),
+        TrafficStore(path) as store,
+        HttpForwardProxy(
+            store, run_id="r", allowed_hosts=(authority,),
+            secret_capture_observer=lambda *_: callbacks.append("stored"),
+        ) as proxy,
+        httpx.Client(proxy=proxy.proxy_url, timeout=8) as client,
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        append = store.append
+        ca = Path(proxy.ca_file)
+
+        def delayed(**kwargs):
+            if wait_at != "upstream":
+                entered.set()
+                assert release.wait(7)
+            return append(**kwargs)
+
+        def request():
+            # Forced shutdown may terminate the downstream connection.
+            with suppress(httpx.HTTPError):
+                client.get(f"http://{authority}/wait")
+
+        monkeypatch.setattr(store, "append", delayed)
+        if wait_at == "timeout":
+            monkeypatch.setattr(proxy_module, "_HANDLER_CLOSE_TIMEOUT", 0.2)
+        caller = pool.submit(request)
+        try:
+            assert entered.wait(2)
+            if wait_at == "upstream":
+                assert len(proxy._state.snapshot_active()[1]) == 2
+            closing = [pool.submit(proxy.close) for _ in range(2)]
+            if wait_at == "append":
+                time.sleep(0.7)
+                assert not any(f.done() for f in closing)
+                assert ca.exists()
+                release.set()
+            for future in closing:
+                if wait_at == "timeout":
+                    with pytest.raises(TimeoutError, match="handlers"):
+                        future.result(timeout=2)
+                else:
+                    future.result(timeout=4)
+            if wait_at == "timeout":
+                assert ca.exists()
+                release.set()
+                proxy.close()
+            assert not ca.exists()
+            assert proxy._state.snapshot_active() == ([], [])
+            assert proxy._state._active_clients == 0
+            assert callbacks == ["stored"]
+            store.close()
+        finally:
+            release.set()
+        caller.result(timeout=2)
+        assert callbacks == ["stored"]
+    with TrafficStore(path, read_only=True) as reopened:
+        assert reopened.count(run_id="r") == 1
+
+
+def test_tls_cleanup_serializes_with_leaf_creation(monkeypatch):
+    from base_harness.traffic.tls import ProxyTLS
+
+    tls = ProxyTLS()
+    entered, release = threading.Event(), threading.Event()
+    original = Path.write_bytes
+
+    def delayed(path, data):
+        if path.name == "leaf.pem":
+            entered.set()
+            assert release.wait(3)
+        return original(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", delayed)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        creator = pool.submit(tls.server_context, "localhost")
+        try:
+            assert entered.wait(2)
+            closes = [pool.submit(tls.close) for _ in range(2)]
+            with pytest.raises(TimeoutError):
+                closes[0].result(timeout=0.1)
+            assert Path(tls.ca_file).exists()
+        finally:
+            release.set()
+        creator.result(timeout=2)
+        for future in closes:
+            future.result(timeout=2)
+        assert not Path(tls.ca_file).exists()
 
 
 def test_proxy_close_settles_active_handlers_before_store_close(tmp_path: Path) -> None:
