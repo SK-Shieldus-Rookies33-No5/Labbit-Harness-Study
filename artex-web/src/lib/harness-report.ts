@@ -400,6 +400,8 @@ export interface FindingView {
   limitations: string[];
   snapshots: SnapshotView[];
   missingSnapshots: number;
+  invalidSnapshotRefs: number;
+  conflictingSnapshots: number;
 }
 
 function snapshotView(value: unknown): SnapshotView | null {
@@ -420,26 +422,110 @@ function snapshotView(value: unknown): SnapshotView | null {
   };
 }
 
-/** Findings ordered like the summary, each with the published snapshots it cites. */
-export function findingViews(report: unknown): FindingView[] {
-  const doc = obj(report);
-  const snapshots = new Map<string, SnapshotView>();
-  for (const value of list(doc?.evidence_snapshots)) {
-    const view = snapshotView(value);
-    if (view?.snapshotId) snapshots.set(view.snapshotId, view);
+/** A malformed container is one parse failure. Only an actual empty array means zero rows. */
+function readRows(value: unknown, valid: (row: Json) => boolean, optional = false) {
+  if (optional && value === undefined) return { rows: [], failures: 0 };
+  if (!Array.isArray(value)) return { rows: [], failures: 1 };
+  const rows = value.filter((row): row is Json => !!obj(row) && valid(row));
+  return { rows, failures: value.length - rows.length };
+}
+
+function issuedVerdict(value: unknown): boolean {
+  return value === "PASS" || value === "FAIL" || value === "REVIEW";
+}
+
+// Compare the whole published snapshot, including fields not displayed by SnapshotView.
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v, i) => sameJson(v, b[i]));
+  const left = obj(a);
+  const right = obj(b);
+  return (
+    !!left &&
+    !!right &&
+    Object.keys(left).length === Object.keys(right).length &&
+    Object.keys(left).every((key) => Object.hasOwn(right, key) && sameJson(left[key], right[key]))
+  );
+}
+
+/** Share the readable subset between the cards, the summary table and the detail tabs. */
+export function readReportResults(value: unknown) {
+  const doc = obj(value);
+  const full = doc?.schema_version === "base-harness-export-1" || doc?.schema_version === "base-harness-report-rev-1";
+  const detailUnavailable = obj(doc?.finding_detail)?.available === false;
+  const optional = !!doc && (!full || detailUnavailable);
+  const vulnerabilities = readRows(doc?.vulnerabilities, (row) => issuedVerdict(obj(row.finding)?.verdict), optional);
+  const contract = obj(doc?.contract);
+  const items = readRows(contract?.items, (row) => issuedVerdict(row.verdict), doc?.contract == null);
+  const matrix = obj(doc?.checklist_matrix);
+  const checklist = readRows(
+    matrix?.rows,
+    (row) => !!str(row.item_id).trim() && (issuedVerdict(row.verdict) || row.verdict === "NOT_APPLICABLE"),
+    doc?.checklist_matrix == null,
+  );
+  let matrixFailures = checklist.failures;
+  const rows = checklist.rows.map((row) => {
+    const evidence = readRows(
+      row.supporting_evidence,
+      (entry) => !!str(entry.finding_id).trim() && issuedVerdict(entry.verdict),
+      true,
+    );
+    matrixFailures += evidence.failures;
+    return { ...row, supporting_evidence: evidence.rows };
+  });
+  const report = {
+    ...doc,
+    vulnerabilities: vulnerabilities.rows,
+    contract: contract && { ...contract, items: items.rows },
+    checklist_matrix: matrix && { ...matrix, rows },
+  };
+  const evidence = readRows(doc?.evidence_snapshots, (row) => !!str(row.snapshot_id).trim(), optional);
+  const snapshots = new Map<string, Json>();
+  const conflicts = new Set<string>();
+  for (const row of evidence.rows) {
+    const id = str(row.snapshot_id);
+    const previous = snapshots.get(id);
+    if (!previous) snapshots.set(id, row);
+    else if (!sameJson(previous, row)) conflicts.add(id);
   }
-  const views = list(doc?.vulnerabilities).flatMap((record, index) => {
-    const vuln = obj(record);
-    const finding = obj(vuln?.finding);
-    if (!vuln || !finding) return [];
+  return {
+    report,
+    detailUnavailable,
+    findingFailures: vulnerabilities.failures,
+    contractFailures: items.failures,
+    contractUnavailable: !!contract?.error,
+    matrixFailures,
+    snapshotFailures: evidence.failures,
+    snapshotConflicts: conflicts.size,
+    findings: buildFindings(vulnerabilities.rows, snapshots, conflicts),
+  };
+}
+
+/** Findings ordered like the summary, each with the unambiguous published snapshots it cites. */
+export function findingViews(report: unknown): FindingView[] {
+  return readReportResults(report).findings;
+}
+
+function buildFindings(records: Json[], snapshots: Map<string, Json>, conflicts: Set<string>): FindingView[] {
+  const views = records.flatMap((vuln, index) => {
+    const finding = obj(vuln.finding);
+    if (!finding) return [];
     const verdict = str(finding.verdict);
-    const tier = assuranceTier(record);
-    const { rank, cls } = classifyVerdict(verdict, tier, isAiCandidate(record));
-    const ids = list(vuln.snapshot_ids).filter((id): id is string => typeof id === "string");
-    const cited = ids.flatMap((id) => {
-      const view = snapshots.get(id);
-      return view ? [view] : [];
-    });
+    const tier = assuranceTier(vuln);
+    const { rank, cls } = classifyVerdict(verdict, tier, isAiCandidate(vuln));
+    let invalidSnapshotRefs = vuln.snapshot_ids !== undefined && !Array.isArray(vuln.snapshot_ids) ? 1 : 0;
+    let conflictingSnapshots = 0;
+    let missingSnapshots = 0;
+    const cited: SnapshotView[] = [];
+    for (const id of list(vuln.snapshot_ids)) {
+      if (typeof id !== "string" || !id.trim()) invalidSnapshotRefs++;
+      else if (conflicts.has(id)) conflictingSnapshots++;
+      else {
+        const snapshot = snapshotView(snapshots.get(id));
+        if (snapshot) cited.push(snapshot);
+        else missingSnapshots++;
+      }
+    }
     return [
       {
         rank,
@@ -461,7 +547,9 @@ export function findingViews(report: unknown): FindingView[] {
           remediation: str(finding.remediation),
           limitations: list(finding.limitations).filter((item): item is string => typeof item === "string"),
           snapshots: cited,
-          missingSnapshots: ids.length - cited.length,
+          missingSnapshots,
+          invalidSnapshotRefs,
+          conflictingSnapshots,
         },
       },
     ];

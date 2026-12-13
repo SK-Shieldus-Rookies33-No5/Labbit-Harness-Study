@@ -141,6 +141,11 @@ function SelectedReport({ runId, path, revision }: { runId: string; path: string
 type History = { error: string } | { numbers: number[]; latestOnly: boolean };
 
 export function ArchiveReportTab({ runId }: { runId: string }) {
+  // Reset history and selection in the same render that switches the Judge's run.
+  return <RunReportHistory key={runId} runId={runId} />;
+}
+
+function RunReportHistory({ runId }: { runId: string }) {
   const [history, setHistory] = React.useState<History | null>(null);
   const [selected, setSelected] = React.useState<number | null>(null);
   const path = readApiPath(`/runs/${runId}/report/revisions`);
@@ -202,7 +207,9 @@ export function ArchiveReportTab({ runId }: { runId: string }) {
         {!history && <Status>게시 리비전 목록 불러오는 중…</Status>}
         {history && "error" in history && <Status>{history.error}</Status>}
         {numbers?.length === 0 && <Status>아직 보고서가 게시되지 않았습니다.</Status>}
-        {selected !== null && <SelectedReport key={selected} runId={runId} path={path} revision={selected} />}
+        {selected !== null && numbers?.includes(selected) && (
+          <SelectedReport key={`${runId}:${selected}`} runId={runId} path={path} revision={selected} />
+        )}
       </CardContent>
     </Card>
   );

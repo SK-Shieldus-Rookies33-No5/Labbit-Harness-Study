@@ -13,10 +13,10 @@ import {
   assuranceTally,
   checklistMatrixView,
   contractView,
-  findingViews,
   formatTokenCount,
   type Layer3JudgeView,
   layer3JudgeFromMarkdown,
+  readReportResults,
   reportOverview,
   showsTierColumn,
   type TargetSummaryRow,
@@ -264,16 +264,56 @@ function TokenUsage({ report }: { report: unknown }) {
   );
 }
 
-function TargetSummary({ report, markdown, runId }: { report: unknown; markdown: string; runId?: string }) {
+type Results = ReturnType<typeof readReportResults>;
+
+function ReadWarning({
+  title,
+  failures,
+  count,
+  omitted = false,
+  contractError = false,
+}: {
+  title: string;
+  failures: number;
+  count: number;
+  omitted?: boolean;
+  contractError?: boolean;
+}) {
+  if (!failures && !omitted && !contractError) return null;
+  const status = count ? "부분 조회" : failures || contractError ? "조회 오류" : "상세 생략";
+  return (
+    <p role="alert" className="text-amber-700 text-sm dark:text-amber-300">
+      {title} {status}
+      {failures > 0 && ` · 파싱 실패 ${failures}건`}
+      {omitted && " · 게시본에서 취약점 상세가 생략되었습니다."}
+      {contractError && " · 게시본에 계약 점검 오류가 있습니다."}
+      {count > 0 && ` · 읽은 결과 ${count}건만 표시합니다.`}
+    </p>
+  );
+}
+
+function TargetSummary({ results, markdown, runId }: { results: Results; markdown: string; runId?: string }) {
+  const { report, findingFailures, contractFailures, detailUnavailable, contractUnavailable } = results;
   const rows = React.useMemo(() => targetSummaryRows(report), [report]);
+  const failures = findingFailures + contractFailures;
+  const unavailable = rows.length === 0 && (failures > 0 || detailUnavailable || contractUnavailable);
   const tiers = assuranceTally(report);
   const showTier = showsTierColumn(report, rows);
   const overview = reportOverview(report);
   const aiTotal = React.useMemo(() => aiAssessmentTally(report).total, [report]);
   return (
     <div className="grid gap-4">
-      <VerdictTotals rows={rows} aiTotal={aiTotal} />
-      <AiAssessmentSummary report={report} />
+      <ReadWarning
+        title="결과 요약"
+        failures={failures}
+        count={rows.length}
+        omitted={detailUnavailable}
+        contractError={contractUnavailable}
+      />
+      {!unavailable && <VerdictTotals rows={rows} aiTotal={aiTotal} />}
+      {!unavailable && !detailUnavailable && (findingFailures === 0 || results.findings.length > 0) && (
+        <AiAssessmentSummary report={report} />
+      )}
       <Layer3JudgeSummary key={runId} runId={runId} markdown={markdown} />
       <section aria-labelledby="target-summary-heading" className="grid gap-2">
         <h3 id="target-summary-heading" className="font-medium text-sm">
@@ -283,7 +323,7 @@ function TargetSummary({ report, markdown, runId }: { report: unknown; markdown:
           취약(FAIL) → AI 추정·미검증 → 미확인(REVIEW) → 양호(PASS) 순서입니다. 호스트 검증 등급
           (specialist_verifier·host_contract)이 없는 PASS/FAIL은 발행된 판정 그대로 미확인과 함께 표시합니다.
         </p>
-        {rows.length === 0 ? (
+        {unavailable ? null : rows.length === 0 ? (
           <Empty>기록된 점검 결과 없음.</Empty>
         ) : (
           <div className="overflow-x-auto rounded-md border">
@@ -382,11 +422,15 @@ function TargetSummary({ report, markdown, runId }: { report: unknown; markdown:
   );
 }
 
-function ChecklistMatrix({ report }: { report: unknown }) {
+function ChecklistMatrix({ results }: { results: Results }) {
+  const { report, matrixFailures } = results;
   const matrix = React.useMemo(() => checklistMatrixView(report), [report]);
+  const warning = <ReadWarning title="점검 기준표" failures={matrixFailures} count={matrix?.rows.length ?? 0} />;
+  if (matrixFailures && !matrix?.rows.length) return warning;
   if (!matrix) return <Empty>이 실행에는 점검 기준표가 바인딩되지 않았습니다.</Empty>;
   return (
     <div className="grid gap-3 text-sm">
+      {warning}
       <div className="grid gap-1">
         <h3 className="font-medium">{matrix.title || "점검 기준표 항목별 결과"}</h3>
         <p className="break-all text-muted-foreground text-xs">
@@ -394,6 +438,7 @@ function ChecklistMatrix({ report }: { report: unknown }) {
           <code>{matrix.pdfSha256.slice(0, 16)}…</code> · catalog <code>{matrix.catalogDigest.slice(0, 16)}…</code> ·{" "}
           {matrix.bindingVersion}
         </p>
+        {matrixFailures > 0 && <p>아래 합계는 게시본의 기준표 전체 집계입니다.</p>}
         <div className="flex flex-wrap gap-1.5">
           {(["FAIL", "REVIEW", "PASS", "NOT_APPLICABLE"] as const).map((verdict) => (
             <Badge key={verdict} variant="outline" className="tabular-nums">
@@ -483,11 +528,22 @@ function ChecklistMatrix({ report }: { report: unknown }) {
   );
 }
 
-function ContractChecks({ report }: { report: unknown }) {
+function ContractChecks({ results }: { results: Results }) {
+  const { report, contractFailures, contractUnavailable } = results;
   const contract = React.useMemo(() => contractView(report), [report]);
+  const warning = (
+    <ReadWarning
+      title="계약 점검"
+      failures={contractFailures}
+      count={contract?.items.length ?? 0}
+      contractError={contractUnavailable}
+    />
+  );
+  if ((contractFailures || contractUnavailable) && !contract?.items.length) return warning;
   if (!contract) return <Empty>이 실행에는 호스트 계약 점검(contract_checks)이 없습니다.</Empty>;
   return (
     <div className="grid gap-2 text-sm">
+      {warning}
       <p className="text-muted-foreground text-xs">
         카탈로그 <code>{contract.catalogId || "—"}</code> · 수동 관측 규칙(sensitive_value, debug_disclosure,
         cors_credentials, directory_listing 등)의 판정은 host_contract 등급입니다.
@@ -527,9 +583,25 @@ function ContractChecks({ report }: { report: unknown }) {
   );
 }
 
-function Findings({ report }: { report: unknown }) {
-  const findings = React.useMemo(() => findingViews(report), [report]);
-  if (findings.length === 0) return <Empty>기록된 취약점이 없습니다.</Empty>;
+function Findings({ results }: { results: Results }) {
+  const { findings, findingFailures, detailUnavailable, snapshotFailures, snapshotConflicts } = results;
+  return (
+    <>
+      <ReadWarning title="취약점" failures={findingFailures} count={findings.length} omitted={detailUnavailable} />
+      {(snapshotFailures > 0 || snapshotConflicts > 0) && (
+        <p role="alert" className="text-amber-700 text-sm dark:text-amber-300">
+          증거 조회 오류
+          {snapshotFailures > 0 && ` · 스냅샷 파싱 실패 ${snapshotFailures}건`}
+          {snapshotConflicts > 0 && ` · 스냅샷 ID 충돌 ${snapshotConflicts}건`}
+        </p>
+      )}
+      {!findings.length && !findingFailures && !detailUnavailable && <Empty>기록된 취약점이 없습니다.</Empty>}
+      {findings.length > 0 && <FindingList findings={findings} />}
+    </>
+  );
+}
+
+function FindingList({ findings }: Pick<Results, "findings">) {
   return (
     <ul className="grid gap-2">
       {findings.map((finding) => (
@@ -589,6 +661,8 @@ function Findings({ report }: { report: unknown }) {
             <span className="text-muted-foreground">
               저장된 HTTP 증거 스냅샷 {finding.snapshots.length}건
               {finding.missingSnapshots > 0 && ` · 게시본에 없는 스냅샷 참조 ${finding.missingSnapshots}건`}
+              {finding.invalidSnapshotRefs > 0 && ` · 잘못된 참조 ${finding.invalidSnapshotRefs}건`}
+              {finding.conflictingSnapshots > 0 && ` · 충돌로 연결할 수 없는 참조 ${finding.conflictingSnapshots}건`}
             </span>
             {finding.snapshots.map((snap) => (
               <div key={snap.snapshotId} className="grid gap-0.5 rounded bg-muted/40 px-2 py-1">
@@ -649,6 +723,7 @@ export function PublishedReportView({
   /** When given, the post-run Layer 3 judge counts are read from the job server for this run. */
   runId?: string;
 }) {
+  const results = React.useMemo(() => readReportResults(report), [report]);
   return (
     <Tabs defaultValue="summary" className="grid gap-3">
       <TabsList aria-label="게시 보고서 보기" className="flex-wrap">
@@ -659,16 +734,16 @@ export function PublishedReportView({
         <TabsTrigger value="markdown">Markdown 보고서</TabsTrigger>
       </TabsList>
       <TabsContent value="summary">
-        <TargetSummary report={report} markdown={markdown} runId={runId} />
+        <TargetSummary results={results} markdown={markdown} runId={runId} />
       </TabsContent>
       <TabsContent value="checklist">
-        <ChecklistMatrix report={report} />
+        <ChecklistMatrix results={results} />
       </TabsContent>
       <TabsContent value="contract">
-        <ContractChecks report={report} />
+        <ContractChecks results={results} />
       </TabsContent>
       <TabsContent value="findings">
-        <Findings report={report} />
+        <Findings results={results} />
       </TabsContent>
       {/* Kept mounted so the published Markdown stays in the document while another view is open. */}
       <TabsContent value="markdown" forceMount className="data-[state=inactive]:hidden">

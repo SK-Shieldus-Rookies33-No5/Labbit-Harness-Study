@@ -8,6 +8,7 @@ import {
   formatTokenCount,
   layer3JudgeFromMarkdown,
   layer3JudgeFromSummary,
+  readReportResults,
   showsTierColumn,
   summaryCell,
   targetSummaryRows,
@@ -155,6 +156,65 @@ test("findings are ordered like the summary and cite only published snapshots", 
     quote: "",
   });
   assert.equal(first.missingSnapshots, 0);
+});
+
+test("published results distinguish empty, unavailable, corrupt and partially readable rows", () => {
+  const valid = report.vulnerabilities[0];
+  assert.equal(readReportResults({ vulnerabilities: [] }).findingFailures, 0);
+  assert.equal(readReportResults(report).findingFailures, 0);
+  assert.equal(readReportResults({ schema_version: "base-harness-approval-workflow-rev-1" }).findingFailures, 0);
+  assert.equal(readReportResults({ schema_version: "base-harness-export-1" }).findingFailures, 1);
+  assert.equal(
+    readReportResults({ vulnerabilities: [], finding_detail: { available: false } }).detailUnavailable,
+    true,
+  );
+  for (const vulnerabilities of [null, {}, "bad", [null], [{ finding: { verdict: ["PASS"] } }]]) {
+    const result = readReportResults({ vulnerabilities });
+    assert.equal(result.findingFailures, 1);
+    assert.deepEqual(result.findings, []);
+  }
+  const result = readReportResults({
+    vulnerabilities: [null, valid, {}],
+    contract: { items: [null, report.contract.items[0]] },
+    checklist_matrix: { rows: [null, report.checklist_matrix.rows[0]] },
+    evidence_snapshots: "broken",
+  });
+  assert.equal(result.findingFailures, 2);
+  assert.equal(result.contractFailures, 1);
+  assert.equal(result.matrixFailures, 1);
+  assert.equal(result.snapshotFailures, 1);
+  assert.equal(result.findings.length, 1);
+  assert.equal(targetSummaryRows(result.report).length, 2);
+  assert.equal(contractView(result.report).items.length, 1);
+  assert.equal(checklistMatrixView(result.report).rows.length, 1);
+});
+
+test("snapshot references separate missing, malformed and conflicting IDs independent of order", () => {
+  const valid = { snapshot_id: "good", note: "ok" };
+  const a = { snapshot_id: "same", masked_transaction: { response: { status: 200, body: "A" } } };
+  const b = { snapshot_id: "same", masked_transaction: { response: { status: 200, body: "B" } } };
+  const finding = { ...report.vulnerabilities[0], snapshot_ids: ["good", "absent", 12, "", "same"] };
+  for (const pair of [
+    [a, b, a],
+    [b, a, b],
+  ]) {
+    const result = readReportResults({
+      vulnerabilities: [finding],
+      evidence_snapshots: [valid, { note: "ok", snapshot_id: "good" }, ...pair, null],
+    });
+    assert.equal(result.snapshotFailures, 1);
+    assert.equal(result.snapshotConflicts, 1);
+    const [view] = result.findings;
+    assert.deepEqual(
+      view.snapshots.map((s) => s.snapshotId),
+      ["good"],
+    );
+    assert.equal(view.invalidSnapshotRefs, 2);
+    assert.equal(view.missingSnapshots, 1);
+    assert.equal(view.conflictingSnapshots, 1);
+  }
+  const [bad] = findingViews({ vulnerabilities: [{ ...finding, snapshot_ids: "good" }] });
+  assert.equal(bad.invalidSnapshotRefs, 1);
 });
 
 test("assurance tally keeps the published tier counts in tier order", () => {
