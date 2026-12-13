@@ -456,8 +456,9 @@ def test_rounds_stack_chronologically_with_verbatim_decisions_and_new_results() 
 def test_compaction_triggers_over_the_threshold_and_planning_continues() -> None:
     probe = _probe()
     tokens = [sum(estimate_tokens(m) for m in call) for call in probe]
-    reserve = 50
-    window = tokens[1] + reserve  # round 2 fits under the threshold, round 3 does not
+    # Keep the threshold at round two while allowing the compacted request to fit.
+    window = tokens[2]
+    reserve = window - tokens[1]
     assert tokens[2] > window - reserve >= tokens[1]
     keep = estimate_tokens(probe[2][3]) + estimate_tokens(probe[2][4])  # u2 + a2
     model = PiModel([go(1), go(2), go(3), go(4)],
@@ -495,10 +496,12 @@ def test_compaction_triggers_over_the_threshold_and_planning_continues() -> None
     assert compacted["status"] == again["status"] == pc.STATUS_COMPACTED
     assert compacted["tokens_before"] == tokens[2]
     assert compacted["estimated_tokens_after"] == sum(estimate_tokens(m) for m in third)
+    assert compacted["estimated_tokens_after"] <= window
     assert (compacted["first_kept_round"], compacted["compaction_count"]) == (2, 1)
     assert compacted["context_window"] == window and compacted["is_split_turn"] is False
     assert (again["first_kept_round"], again["compaction_count"]) == (3, 2)
     assert again["estimated_tokens_after"] == sum(estimate_tokens(m) for m in fourth)
+    assert again["estimated_tokens_after"] <= window
     state = planner.pi_transcripts.state("run")
     assert state.summary == "## Goal\nS2" and state.first_kept_round_index == 3
     assert state.compacted_message_count == 4
@@ -1026,12 +1029,13 @@ def go_decision():
 
 
 # (4) every summary attempt is a planner step with its usage; the step cap is enforced.
-def test_summary_attempts_are_planner_steps_with_usage_even_when_rejected() -> None:
+@pytest.mark.parametrize("reason", [FinishReason.LENGTH, FinishReason.REFUSAL, FinishReason.OTHER])
+def test_summary_attempts_are_planner_steps_with_usage_even_when_rejected(reason) -> None:
     probe = _drive_probe()
     window = _tokens(probe[2]) + 10
     reserve = window - _tokens(probe[1])
     keep = estimate_tokens(probe[2][3]) + estimate_tokens(probe[2][4])
-    rejected = ModelResponse(Message("assistant", "partial"), FinishReason.LENGTH,
+    rejected = ModelResponse(Message("assistant", "partial"), reason,
                              usage={"prompt_tokens": 900, "completion_tokens": 64})
     model = PiModel([go(1), go(2), go(3)], [rejected])
     sink = Sink()
@@ -1097,6 +1101,62 @@ def test_a_summary_that_does_not_shrink_the_request_is_not_kept() -> None:
     (event,) = sink.pi()
     assert (event["status"], event["reason"]) == (pc.STATUS_FAILED, "summary_not_smaller")
     assert model.calls[2] == probe[2]  # the fitting history was kept
+    assert planner.pi_transcripts.state("r").summary is None
+
+
+@pytest.mark.parametrize("original_fits", [True, False])
+def test_shorter_summary_that_breaks_client_budget_preserves_history(original_fits) -> None:
+    from base_harness.context_compaction import estimate_client_input_tokens
+
+    probe = _drive_probe()
+    original = probe[2]
+    keep = _tokens(original[3:5])
+    window = _tokens(original) + 10
+    # Fewer UTF-16 units, but three UTF-8 bytes per character on the wire.
+    summary = "한" * (_tokens(original[1:3]) * 2)
+    candidate = [original[0], u(pc.summary_message_text(summary)), *original[3:]]
+    model = PiModel([go(1), go(2), go(3)], [summary_reply(summary)])
+    budget = estimate_client_input_tokens(model, original, []) - (0 if original_fits else 1)
+    assert _tokens(candidate) < _tokens(original)
+    assert estimate_client_input_tokens(model, candidate, []) > budget
+    model.model_config = SimpleNamespace(
+        context_window_tokens=budget + 1000, context_output_reserve_tokens=1000,
+    )
+    sink = Sink()
+    planner = Planner(model, ToolRegistry())
+    objective = spec(PiCompactionConfig(
+        reserve_tokens=window - _tokens(probe[1]), keep_recent_tokens=keep,
+        context_window=window))
+    if original_fits:
+        drive(planner, objective, 3, sink=sink)
+        assert model.calls[2] == original
+        assert sink.steps == 4
+    else:
+        with pytest.raises(PlannerError, match="exceeds the client input budget"):
+            drive(planner, objective, 3, sink=sink)
+        assert len(model.calls) == 2 and sink.steps == 3
+    (event,) = sink.pi()
+    assert event["status"] == pc.STATUS_FAILED
+    assert event["client_preflight_over"] is not original_fits
+    assert planner.pi_transcripts.state("r").summary is None
+
+
+def test_when_neither_request_fits_the_window_no_summary_is_committed() -> None:
+    probe = _drive_probe()
+    window = _tokens(probe[1]) + 1
+    keep = _tokens(probe[2][3:5])
+    candidate = [probe[2][0], u(pc.summary_message_text("S")), *probe[2][3:]]
+    assert window < _tokens(candidate) < _tokens(probe[2])
+    model = PiModel([go(1), go(2)], [summary_reply("S")])
+    planner = Planner(model, ToolRegistry())
+    sink = Sink()
+    with pytest.raises(PlannerError, match="exceeds the planner context window"):
+        drive(planner, spec(PiCompactionConfig(
+            reserve_tokens=1, keep_recent_tokens=keep, context_window=window)), 3, sink=sink)
+    (event,) = sink.pi()
+    assert event["status"] == pc.STATUS_FAILED
+    assert event["estimated_tokens_after"] == _tokens(candidate)
+    assert len(model.calls) == 2 and sink.steps == 3
     assert planner.pi_transcripts.state("r").summary is None
 
 

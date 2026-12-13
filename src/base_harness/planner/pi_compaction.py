@@ -1483,21 +1483,30 @@ class PlannerPiTranscripts:
             if estimate.tokens > window:
                 raise
             return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
-        compacted = [
-            projected[0], CompactionSummaryMessage(result.summary).to_message(),
-            *conversation[result.first_kept_index:], draft_message,
+        # Check the actual projected text before changing the transcript. Fewer UTF-16
+        # units need not mean fewer bytes on the wire, and the old context can have a
+        # provider usage estimate that is lower than a full character recount.
+        summary = scrub_text(result.summary, withholding, structured=False)
+        candidate = [
+            projected[0], CompactionSummaryMessage(summary).to_message(),
+            *conversation[result.first_kept_index:], draft_message, *extra_messages,
         ]
         before_full = sum(estimate_tokens(m) for m in request)
-        after_full = sum(estimate_tokens(m) for m in (*compacted, *extra_messages))
-        if after_full >= before_full:
-            # A summary as large as what it replaces would only lose detail.
+        after_full = sum(estimate_tokens(m) for m in candidate)
+        failure = None
+        if max(result.estimated_tokens_after, after_full) >= before_full:
+            failure = "the summary does not reduce the planner context"
+            event["reason"] = "summary_not_smaller"
+        elif after_full > window:
+            failure = "the summary exceeds the planner context window"
+        elif client_over is not None and client_over(candidate):
+            failure = "the summary exceeds the client input budget"
+        if failure is not None:
             if on_event is not None:
-                on_event(status=STATUS_FAILED, reason="summary_not_smaller",
-                         error="the summary does not reduce the planner context",
-                         estimated_tokens_after=after_full,
+                on_event(status=STATUS_FAILED, error=failure, estimated_tokens_after=after_full,
                          compaction_count=compactions, **event)
-            if estimate.tokens > window:
-                raise PiCompactionError("the summary does not reduce the planner context")
+            if estimate.tokens > window or client_refuses:
+                raise PiCompactionError(failure)
             return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
         with self._lock:
             current = self._current(run_id, epoch)
@@ -1510,7 +1519,7 @@ class PlannerPiTranscripts:
         if on_event is not None:
             on_event(
                 status=STATUS_COMPACTED,
-                estimated_tokens_after=result.estimated_tokens_after,
+                estimated_tokens_after=after_full,
                 first_kept_round=first_kept if first_kept is not None else round_index,
                 compaction_count=compactions,
                 is_split_turn=result.is_split_turn,
