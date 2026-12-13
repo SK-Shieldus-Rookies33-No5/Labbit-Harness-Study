@@ -118,6 +118,7 @@ from .iterative import (
     validate_decision_payload,
     wait_before_in_round_retry,
 )
+from .projection import LedgerProjector, SlidingWindowProjector
 from .restricted import RestrictedCatalog
 from .round_session import PlannerRoundSession, RoundTurn, planner_delta_rounds
 
@@ -558,8 +559,14 @@ class Planner:
         lineage_prompt_names: Mapping[str, str] | None = None,
         lineage_card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         cross_round_session: bool = True,
+        ledger_projector: LedgerProjector | None = None,
     ) -> None:
         self._model = model
+        # Planner view of the intent ledger in lineage mode (Iteration 49). The default sliding
+        # window is `fold_planner_ledger` byte for byte; StablePrefixProjector is opt-in.
+        self._ledger_projector: LedgerProjector = (
+            ledger_projector if ledger_projector is not None else SlidingWindowProjector()
+        )
         # Cross-round conversation for a model that resumes sessions or that opted in to being
         # sent it whole (transcript replay, bounded by the client's own round count); inert for
         # every other.
@@ -1061,6 +1068,7 @@ class Planner:
                 card_overrides=self._lineage_card_overrides,
                 minimal_context=minimal_context,
                 final_review_sweep=final_review_sweep,
+                ledger_projector=self._ledger_projector,
             )
 
         messages = decision_messages()

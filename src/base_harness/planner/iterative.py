@@ -148,6 +148,7 @@ from .bola_queue import (
 )
 from .input_queue import build_sqli_input_queue, payload_intent_ids, restrict_intent_ids
 from .ledger_folding import fold_planner_ledger
+from .projection import LedgerProjector
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
@@ -1363,6 +1364,7 @@ def build_decision_messages(
     card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     minimal_context: bool = False,
     final_review_sweep: Mapping[str, Any] | None = None,
+    ledger_projector: LedgerProjector | None = None,
 ) -> list[Message]:
     """Construct system and user messages for one iterative planning round.
 
@@ -1375,6 +1377,8 @@ def build_decision_messages(
     Lineage mode then folds the older settled `intent_ledger` cards of the planner view
     (`ledger_folding.fold_planner_ledger`); `minimal_context` folds every card and drops the
     overlay detail, for the one retry after a model refusal. Neither touches the stored records.
+    `ledger_projector` replaces that fold with `LedgerProjector.project` (Iteration 49); None
+    keeps the direct `fold_planner_ledger` call.
 
     `final_review_sweep` is the engine's sweep marker of a final REVIEW sweep round (ENH-02);
     it is handed to the payload builder in lineage mode and ignored otherwise.
@@ -1821,10 +1825,17 @@ def build_decision_messages(
             )
         # Iteration 29: the planner view of the ledger, after every ID check above read the
         # complete one. A run inside the window keeps its bytes.
-        user_payload = dict(fold_planner_ledger(
-            user_payload, planning_round=round_index,
-            pinned_intent_ids=_ledger_pins(spec, state), minimal=minimal_context,
-        ))
+        if ledger_projector is None:
+            user_payload = dict(fold_planner_ledger(
+                user_payload, planning_round=round_index,
+                pinned_intent_ids=_ledger_pins(spec, state), minimal=minimal_context,
+            ))
+        else:
+            user_payload = dict(ledger_projector.project(
+                user_payload, current_round=round_index,
+                pinned_ids=_ledger_pins(spec, state), minimal=minimal_context,
+                system_bytes=len(system_prompt.encode("utf-8")),
+            ))
     if payload_out is not None:
         payload_out.update(user_payload)
     if input_budget is None:

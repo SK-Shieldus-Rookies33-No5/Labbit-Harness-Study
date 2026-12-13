@@ -1,0 +1,358 @@
+"""Iteration 49 Track A: the `LedgerProjector` seam and the stable-prefix ledger projection.
+
+Contract owners: `planner/projection.py` (`SlidingWindowProjector`, `StablePrefixProjector`), the
+projector call in `planner/iterative.py` (`build_decision_messages`) and the `ledger_projector`
+argument of `Planner` (`planner/planning.py`). What a failure means for a user: the default
+planner view of a long intent-lineage run changes its bytes (breaking recorded fixtures and the
+prompt cache); an opt-in stable-prefix run rewrites an old folded round (losing the cached
+prefix), folds work that is still open, or restores a round whose cards no longer match what
+was folded.
+
+Expected values come from the inputs written in each test (which rounds are old, settled,
+unresolved, pinned or linked to an open requirement) and from the Iteration 49 brief (protect the
+newest 2 rounds, fold only past the byte threshold, one recall per turn), never from the
+projection code. The sliding-window reference is the unchanged `fold_planner_ledger`.
+
+Scripted models only: nothing here shows a provider's prompt cache hit rate (AGENTS.md).
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from typing import Any
+
+import lineage_fakes as fx
+import pytest
+from test_intent_lineage_integration import (
+    HOST,
+    LINEAGE,
+    TARGET,
+    RoundPlanner,
+    ScriptWorker,
+    _registry,
+)
+from test_planner_context_folding import (
+    BLOCKED,
+    NOT_CLEAN,
+    OPEN_WORK,
+    REVIEW_OPEN,
+    REVIEW_RESOLVED,
+    SKIPPED,
+    _fill,
+    long_run,
+    unfolded,
+)
+
+from base_harness.context_compaction import compact_planner_payload
+from base_harness.engine import ExplorationEngine
+from base_harness.planner import Planner
+from base_harness.planner.ledger_folding import FOLDED_SUMMARY_KEY, fold_planner_ledger
+from base_harness.planner.projection import (
+    RECALLED_KEY,
+    LedgerProjector,
+    SlidingWindowProjector,
+    StablePrefixProjector,
+)
+from base_harness.types import AssurancePolicy, ObjectiveSpec, RunConstraints, ScopeSpec
+from base_harness.worker_profiles import load_snapshot
+
+# `long_run` (test_planner_context_folding's fixture) holds an unresolved card in rounds 2-6:
+# s2_3 REVIEW, s3_3 REVIEW (later settled again by s7_3, which the stable projector does not
+# count as closing it), s4_4 blocked, s5_4 not clean, s6_4 skipped. s1_0 is pinned by the caller
+# and the builder's overlay keeps the newest three rounds' records active (pinned).
+PINS = {OPEN_WORK}
+RUN, PLAN = 12, 13          # rounds 1-12 ran; 10-12 are in the overlay, 11-12 are recent
+FOLDABLE = [7, 8, 9]
+
+
+def wire(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def markers(payload: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    return {row["folded_round"]: row for row in payload["intent_ledger"]
+            if isinstance(row, dict) and "folded_round" in row}
+
+
+def full_cards(payload: dict[str, Any], rnd: int) -> list[dict[str, Any]]:
+    return [card for card in payload["intent_ledger"] if card.get("round") == rnd]
+
+
+def digest(cards: list[dict[str, Any]]) -> str:
+    text = json.dumps(cards, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def project(projector, records, planning, **kwargs):
+    kwargs.setdefault("pinned_ids", PINS)
+    return projector.project(unfolded(records, planning), current_round=planning, **kwargs)
+
+
+# ========================================================================= SlidingWindowProjector
+
+
+@pytest.mark.parametrize("minimal", [False, True])
+@pytest.mark.parametrize("planning", [3, 7, 12, 25])
+def test_sliding_window_is_fold_planner_ledger_byte_for_byte(planning, minimal):
+    records = long_run(planning - 1)
+    expected = fold_planner_ledger(unfolded(records, planning), planning_round=planning,
+                                   pinned_intent_ids=PINS, minimal=minimal)
+    actual = project(SlidingWindowProjector(), records, planning, minimal=minimal,
+                     threshold_bytes=1, system_bytes=10**6)
+    assert wire(actual) == wire(dict(expected))
+
+
+def test_projectors_satisfy_the_protocol_and_sliding_window_refuses_recall():
+    assert isinstance(SlidingWindowProjector(), LedgerProjector)
+    assert isinstance(StablePrefixProjector(), LedgerProjector)
+    payload = unfolded(long_run(9), 10)
+    with pytest.raises(ValueError, match="not supported by SlidingWindowProjector"):
+        SlidingWindowProjector().recall(payload, payload, 1)
+
+
+# ========================================================================= StablePrefixProjector
+
+
+def test_no_fold_below_the_threshold_and_no_threshold_means_no_fold():
+    records = long_run(9)
+    payload = unfolded(records, 10)
+    size = len(wire(payload))
+    for projector in (StablePrefixProjector(), StablePrefixProjector(threshold_bytes=size)):
+        out = project(projector, records, 10)
+        assert wire(out) == wire(payload)
+        assert projector.folded == {}
+
+
+def test_crossing_the_threshold_batch_folds_every_eligible_round_once():
+    records = long_run(RUN)
+    payload = unfolded(records, PLAN)
+    before = copy.deepcopy(payload)
+    projector = StablePrefixProjector(threshold_bytes=len(wire(payload)) - 1)
+    out = projector.project(payload, current_round=PLAN, pinned_ids=PINS)
+    assert payload == before                                       # never mutated
+    assert sorted(markers(out)) == FOLDABLE
+    assert sorted(projector.folded) == FOLDABLE
+    for rnd in (1, 2, 3, 4, 5, 6, 10, 11, 12):
+        assert full_cards(out, rnd) == full_cards(payload, rnd), rnd
+    for rnd, marker in markers(out).items():
+        cards = full_cards(payload, rnd)
+        assert marker["sha256"] == digest(cards)
+        assert marker["folded"] is True
+        assert [row["id"] for row in marker["intents"]] == [card["id"] for card in cards]
+        assert len(wire(marker)) < len(wire({"x": cards}))
+    assert len(wire(out)) < len(wire(payload))
+    assert FOLDED_SUMMARY_KEY in out
+
+
+@pytest.mark.parametrize("unresolved", [REVIEW_OPEN, REVIEW_RESOLVED, BLOCKED, NOT_CLEAN, SKIPPED])
+def test_unresolved_cards_keep_their_round(unresolved):
+    records = long_run(RUN)
+    projector = StablePrefixProjector(threshold_bytes=1)
+    out = project(projector, records, PLAN)
+    assert sorted(markers(out)) == FOLDABLE
+    rnd = int(unresolved[1:].split("_")[0])
+    assert rnd not in markers(out)
+    assert unresolved in {card.get("id") for card in out["intent_ledger"]}
+
+
+def test_recent_rounds_and_pinned_ids_are_protected():
+    # Without the overlay, only the projector's own protection keeps rounds 10-12.
+    payload = {**unfolded(long_run(RUN), PLAN), "active_intent_contexts": []}
+
+    def folded(pinned_ids, **kwargs):
+        projector = StablePrefixProjector(threshold_bytes=1, **kwargs)
+        return sorted(markers(projector.project(payload, current_round=PLAN,
+                                                pinned_ids=pinned_ids)))
+    assert folded(()) == [1, 7, 8, 9, 10]                          # 11 and 12 are recent
+    assert folded({OPEN_WORK, "s8_2"}) == [7, 9, 10]
+    assert folded((), protect_recent_rounds=4) == [1, 7, 8]
+    assert folded((), protect_recent_rounds=0) == [1, 7, 8, 9, 10, 11, 12]
+
+
+def test_rounds_linked_to_open_requirements_stay_full():
+    payload = unfolded(long_run(RUN), PLAN)
+    for card in payload["intent_ledger"]:
+        if card["round"] in (7, 8):
+            card["requirement_ids"] = ["U1"] if card["round"] == 7 else ["U1", "U2"]
+    payload["requirement_progress"] = {"U1": {"status": "satisfied"}, "U2": {"status": "open"}}
+    out = StablePrefixProjector(threshold_bytes=1).project(
+        payload, current_round=PLAN, pinned_ids=PINS)
+    assert sorted(markers(out)) == [7, 9]
+    del payload["requirement_progress"]                            # nothing known closed
+    out = StablePrefixProjector(threshold_bytes=1).project(
+        payload, current_round=PLAN, pinned_ids=PINS)
+    assert sorted(markers(out)) == [9]
+
+
+def test_cached_markers_stay_byte_identical_and_keep_the_prefix():
+    projector = StablePrefixProjector(threshold_bytes=20_000)
+    views = []
+    for planning in range(8, 16):
+        views.append(project(projector, long_run(planning - 1), planning, pinned_ids=()))
+    seen: dict[int, bytes] = {}
+    for view in views:
+        for rnd, marker in markers(view).items():
+            seen.setdefault(rnd, wire(marker))
+            assert wire(marker) == seen[rnd], rnd
+    assert len(seen) >= 3
+    # Once round 1 folds, every later view starts with the same bytes up to past its marker.
+    first = next(i for i, v in enumerate(views) if 1 in markers(v))
+    head = [wire(v) for v in views[first:]]
+    marker_end = head[0].index(seen[1]) + len(seen[1])
+    for a, b in zip(head, head[1:], strict=False):
+        assert len(os.path.commonprefix([a, b])) >= marker_end
+
+
+def test_sliding_window_rewrites_its_prefix_where_stable_prefix_does_not():
+    """The point of the projector: the sliding fold shifts its summary on every round."""
+    stable = StablePrefixProjector(threshold_bytes=20_000)
+    sliding = SlidingWindowProjector()
+
+    def common(projector):
+        views = [wire(project(projector, long_run(p - 1), p, pinned_ids=()))
+                 for p in range(12, 16)]
+        return sum(len(os.path.commonprefix([a, b])) for a, b in zip(views, views[1:],
+                                                                      strict=False))
+    assert common(stable) > common(sliding)
+
+
+def test_changed_cards_or_new_pin_unapply_a_cached_marker_without_rewriting_it():
+    records = long_run(RUN)
+    projector = StablePrefixProjector(threshold_bytes=1)
+    project(projector, records, PLAN)
+    cached = copy.deepcopy(projector.folded[7])
+    out = project(projector, records, PLAN, pinned_ids={OPEN_WORK, "s7_0"})
+    assert 7 not in markers(out) and projector.folded[7] == cached
+    payload = unfolded(records, PLAN)
+    full_cards(payload, 7)[0]["subject"] = "changed"
+    out = projector.project(payload, current_round=PLAN, pinned_ids=PINS)
+    assert 7 not in markers(out) and projector.folded[7] == cached
+    out = project(projector, records, PLAN)                        # back as it was: reapplied
+    assert wire(markers(out)[7]) == wire(cached)
+
+
+def test_minimal_mode_is_the_sliding_minimal_view_and_leaves_the_cache():
+    records = long_run(RUN)
+    projector = StablePrefixProjector(threshold_bytes=1)
+    project(projector, records, PLAN)
+    cache = copy.deepcopy(projector.folded)
+    out = project(projector, records, PLAN, minimal=True)
+    expected = fold_planner_ledger(unfolded(records, PLAN), planning_round=PLAN,
+                                   pinned_intent_ids=PINS, minimal=True)
+    assert wire(out) == wire(dict(expected))
+    assert projector.folded == cache
+
+
+def test_projected_ledger_keeps_the_compaction_identities():
+    records = long_run(30)
+    payload = unfolded(records, 31)
+    out = StablePrefixProjector(threshold_bytes=1).project(
+        payload, current_round=31, pinned_ids=PINS)
+    assert markers(out)
+    assert out["intent_ledger_total"] == payload["intent_ledger_total"]
+    result = compact_planner_payload(out, target_tokens=2_000, system_tokens=0, tool_tokens=0,
+                                     aggressive=True, mode="reactive")
+    assert result.payload["intent_ledger_total"] == payload["intent_ledger_total"]
+
+
+# ================================================================================ recall
+
+
+def _folded_view():
+    full = unfolded(long_run(RUN), PLAN)
+    projector = StablePrefixProjector(threshold_bytes=1)
+    return projector, full, projector.project(full, current_round=PLAN, pinned_ids=PINS)
+
+
+def test_recall_restores_the_exact_full_cards():
+    projector, full, view = _folded_view()
+    out = projector.recall(view, full, 7)
+    assert out[RECALLED_KEY] == {"round": 7, "cards": full_cards(full, 7)}
+    assert {k: v for k, v in out.items() if k != RECALLED_KEY} == view
+    assert RECALLED_KEY not in view
+
+
+def test_recall_rejects_unknown_round_and_a_second_recall():
+    projector, full, view = _folded_view()
+    for rnd in (2, 12, 99):                                        # protected, recent, absent
+        with pytest.raises(ValueError, match="unknown or repeated"):
+            projector.recall(view, full, rnd)
+    once = projector.recall(view, full, 7)
+    with pytest.raises(ValueError, match="unknown or repeated"):
+        projector.recall(once, full, 8)
+
+
+def test_recall_rejects_a_tampered_digest_or_changed_cards():
+    projector, full, view = _folded_view()
+    tampered = copy.deepcopy(view)
+    markers(tampered)[7]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="does not match"):
+        projector.recall(tampered, full, 7)
+    changed = copy.deepcopy(full)
+    full_cards(changed, 7)[1]["end"] = "redacted"
+    with pytest.raises(ValueError, match="does not match"):
+        projector.recall(view, changed, 7)
+    missing = {**full, "intent_ledger": [c for c in full["intent_ledger"] if c["round"] != 7]}
+    with pytest.raises(ValueError, match="does not match"):
+        projector.recall(view, missing, 7)
+
+
+def test_recall_over_budget_fails_explicitly():
+    projector, full, view = _folded_view()
+    size = len(wire(projector.recall(view, full, 7)))
+    assert projector.recall(view, full, 7, budget_bytes=size)
+    with pytest.raises(ValueError, match="exceeds input budget"):
+        projector.recall(view, full, 7, budget_bytes=size - 1)
+    with pytest.raises(ValueError, match="exceeds input budget"):
+        projector.recall(view, full, 7, budget_bytes=size, system_bytes=1)
+
+
+# ============================================================================ Planner wiring
+
+
+def _run(model: RoundPlanner, projector=None):
+    kwargs = {} if projector is None else {"ledger_projector": projector}
+    planner = Planner(model, _registry(), snapshot=load_snapshot(), **kwargs)
+    engine = ExplorationEngine(
+        planner, ScriptWorker(), lineage_host=fx.FakeLineageHost(),
+        document_reader=lambda _id, _digest: "doc text", assurance_policy=AssurancePolicy(),
+    )
+    spec = ObjectiveSpec(
+        "Assess the target", scope=ScopeSpec(allowed_hosts=(HOST,), target_urls=(TARGET + "/",)),
+        constraints=RunConstraints(
+            max_rounds=max(model.rounds) + 1, max_total_steps=400, max_total_intents=200,
+            max_total_tool_calls=400, max_intents_per_round=8, max_run_seconds=None,
+            context_mode=LINEAGE, max_consecutive_planner_errors=0,
+        ),
+    )
+    engine.run(spec, run_id=fx.RUN_ID, on_event=lambda _event: None)
+    return model
+
+
+def test_planner_default_and_explicit_sliding_window_send_the_same_bytes():
+    default = _run(RoundPlanner(_fill(9)))
+    explicit = _run(RoundPlanner(_fill(9)), SlidingWindowProjector())
+    assert default.payloads.keys() == explicit.payloads.keys()
+    for rnd in default.payloads:
+        assert wire(default.payloads[rnd]) == wire(explicit.payloads[rnd]), rnd
+
+
+def test_planner_with_stable_prefix_projector_sends_markers():
+    default = _run(RoundPlanner(_fill(9)))
+    stable = _run(RoundPlanner(_fill(9)), StablePrefixProjector(threshold_bytes=1))
+    payload = stable.payloads[9]                       # rounds 1-8 ran; 7 and 8 are recent
+    folded = markers(payload)
+    assert folded and {7, 8}.isdisjoint(folded)
+    assert [row["id"] for rnd in sorted(folded) for row in folded[rnd]["intents"]] == [
+        f"fill{rnd}" for rnd in sorted(folded)]
+    assert payload["intent_ledger_total"] == default.payloads[9]["intent_ledger_total"] == 8
+    assert "folded_round" not in json.dumps(default.payloads[9])
+    # A marker sent in an earlier round reaches the later round byte for byte.
+    for rnd in range(2, 10):
+        earlier = markers(stable.payloads[rnd - 1])
+        for key, marker in markers(stable.payloads[rnd]).items():
+            if key in earlier:
+                assert wire(marker) == wire(earlier[key])
