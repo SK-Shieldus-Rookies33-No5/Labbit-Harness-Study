@@ -370,6 +370,10 @@ class ProposalLedger:
         `issued_intent_ids`. Empty means the reviews may be applied."""
         if action not in ACTIONS:
             return ["unknown decision action"]
+        if isinstance(issued_intent_ids, (str, bytes)) or not isinstance(
+            issued_intent_ids, Collection,
+        ):
+            return ["issued_intent_ids must be a collection of intent IDs"]
         errors, valid = self._shape_errors(reviews)
         issued = set(issued_intent_ids)
         for position, review in valid:
@@ -383,11 +387,18 @@ class ProposalLedger:
                 errors.append(f"{where}: defer is not allowed on complete")
         return errors
 
-    def apply_reviews(self, reviews: Sequence[ProposalReview]) -> None:
-        """Record validated reviews. Action-independent checks are repeated here; the caller
-        must have run `validate_reviews` for the action-dependent ones."""
-        errors, valid = self._shape_errors(reviews)
+    def apply_reviews(
+        self, reviews: Sequence[ProposalReview], *, action: str,
+        issued_intent_ids: Collection[str] = (),
+    ) -> None:
+        """Record the reviews of a decision with `action` that issued `issued_intent_ids`.
+
+        The full `validate_reviews` gate runs first; on any violation nothing is recorded."""
+        errors = self.validate_reviews(
+            reviews, action=action, issued_intent_ids=issued_intent_ids,
+        )
         _require(not errors, "invalid proposal reviews: " + "; ".join(errors))
+        _, valid = self._shape_errors(reviews)
         for _, review in valid:
             self._state[review.proposal_id] = {
                 "status": _SETTLED_PROPOSAL.get(review.verdict, "pending"),
@@ -869,55 +880,120 @@ class QuestionLedger:
     # -------------------------------------------------------------- persistence
 
     def to_records(self) -> dict[str, Any]:
-        return {
+        """JSON-native records (lists, not tuples): what a store writes and reads back."""
+        records = {
             "version": _RECORD_VERSION,
             "questions": [asdict(q) for q in self._questions.values()],
             "status": {q: dict(s) for q, s in self._status.items()},
             "answers": [asdict(a) for a in self._answers.values()],
         }
+        loaded: dict[str, Any] = json.loads(json.dumps(records, ensure_ascii=False))
+        return loaded
 
     @classmethod
-    def from_records(cls, records: Mapping[str, Any]) -> QuestionLedger:
-        """Rebuild a ledger. Answers were verified when recorded; the record set itself is
-        re-validated (types, order, references), and `load_sqlite` checks its digest."""
+    def from_records(
+        cls, records: Mapping[str, Any], *, access: Mapping[str, AccessLedger] | None = None,
+    ) -> QuestionLedger:
+        """Rebuild a ledger, re-validating every record as if it were new.
+
+        Questions reopen in order through `open_question`; every answer and evidence item is
+        rebuilt through its validating constructor; evidence must agree across answers (one
+        digest per source, one quote and offset per cited line); every status row must be one
+        the ledger itself could have produced (an excluded question has origins, a resolved
+        one cites an eligible answer, only resolved cites `by`). When `access` (intent ID ->
+        that task's `AccessLedger`) is given, every answer's evidence is verified against it
+        again. Any violation raises `CoreCompatError`.
+        """
         _require(isinstance(records, Mapping), "records must be a mapping")
         _require(records.get("version") == _RECORD_VERSION, "unknown question record version")
         _require(
             set(records) == {"version", "questions", "status", "answers"},
             "unexpected question record fields",
         )
+        _require(access is None or isinstance(access, Mapping), "access must be a mapping")
+
+        def listed(value: Any, name: str) -> list[Any]:
+            _require(type(value) is list, f"{name} must be a list")
+            return value
+
+        def row_of(value: Any, fields: set[str], name: str) -> Mapping[str, Any]:
+            _require(isinstance(value, Mapping) and set(value) == fields, f"invalid {name} record")
+            return value
+
         ledger = cls()
         try:
-            for row in records["questions"]:
+            for raw in listed(records["questions"], "questions"):
+                row = row_of(raw, {"id", "ask", "criterion", "origins", "checks"}, "question")
                 ledger.open_question(InvestigationQuestion(**{
-                    **row, "origins": tuple(row["origins"]), "checks": tuple(row["checks"]),
+                    **row, "origins": tuple(listed(row["origins"], "origins")),
+                    "checks": tuple(listed(row["checks"], "checks")),
                 }))
-            for row in records["answers"]:
-                answer = QuestionAnswer(**{
-                    **row, "evidence": tuple(QuestionEvidence(**e) for e in row["evidence"]),
-                })
+            source_digest: dict[str, str] = {}
+            line_text: dict[tuple[str, int], tuple[str, int]] = {}
+            for raw in listed(records["answers"], "answers"):
+                row = row_of(raw, {
+                    "question_id", "intent_id", "round_index", "finding", "evidence", "gap",
+                    "blocked_by",
+                }, "answer")
+                evidence = tuple(
+                    QuestionEvidence(**row_of(
+                        e, {"source", "line", "quote", "offset", "sha256"}, "evidence",
+                    ))
+                    for e in listed(row["evidence"], "evidence")
+                )
+                answer = QuestionAnswer(**{**row, "evidence": evidence})
                 _require(answer.question_id in ledger._questions, "answer to unknown question")
                 key = (answer.question_id, answer.intent_id)
                 _require(key not in ledger._answers, "duplicate answer record")
+                for item in evidence:
+                    _require(
+                        source_digest.setdefault(item.source, item.sha256) == item.sha256,
+                        "evidence records disagree on a source digest",
+                    )
+                    _require(
+                        line_text.setdefault((item.source, item.line), (item.quote, item.offset))
+                        == (item.quote, item.offset),
+                        "evidence records disagree on a cited line",
+                    )
+                if access is not None and evidence:
+                    task_access = access.get(answer.intent_id)
+                    _require(
+                        isinstance(task_access, AccessLedger),
+                        "no access ledger for a restored answer with evidence",
+                    )
+                    assert task_access is not None
+                    task_access.verify_evidence_access(evidence)
                 ledger._answers[key] = answer
             status = records["status"]
             _require(
                 isinstance(status, Mapping) and set(status) == set(ledger._questions),
                 "status records do not match the questions",
             )
-            for q, row in status.items():
+            for q, raw in status.items():
+                row = row_of(raw, {"status", "by", "reason"}, "question status")
+                state, by, reason = row["status"], row["by"], row["reason"]
                 _require(
-                    isinstance(row, Mapping) and set(row) == {"status", "by", "reason"}
-                    and row["status"] in QUESTION_STATUSES,
+                    state in QUESTION_STATUSES and type(by) is str and type(reason) is str,
                     "invalid question status record",
                 )
-                if row["status"] == "resolved":
-                    answer = ledger._answers.get((q, row["by"]))
+                if state == "open":
+                    _require(by == "" and reason == "", "an open question has no judgment")
+                else:
+                    _text(reason, "status reason", limit=MAX_TEXT_CHARS)
+                if state == "excluded":
+                    _require(
+                        bool(ledger._questions[q].origins) and by == "",
+                        "cannot exclude a required objective question",
+                    )
+                if state == "resolved":
+                    answer = ledger._answers.get((q, by))
                     _require(
                         answer is not None and answer.eligible,
                         "resolved without eligible answer",
                     )
-                ledger._status[q] = {k: str(row[k]) for k in ("status", "by", "reason")}
+                elif state != "open":
+                    _require(by == "", "only a resolved judgment cites by")
+                ledger._status[q] = {"status": state, "by": by, "reason": reason}
         except (KeyError, TypeError) as exc:
             raise CoreCompatError("malformed question records") from exc
         return ledger
@@ -947,8 +1023,12 @@ class QuestionLedger:
         return digest
 
     @classmethod
-    def load_sqlite(cls, path: str | Path) -> QuestionLedger:
-        """Open `path` read-only and rebuild the ledger, failing closed on a digest mismatch."""
+    def load_sqlite(
+        cls, path: str | Path, *, access: Mapping[str, AccessLedger] | None = None,
+    ) -> QuestionLedger:
+        """Open `path` read-only and rebuild the ledger through `from_records`, failing closed
+        on a digest mismatch. The digest is unkeyed (it detects corruption, not a forger who
+        rewrites it), so the records are fully re-validated as well."""
         uri = f"{Path(path).resolve().as_uri()}?mode=ro"
         try:
             with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -963,7 +1043,7 @@ class QuestionLedger:
         except ValueError as exc:
             raise CoreCompatError("question records are not JSON") from exc
         _require(meta.get("records_sha256") == _digest(records), "question records digest mismatch")
-        return cls.from_records(records)
+        return cls.from_records(records, access=access)
 
 
 # --------------------------------------------------------------------------- axis 5: projection
@@ -1021,11 +1101,17 @@ def restore_answers(
     question_packets: Sequence[Mapping[str, Any]],
     staged: Mapping[tuple[int, str, str, str], str],
 ) -> list[dict[str, Any]]:
-    """Copies of the packets with every staged reference restored; fails closed on a missing
-    entry, a malformed reference or a digest mismatch."""
+    """Copies of the packets with every staged reference restored.
+
+    Every entry of `staged` must be consumed exactly once by its own reference: fails closed
+    on a missing entry, a malformed or repeated reference, a digest mismatch, and a staged
+    entry whose reference was deleted or replaced inline."""
+    _require(isinstance(staged, Mapping), "staged must be the store from stage_answers")
     out = copy.deepcopy([dict(p) for p in question_packets])
+    consumed: set[tuple[Any, ...]] = set()
     for packet in out:
         rnd = packet.get("round")
+        _require(type(rnd) is int, "packet round must be an integer")
         for task in _intents(packet):
             for q, answer in _answers_of(task).items():
                 ref = answer.get("finding")
@@ -1036,12 +1122,19 @@ def restore_answers(
                     set(ref) == {ANSWER_REF_KEY} and type(digest) is str,
                     "malformed staged answer reference",
                 )
-                value = staged.get((rnd, str(task.get("id")), q, digest))  # type: ignore[arg-type]
+                key = (rnd, str(task.get("id")), q, digest)
+                _require(key not in consumed, "staged answer reference repeated")
+                value = staged.get(key)  # type: ignore[call-overload]
                 _require(
                     type(value) is str and _sha256_text(value) == digest,
                     "missing or mismatched staged answer",
                 )
+                consumed.add(key)
                 answer["finding"] = value  # type: ignore[index]
+    _require(
+        consumed == set(staged),
+        "a staged answer reference was deleted or replaced inline",
+    )
     return out
 
 
@@ -1088,8 +1181,9 @@ def _without_findings(packet: Mapping[str, Any], marker: Mapping[str, Any]) -> d
 @dataclass
 class _Turn:
     round_index: int
-    full: dict[str, Any]
-    projected: dict[str, Any]
+    projected: dict[str, Any]  # the native projector's view of this turn's cards
+    output_sha256: str  # digest of the history `project` returned
+    packet_sha256: dict[int, str]  # full-packet digest of every input round
     originals: dict[int, dict[str, Any]] = field(default_factory=dict)
     recalled: bool = False
 
@@ -1110,8 +1204,12 @@ class BudgetedAnswerProjector:
             isinstance(projector, LedgerProjector) and hasattr(projector, "folded"),
             "expected a StablePrefixProjector",
         )
+        _require(hasattr(projector, "__dict__"), "projector state must be restorable")
         self.projector = projector
         self._turn: _Turn | None = None
+        # Full-packet digest of every round ever folded: such a round may later be shown
+        # unfolded (pinned again) but never with different content.
+        self._folded_packets: dict[int, str] = {}
 
     @staticmethod
     def pins(view: Mapping[str, Any], cards: Sequence[Mapping[str, Any]]) -> set[str]:
@@ -1161,38 +1259,60 @@ class BudgetedAnswerProjector:
             "project takes the full history, not a projected one",
         )
         cards = [card for packet in packets for card in answer_cards(packet)]
+        by_round = {p["round"]: p for p in packets}
+        packet_sha256 = {rnd: _digest(p) for rnd, p in by_round.items()}
+        for rnd, digest in self._folded_packets.items():
+            _require(
+                packet_sha256.get(rnd) == digest,
+                "a previously folded round changed or disappeared",
+            )
+        pins = self.pins(view, cards)
         full = {"intent_ledger": cards}
         excess = system_bytes + _size(packets) - threshold_bytes
         ledger_bytes = _size(full)
         limit = ledger_bytes if excess <= 0 else max(1, ledger_bytes - excess)
-        projected = self.projector.project(
-            full, current_round=round_index, pinned_ids=self.pins(view, cards),
-            threshold_bytes=limit,
-        )
-        markers = {
-            row["folded_round"]: row for row in projected.get("intent_ledger", ())
-            if isinstance(row, Mapping) and type(row.get("folded_round")) is int
-        }
-        turn = _Turn(round_index=round_index, full=full, projected=projected)
-        out: list[dict[str, Any]] = []
-        for packet in packets:
-            marker = markers.get(packet["round"])
-            if marker is None:
-                out.append(packet)
-                continue
-            _require(
-                marker["sha256"] == round_digest(answer_cards(packet)),
-                "folded answer digest mismatch",
+        # The native projector caches markers and its turn as it goes; a failed call below
+        # restores that state so nothing of a rejected projection survives.
+        snapshot = copy.deepcopy(vars(self.projector))
+        try:
+            projected = self.projector.project(
+                full, current_round=round_index, pinned_ids=pins, threshold_bytes=limit,
             )
-            reduced = _without_findings(packet, marker)
-            if _size(reduced) < _size(packet):
-                turn.originals[packet["round"]] = packet
-                out.append(reduced)
-            else:
-                out.append(packet)
-        if system_bytes + _size(out) > threshold_bytes:
-            raise AnswerBudgetError("protected answer history exceeds the byte budget")
-        self._turn = turn
+            markers = {
+                row["folded_round"]: row for row in projected.get("intent_ledger", ())
+                if isinstance(row, Mapping) and type(row.get("folded_round")) is int
+            }
+            out: list[dict[str, Any]] = []
+            originals: dict[int, dict[str, Any]] = {}
+            for packet in packets:
+                marker = markers.get(packet["round"])
+                if marker is None:
+                    out.append(packet)
+                    continue
+                _require(
+                    marker["sha256"] == round_digest(answer_cards(packet)),
+                    "folded answer digest mismatch",
+                )
+                reduced = _without_findings(packet, marker)
+                if _size(reduced) < _size(packet):
+                    originals[packet["round"]] = packet
+                    out.append(reduced)
+                else:
+                    out.append(packet)
+            if system_bytes + _size(out) > threshold_bytes:
+                raise AnswerBudgetError("protected answer history exceeds the byte budget")
+        except BaseException:
+            state = vars(self.projector)
+            state.clear()
+            state.update(snapshot)
+            raise
+        self._folded_packets.update(
+            {rnd: packet_sha256[rnd] for rnd in markers if rnd in packet_sha256},
+        )
+        self._turn = _Turn(
+            round_index=round_index, projected=projected, output_sha256=_digest(out),
+            packet_sha256=packet_sha256, originals=originals,
+        )
         return copy.deepcopy(out)
 
     def preserved(self) -> dict[int, str]:
@@ -1217,13 +1337,19 @@ class BudgetedAnswerProjector:
         _require(type(round_index) is int, "round_index must be an integer")
         _require(budget_bytes is None or (type(budget_bytes) is int and budget_bytes >= 0),
                  "budget_bytes must be a non-negative integer")
+        _require(type(system_bytes) is int and system_bytes >= 0, "system_bytes must be >= 0")
         turn = self._turn
         _require(turn is not None and not turn.recalled, "unknown or repeated recall")
         assert turn is not None
-        history = [copy.deepcopy(dict(p)) for p in projected_history]
         _require(
-            not any(RECALLED_ANSWERS_KEY in p for p in history), "unknown or repeated recall",
+            isinstance(projected_history, (list, tuple))
+            and all(isinstance(p, Mapping) for p in projected_history),
+            "projected history must be a list of packets",
         )
+        history = [copy.deepcopy(dict(p)) for p in projected_history]
+        # Only the exact history this turn's `project` returned: not an altered, earlier,
+        # later or already recalled view.
+        _require(_digest(history) == turn.output_sha256, "unknown or repeated recall")
         position = next(
             (i for i, p in enumerate(history)
              if p.get("round") == round_index and isinstance(p.get(FOLDED_ANSWERS_KEY), Mapping)),
@@ -1233,6 +1359,11 @@ class BudgetedAnswerProjector:
         assert position is not None
         shown = history[position][FOLDED_ANSWERS_KEY].get("sha256")
         if full_history is not None:
+            _require(
+                isinstance(full_history, (list, tuple))
+                and all(isinstance(p, Mapping) for p in full_history),
+                "full history must be a list of packets",
+            )
             original = next(
                 (copy.deepcopy(dict(p)) for p in full_history if p.get("round") == round_index),
                 None,
@@ -1241,6 +1372,10 @@ class BudgetedAnswerProjector:
             original = copy.deepcopy(turn.originals.get(round_index))
         _require(original is not None, "recalled round has no preserved original")
         assert original is not None
+        _require(
+            _digest(original) == turn.packet_sha256.get(round_index),
+            "recalled round does not match the packet that was folded",
+        )
         cards = list(answer_cards(original))
         _require(
             bool(cards) and round_digest(cards) == shown,

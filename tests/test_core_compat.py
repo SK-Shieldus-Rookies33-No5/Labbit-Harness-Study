@@ -179,12 +179,10 @@ def test_invalid_reviews_are_rejected(reviews, action, needle) -> None:
     ledger = proposals()
     errors = ledger.validate_reviews(reviews, action=action, issued_intent_ids={"w1"})
     assert any(needle in e for e in errors), errors
-    before = [ledger.status(p) for p in ("p1", "p2")]
-    if any("on continue" in e or "on complete" in e for e in errors):
-        return  # action-dependent: apply_reviews cannot see it; validate_reviews is the gate
-    with pytest.raises(CoreCompatError):
-        ledger.apply_reviews(reviews)
-    assert [ledger.status(p) for p in ("p1", "p2")] == before
+    before = [(ledger.status(p), ledger.bound_intents(p)) for p in ("p1", "p2")]
+    with pytest.raises(CoreCompatError, match=needle):
+        ledger.apply_reviews(reviews, action=action, issued_intent_ids={"w1"})
+    assert [(ledger.status(p), ledger.bound_intents(p)) for p in ("p1", "p2")] == before
 
 
 def test_valid_review_lifecycle() -> None:
@@ -194,7 +192,7 @@ def test_valid_review_lifecycle() -> None:
              ProposalReview("p2", "defer", "later"),
              ProposalReview("p3", "reframe", "narrower", ("w2",))]
     assert ledger.validate_reviews(first, action="continue", issued_intent_ids={"w1", "w2"}) == []
-    ledger.apply_reviews(first)
+    ledger.apply_reviews(first, action="continue", issued_intent_ids={"w1", "w2"})
     assert (ledger.status("p1"), ledger.bound_intents("p1")) == ("adopted", ("w1",))
     assert (ledger.status("p3"), ledger.bound_intents("p3")) == ("reframed", ("w2",))
     assert [p.id for p in ledger.pending()] == ["p2"]
@@ -203,7 +201,7 @@ def test_valid_review_lifecycle() -> None:
         "pending proposal p2 has no review"]
     final = [ProposalReview("p2", "reject", "resolved elsewhere")]
     assert ledger.validate_reviews(final, action="complete", issued_intent_ids=()) == []
-    ledger.apply_reviews(final)
+    ledger.apply_reviews(final, action="complete")
     assert ledger.status("p2") == "rejected" and ledger.pending() == ()
     assert ledger.validate_reviews([], action="abort", issued_intent_ids=()) == []
 
@@ -648,11 +646,11 @@ def test_recall_fails_closed_on_tampering() -> None:
         projector.recall(projected, 3)  # not folded
     tampered_full = copy.deepcopy(packets)
     tampered_full[0]["intents"][0]["answers"]["Q1"]["finding"] = "A1 rewritten"
-    with pytest.raises(CoreCompatError, match="digest"):
+    with pytest.raises(CoreCompatError, match="packet that was folded"):
         projector.recall(projected, 1, full_history=tampered_full)
     forged_marker = copy.deepcopy(projected)
     forged_marker[0]["folded_answers"]["sha256"] = round_digest(answer_cards(packets[1]))
-    with pytest.raises(CoreCompatError, match="digest"):
+    with pytest.raises(CoreCompatError, match="unknown or repeated"):
         projector.recall(forged_marker, 1)
     # Failed attempts did not spend the recall; the authoritative history restores it.
     recalled = projector.recall(projected, 1, full_history=packets)
@@ -714,3 +712,202 @@ def test_projector_argument_checks() -> None:
         projector.project(list(reversed(history())), VIEW, threshold_bytes=10**6)
     with pytest.raises(CoreCompatError, match="unknown or repeated"):
         projector.recall(history(), 1)
+
+
+# =========================================================================== review fixes
+# Regression cases for the Codex review of 89c28cc..e8ca13f (5 P1 + 1 P2). Each was written
+# against e8ca13f and failed there.
+
+
+def test_p1_apply_reviews_runs_the_full_decision_gate() -> None:
+    ledger = proposals()
+    unissued = [ProposalReview("p1", "adopt", "useful", ("ghost",)),
+                ProposalReview("p2", "reject", "no")]
+    with pytest.raises(CoreCompatError, match="issued in this decision"):
+        ledger.apply_reviews(unissued, action="continue", issued_intent_ids={"w1"})
+    on_complete = [ProposalReview("p1", "adopt", "useful", ("w1",)),
+                   ProposalReview("p2", "reject", "no")]
+    with pytest.raises(CoreCompatError, match="only allowed on continue"):
+        ledger.apply_reviews(on_complete, action="complete", issued_intent_ids={"w1"})
+    with pytest.raises(CoreCompatError, match="collection"):
+        ledger.apply_reviews(on_complete, action="continue", issued_intent_ids="w1")
+    with pytest.raises(TypeError):
+        ledger.apply_reviews(on_complete)  # type: ignore[call-arg]
+    assert [ledger.status(p) for p in ("p1", "p2")] == ["pending", "pending"]
+    assert ledger.bound_intents("p1") == ()
+    # Positive twin: the same reviews on continue with w1 issued.
+    ledger.apply_reviews(on_complete, action="continue", issued_intent_ids={"w1"})
+    assert (ledger.status("p1"), ledger.bound_intents("p1")) == ("adopted", ("w1",))
+
+
+def _forge(records: dict[str, Any], change) -> dict[str, Any]:
+    forged = copy.deepcopy(records)
+    change(forged)
+    return forged
+
+
+def _set_status(q: str, **row: str):
+    def change(records: dict[str, Any]) -> None:
+        records["status"][q] = {"status": "open", "by": "", "reason": "", **row}
+    return change
+
+
+def _first_evidence(**fields: Any):
+    def change(records: dict[str, Any]) -> None:
+        records["answers"][0]["evidence"][0].update(fields)
+    return change
+
+
+@pytest.mark.parametrize(("change", "needle"), [
+    (_set_status("Q1", status="excluded", reason="dropped"), "objective"),
+    (_set_status("Q1", status="resolved", by="r1t1", reason="r"), None),  # r1t1 Q1 is eligible
+    (_set_status("Q2", status="resolved", by="r1t1", reason="r"), "eligible"),
+    (_set_status("Q2", status="resolved", by="r2t2", reason="r"), "eligible"),
+    (_set_status("Q1", status="unresolved", by="r2t1", reason="r"), "only a resolved"),
+    (_set_status("Q1", status="open", by="r2t1"), "open question"),
+    (_set_status("Q1", status="blocked", reason=" "), "blank"),
+    (_set_status("Q1", status="settled", reason="r"), "invalid question status"),
+    (lambda r: r["questions"][1].update(origins="p1"), "origins must be a list"),
+    (lambda r: r["questions"][0].update(origins=["p9"]), "objective question"),
+    (lambda r: r["questions"].reverse(), "in order"),
+    (lambda r: r["answers"][0].update(evidence=[]), "finding with evidence"),
+    (lambda r: r["answers"][0].update(extra=1), "invalid answer record"),
+    (_first_evidence(sha256="0" * 64), "source digest"),
+    (_first_evidence(quote="Title"), "cited line"),
+    (_first_evidence(line=0), "line must be"),
+    (lambda r: r["status"].pop("Q2"), "do not match"),
+])
+def test_p1_from_records_revalidates_every_record(change, needle) -> None:
+    records = answered_ledger().to_records()
+    forged = _forge(records, change)
+    if needle is None:
+        assert QuestionLedger.from_records(forged).status("Q1")["by"] == "r1t1"
+        return
+    with pytest.raises(CoreCompatError, match=needle):
+        QuestionLedger.from_records(forged)
+
+
+def test_p1_from_records_verifies_evidence_against_supplied_access() -> None:
+    records = answered_ledger().to_records()
+    reads = {"r1t1": read_all("alpha"), "r2t1": read_all("alpha", "beta"),
+             "r2t2": read_all("alpha", "beta")}
+    assert QuestionLedger.from_records(records, access=reads).to_records() == records
+    with pytest.raises(CoreCompatError, match="never successfully read"):
+        QuestionLedger.from_records(records, access={**reads, "r2t1": read_all("alpha")})
+    with pytest.raises(CoreCompatError, match="no access ledger"):
+        QuestionLedger.from_records(records, access={"r1t1": reads["r1t1"]})
+
+
+def test_p1_sqlite_reload_rejects_a_forged_state_with_a_recomputed_digest(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "run.sqlite3"
+    answered_ledger().save_sqlite(path)
+    with sqlite3.connect(path) as db:
+        status = json.loads(db.execute(
+            "SELECT body FROM core_question_records WHERE kind='status'").fetchone()[0])
+        status["Q1"] = {"status": "excluded", "by": "", "reason": "dropped"}
+        db.execute("UPDATE core_question_records SET body=? WHERE kind='status'",
+                   (json.dumps(status, sort_keys=True, separators=(",", ":")),))
+        body = dict(db.execute("SELECT kind, body FROM core_question_records").fetchall())
+        records = {"version": 1, **{k: json.loads(v) for k, v in body.items()}}
+        forged = hashlib.sha256(json.dumps(records, ensure_ascii=False, sort_keys=True,
+                                           separators=(",", ":")).encode()).hexdigest()
+        db.execute("UPDATE core_question_meta SET value=? WHERE key='records_sha256'", (forged,))
+    with pytest.raises(CoreCompatError, match="objective"):
+        QuestionLedger.load_sqlite(path)
+    # Twin: the untouched save reloads (and verifies against supplied reads).
+    clean = tmp_path / "clean.sqlite3"
+    answered_ledger().save_sqlite(clean)
+    reads = {"r1t1": read_all("alpha"), "r2t1": read_all("alpha", "beta"),
+             "r2t2": read_all("alpha", "beta")}
+    assert QuestionLedger.load_sqlite(clean, access=reads).eligible_drafts() == ("r2t1",)
+
+
+def test_p1_restore_answers_accounts_for_every_staged_reference() -> None:
+    packets = history()
+    staged, store = stage_answers(packets)
+    inline = copy.deepcopy(staged)
+    inline[0]["intents"][0]["answers"]["Q1"]["finding"] = "A1 replaced inline"
+    with pytest.raises(CoreCompatError, match="deleted or replaced inline"):
+        restore_answers(inline, store)
+    deleted = copy.deepcopy(staged)
+    del deleted[1]["intents"][0]["answers"]["Q1"]["finding"]
+    with pytest.raises(CoreCompatError, match="deleted or replaced inline"):
+        restore_answers(deleted, store)
+    dropped = copy.deepcopy(staged)[:2]
+    with pytest.raises(CoreCompatError, match="deleted or replaced inline"):
+        restore_answers(dropped, store)
+    repeated = copy.deepcopy(staged)
+    repeated[0]["intents"].append(copy.deepcopy(repeated[0]["intents"][0]))
+    with pytest.raises(CoreCompatError, match="repeated"):
+        restore_answers(repeated, store)
+    assert restore_answers(staged, store) == packets  # twin
+
+
+def test_p1_project_rejects_a_changed_previously_folded_round() -> None:
+    projector = BudgetedAnswerProjector()
+    packets = history()
+    first = projector.project(packets, VIEW, threshold_bytes=size(packets) - 100)
+    assert "folded_answers" in first[0]
+    # Next turn round 1 is pinned (the native marker drops out) and its text was changed.
+    changed = copy.deepcopy(packets)
+    changed[0]["intents"][0]["answers"]["Q1"]["finding"] = "A1 rewritten " + LONG
+    view = {**VIEW, "round_index": 5, "drafts": ["r1t1"]}
+    with pytest.raises(CoreCompatError, match="previously folded round changed"):
+        projector.project(changed, view, threshold_bytes=10**6)
+    outside = copy.deepcopy(packets)
+    outside[0]["decision"]["summary"] = "rewritten"
+    with pytest.raises(CoreCompatError, match="previously folded round changed"):
+        projector.project(outside, view, threshold_bytes=10**6)
+    with pytest.raises(CoreCompatError, match="disappeared"):
+        projector.project(packets[1:], view, threshold_bytes=10**6)
+    # Twin: the unchanged round may be shown in full once pinned.
+    again = projector.project(packets, view, threshold_bytes=10**6)
+    assert again[0] == packets[0]
+
+
+def test_p2_failed_project_leaves_no_projector_state_behind() -> None:
+    native = StablePrefixProjector(protect_recent_rounds=1)
+    projector = BudgetedAnswerProjector(native)
+    packets = history()
+    ok = projector.project(packets, VIEW, threshold_bytes=size(packets) * 2)
+    assert native.folded == {}
+    # Round 2 folds natively, but round 1 stays pinned and the result overflows.
+    view = {**VIEW, "pending_proposals": [{"id": "p1", "origin": "r1t1"}]}
+    before = copy.deepcopy(vars(native))
+    with pytest.raises(AnswerBudgetError):
+        projector.project(packets, view, threshold_bytes=size(packets) - 2500)
+    assert vars(native) == before and native.folded == {}
+    assert projector.preserved() == {}
+    # The previous turn is still the active one: its exact history can still recall nothing
+    # folded, and a fresh successful projection folds as usual.
+    with pytest.raises(CoreCompatError, match="unknown or repeated"):
+        projector.recall(ok, 2)
+    projected = projector.project(packets, view, threshold_bytes=size(packets) - 100)
+    assert [("folded_answers" in p) for p in projected] == [False, True, False]
+    assert set(native.folded) == {2}
+
+
+def test_p1_recall_validates_bytes_and_the_whole_packet_before_spending() -> None:
+    packets = history()
+    projector = BudgetedAnswerProjector()
+    projected = projector.project(packets, VIEW, threshold_bytes=size(packets) - 100)
+    with pytest.raises(CoreCompatError, match="system_bytes"):
+        projector.recall(projected, 1, system_bytes=-10**9, budget_bytes=0)
+    with pytest.raises(CoreCompatError, match="budget_bytes"):
+        projector.recall(projected, 1, budget_bytes=-1)
+    altered_view = copy.deepcopy(projected)
+    altered_view[2]["decision"]["summary"] = "planner-visible text changed"
+    with pytest.raises(CoreCompatError, match="unknown or repeated"):
+        projector.recall(altered_view, 1)
+    altered_full = copy.deepcopy(packets)
+    altered_full[0]["decision"]["summary"] = "outside the answer cards"
+    altered_full[0]["intents"][0]["note"] = "injected"
+    # The answer-card digest does not see these fields; the full-packet digest does.
+    assert round_digest(answer_cards(altered_full[0])) == round_digest(answer_cards(packets[0]))
+    with pytest.raises(CoreCompatError, match="packet that was folded"):
+        projector.recall(projected, 1, full_history=altered_full)
+    # None of the failures spent the recall.
+    recalled = projector.recall(projected, 1, full_history=packets)
+    assert {k: v for k, v in recalled[0].items() if k != "recalled_answers"} == packets[0]
