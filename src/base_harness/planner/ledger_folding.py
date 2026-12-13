@@ -46,7 +46,7 @@ FOLDED_SUMMARY_KEY = "folded_completed"
 _FINDING_FOLD_KEYS: tuple[str, ...] = (
     "vulnerability_id", "id", "check", "verdict", "title", "target", "reason_code",
     "assurance_tier", "status", "intent_id", "source_intent_id", "worker_run_id", "call_ids",
-    "evidence_ids",
+    "evidence_ids", "evidence_omitted_count",
 )
 _FINDINGS_FOLDED_KEY = "findings_folded"
 _DECISION_FOLD_MARK = "...[folded]"
@@ -226,13 +226,15 @@ def _drop_overlay(payload: dict[str, Any], planning_round: int) -> None:
 
 def _minimal_history(payload: dict[str, Any]) -> None:
     """Minimal mode: findings keep `_FINDING_FOLD_KEYS`; decision summaries are cut whole."""
+    from .lineage_payload import _fold_finding
+
     findings = payload.get("findings")
     if isinstance(findings, list):
         folded = 0
         rows: list[Any] = []
         for row in findings:
             if isinstance(row, Mapping) and any(key not in _FINDING_FOLD_KEYS for key in row):
-                rows.append({key: row[key] for key in _FINDING_FOLD_KEYS if key in row})
+                rows.append(_fold_finding(row))
                 folded += 1
             else:
                 rows.append(row)

@@ -512,3 +512,33 @@ def test_planner_with_stable_prefix_projector_sends_markers():
         for key, marker in markers(stable.payloads[rnd]).items():
             if key in earlier:
                 assert wire(marker) == wire(earlier[key])
+
+
+@pytest.mark.parametrize("projector_type", [SlidingWindowProjector, StablePrefixProjector])
+def test_minimal_retry_keeps_nested_call_ids_through_compaction(projector_type):
+    payload = unfolded(long_run(3), 4)
+    refs = [{"call_id": "a"}, {"call_id": "b"}]
+    many = [f"r{i}-" + "x" * 96 for i in range(30)]
+    payload["findings"] = [
+        {"verdict": "FAIL", "evidence": refs},
+        {"verdict": "FAIL", "evidence": refs, "call_ids": ["explicit"]},
+        {"verdict": "FAIL", "evidence": [{}]},
+        {"verdict": "FAIL", "evidence": [{"call_id": x} for x in many],
+         "evidence_omitted_count": 3},
+        {"verdict": "FAIL", "evidence": refs * 2},
+    ]
+    original = wire(payload)
+    projector = projector_type()
+    normal = projector.project(payload, current_round=4)
+    assert wire(normal) == original
+    minimal = projector.project(payload, current_round=4, minimal=True)
+    assert wire(payload) == original
+    assert [row.get("call_ids") for row in minimal["findings"]] == [
+        ["a", "b"], ["explicit"], None, many, ["a", "b", "a", "b"],
+    ]
+    for _ in range(2):
+        minimal = compact_planner_payload(minimal, target_tokens=1).payload
+        rows = minimal["findings"]
+        assert rows[0] == {"verdict": "FAIL", "call_ids": ["a", "b"]}
+        assert rows[3]["call_ids"] == many[:10]
+        assert rows[3]["evidence_omitted_count"] == 23
