@@ -129,6 +129,36 @@ test("mergeIntentEventBatch commits atomically, filters unrelated/foreign events
   assert.equal(initial.length, 1);
 });
 
+test("late, overlapping and repeated pages preserve lineage and the latest event", () => {
+  const root = { seq: 1, run_id: "run", event: "intent_scheduled", intent_id: "root" };
+  const child = { ...root, seq: 3, intent_id: "child", data: { prior_intent_refs: ["root"] } };
+  const done = { ...child, seq: 20, event: "intent_completed", data: undefined };
+  const early = [[root, child], 10];
+  const late = [[done], 20];
+  const expected = buildIntentGraph("run", null, [root, child, done]);
+  assert.deepEqual(edgeTriples(expected), [["intent:root", "intent:child", "followed_by"]]);
+  for (const pages of [[early, late], [late, early], [late, late, early], [[[done, child], 20], early]]) {
+    let state = { events: [], cursor: 0 };
+    for (const [events, cursor] of pages) {
+      state = mergeIntentEventBatch(state.events, state.cursor, events, cursor, "run");
+    }
+    assert.equal(state.cursor, 20);
+    assert.deepEqual(state.events, [root, child, done]);
+    assert.deepEqual(buildIntentGraph("run", null, state.events), expected);
+  }
+});
+
+test("only pages for this run advance the cursor, including non-intent activity", () => {
+  const beat = { seq: 8, run_id: "run", event: "heartbeat" };
+  const other = { seq: 99, run_id: "other", event: "intent_started", intent_id: "x" };
+  const merge = (events, cursor) => mergeIntentEventBatch([], 5, events, cursor, "run");
+  assert.deepEqual(merge([other], 99), { cursor: 5, events: [], added: 0 });
+  assert.equal(merge([beat, other], 99).cursor, 8);
+  assert.deepEqual(merge([beat], 10), { cursor: 10, events: [], added: 0 });
+  assert.equal(merge([], 10).cursor, 10);
+  assert.equal(merge([], 5).cursor, 5);
+});
+
 test("buildIntentGraph marks conflicting worker summaries null, rejects malformed IDs, and lays out 2-column event graphs", () => {
   const graph = buildIntentGraph(
     "run-4",

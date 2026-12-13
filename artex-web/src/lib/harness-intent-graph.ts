@@ -191,24 +191,28 @@ export function mergeIntentEventBatch(
   nextCursor: number,
   runId: string,
 ): MergeIntentEventResult {
-  const seen = new Set<number>();
+  // The cursor is a server position, not proof that every older page has arrived.
+  const seen = new Set(prevEvents.map((item) => item.seq));
   const added: IntentGraphEvent[] = [];
   let maxSeq = prevCursor;
+  let trustCursor = Number.isSafeInteger(nextCursor);
 
   for (const item of incoming) {
-    if (!item || typeof item !== "object") continue;
-    if (item.run_id !== runId || !Number.isSafeInteger(item.seq) || item.seq <= prevCursor) continue;
-    if (seen.has(item.seq)) continue;
-    seen.add(item.seq);
+    if (!item || item.run_id !== runId || !Number.isSafeInteger(item.seq) || item.seq <= 0) {
+      trustCursor = false;
+      continue;
+    }
     if (item.seq > maxSeq) maxSeq = item.seq;
-    if (item.intent_id || item.worker_run_id) {
+    if ((item.intent_id || item.worker_run_id) && !seen.has(item.seq)) {
+      seen.add(item.seq);
       added.push(item);
     }
   }
 
-  const cursor = Math.max(prevCursor, Number.isSafeInteger(nextCursor) ? nextCursor : prevCursor, maxSeq);
+  // Mixed batches only attest to positions explicitly observed for this run.
+  const cursor = trustCursor ? Math.max(maxSeq, nextCursor) : maxSeq;
   return {
-    events: added.length > 0 ? prevEvents.concat(added) : [...prevEvents],
+    events: added.length > 0 ? prevEvents.concat(added).sort((a, b) => a.seq - b.seq) : [...prevEvents],
     cursor,
     added: added.length,
   };
