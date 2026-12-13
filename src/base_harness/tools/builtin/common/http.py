@@ -34,7 +34,7 @@ from base_harness.bola_post_gate import (
 )
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import ToolLimits
-from base_harness.policy.write_policy import WritePolicy
+from base_harness.policy.write_policy import WritePolicy, canonical_multipart_body
 from base_harness.protocols import HttpProxy
 from base_harness.redaction import (
     MASK,
@@ -306,7 +306,9 @@ def _send_tool(
             "query string needs an exact one-call approval for that full URL. Each allowed "
             "call spends one approved call even if it fails or times out; spent calls are "
             "not returned and a timed-out write must never be repeated. Set session_id to "
-            "reuse cookies within this planner run; omit it for an anonymous request."
+            "reuse cookies within this planner run; omit it for an anonymous request. "
+            "A multipart/form-data body needs a Content-Type with boundary=... and CRLF line "
+            "breaks."
         ),
         parameters={
             "type": "object",
@@ -325,7 +327,10 @@ def _send_tool(
         handler=handler,
         mutating=True,
         url_params=("url",),
-        resolve_arguments=_require_ascii_headers,
+        resolve_arguments=(
+            _resolve_policy_write if write_policy is not None and write_policy.active
+            else _require_ascii_headers
+        ),
         declared_write_policy=write_policy,
         declared_write_policy_redactions=tuple(write_policy_redactions),
     )
@@ -507,6 +512,18 @@ def _require_ascii_headers(arguments: dict[str, Any], context: ToolContext) -> d
                     "HTTP/1.1 header fields cannot carry; send such text percent-encoded in "
                     "the URL or body instead"
                 )
+    return arguments
+
+
+def _resolve_policy_write(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+    """`http_send` arguments under an active write policy (BUG-31).
+
+    Besides the header check, an LF-only multipart/form-data body is respelled with CRLF.
+    The executor runs this before the policy guard and hands the same arguments to the
+    handler, so the write policy screens exactly the bytes that are sent."""
+    arguments = _require_ascii_headers(arguments, context)
+    if "body" in arguments:
+        arguments["body"] = canonical_multipart_body(arguments["body"], arguments.get("headers"))
     return arguments
 
 

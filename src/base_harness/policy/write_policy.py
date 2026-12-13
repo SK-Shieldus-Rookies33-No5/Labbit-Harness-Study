@@ -486,73 +486,137 @@ def _mime_parameters(suffix: str) -> dict[str, str] | None:
     return parameters
 
 
-def _multipart_names(body: str, parameters: str) -> list[str] | None:
+class _Unreadable(ValueError):
+    """A write body the screen cannot tokenize; `reason` is a fixed, value-free hint."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+# Fixed W4 remediation hints. None echoes the URL, a header or any byte of the body.
+_UNREADABLE_BODY = (
+    "write body cannot be checked; send JSON, form, multipart or XML with its Content-Type"
+)
+_MULTIPART_BOUNDARY_HINT = (
+    "multipart write needs one boundary parameter in its Content-Type, for example "
+    "'multipart/form-data; boundary=FormBoundary' (letters, digits and '()+_,./:=?- only)"
+)
+_MULTIPART_ESCAPED_HINT = (
+    "multipart write body holds the escaped text \\r\\n instead of line breaks; put real "
+    "CR LF characters in the body string (the JSON escapes \\r\\n), not backslashes"
+)
+_MULTIPART_LINE_HINT = (
+    "multipart write body has bare LF line breaks; end every delimiter and part header line "
+    "with CRLF"
+)
+_MULTIPART_START_HINT = (
+    "multipart write body must start with --BOUNDARY (the Content-Type boundary) and CRLF, "
+    "with no preamble"
+)
+_MULTIPART_END_HINT = (
+    "multipart write body must end with --BOUNDARY-- (optionally CRLF), with no epilogue"
+)
+_MULTIPART_PART_HINT = (
+    "multipart part is malformed; each part is CRLF-separated headers with exactly one "
+    "'Content-Disposition: form-data; name=\"field\"', a blank line, then the value"
+)
+_MULTIPART_NAME_STAR_HINT = (
+    "multipart part uses an encoded name* parameter; use a plain name=\"field\""
+)
+_MULTIPART_NESTED_HINT = "multipart part has a multipart Content-Type; nested multipart is refused"
+_MULTIPART_PART_TYPE_HINT = (
+    "multipart part has an invalid Content-Type, or a JSON, form or XML part whose value does "
+    "not parse; fix the part or drop its Content-Type"
+)
+
+
+def _multipart_names(body: str, parameters: str) -> list[str]:
+    """Field names of a strict RFC 7578 body; raises `_Unreadable` with a remediation hint.
+
+    Only the CRLF spelling is read. Every LF that a lenient parser could take as a line break
+    before a delimiter is inspected, so no smuggled part goes unscreened. The names of a JSON,
+    form or XML part are screened too (a credential field nested in a typed part)."""
     parsed = _mime_parameters(parameters)
     boundary = parsed.get("boundary", "") if parsed is not None else ""
     if not _MULTIPART_BOUNDARY.fullmatch(boundary):
-        return None
+        raise _Unreadable(_MULTIPART_BOUNDARY_HINT)
     delimiter = f"--{boundary}"
+    if "\n" not in body and ("\\r\\n" in body or "\\n" in body):
+        raise _Unreadable(_MULTIPART_ESCAPED_HINT)
+    bare_lf = "\n" in body.replace("\r\n", "")
+
+    def unreadable(hint: str) -> _Unreadable:
+        # A strict-parse failure in a body with bare LF breaks is reported as the LF problem.
+        return _Unreadable(_MULTIPART_LINE_HINT if bare_lf else hint)
+
     if not body.startswith(delimiter + "\r\n"):
-        return None
+        raise unreadable(_MULTIPART_START_HINT)
     # Inspect every boundary line, including malformed ones that a lenient parser may accept.
     *parts, closing = body[len(delimiter):].split("\n" + delimiter)
     if not parts or closing not in {"--", "--\r\n"}:
-        return None
+        raise unreadable(_MULTIPART_END_HINT)
     names: list[str] = []
     for part in parts:
         if not part.startswith("\r\n") or not part.endswith("\r"):
-            return None
-        header_block, separator, _ = part[2:-1].partition("\r\n\r\n")
+            raise unreadable(_MULTIPART_PART_HINT)
+        header_block, separator, content = part[2:-1].partition("\r\n\r\n")
         if not separator:
-            return None
+            raise unreadable(_MULTIPART_PART_HINT)
         headers: dict[str, str] = {}
         for line in header_block.split("\r\n"):
             match = _PART_HEADER.fullmatch(line)
             if match is None:
-                return None
+                raise unreadable(_MULTIPART_PART_HINT)
             name, value = match.groups()
             name = name.lower()
             if name in headers:
-                return None
+                raise unreadable(_MULTIPART_PART_HINT)
             headers[name] = value.strip(" \t")
         disposition, semicolon, arguments = headers.get("content-disposition", "").partition(";")
         fields = _mime_parameters(semicolon + arguments)
+        if fields is not None and any(name.startswith("name*") for name in fields):
+            raise _Unreadable(_MULTIPART_NAME_STAR_HINT)
         if (
             disposition.rstrip(" \t").lower() != "form-data"
             or fields is None or not fields.get("name")
-            or any(name.startswith("name*") for name in fields)
         ):
-            return None
+            raise unreadable(_MULTIPART_PART_HINT)
+        names.append(fields["name"])
         if "content-type" in headers:
             media_type, semicolon, arguments = headers["content-type"].partition(";")
             media_type = media_type.rstrip(" \t").lower()
+            if media_type.startswith("multipart/"):
+                raise _Unreadable(_MULTIPART_NESTED_HINT)
             if (
-                not _MEDIA_TYPE.fullmatch(media_type) or media_type.startswith("multipart/")
+                not _MEDIA_TYPE.fullmatch(media_type)
                 or _mime_parameters(semicolon + arguments) is None
             ):
-                return None
-        names.append(fields["name"])
+                raise _Unreadable(_MULTIPART_PART_TYPE_HINT)
+            if content and _typed_kind(media_type):
+                nested = _typed_names(media_type, content)
+                if nested is None:
+                    raise _Unreadable(_MULTIPART_PART_TYPE_HINT)
+                names.extend(nested)
+                continue
+        if content.lstrip(" \t\r\n").startswith(("{", "[")):
+            # Defence in depth: a server may JSON-decode an untyped text field itself.
+            nested = _typed_names("application/json", content)
+            names.extend(nested or ())
     return names
 
 
-def body_field_names(body: str, headers: object) -> list[str] | None:
-    """Field names of a write body (N3), or None when the body cannot be tokenized (refused).
+def _typed_kind(kind: str) -> bool:
+    """A JSON, form or XML media type whose field names the screen reads."""
+    return (
+        kind in {"application/json", "application/x-www-form-urlencoded", "application/xml",
+                 "text/xml"}
+        or kind.endswith(("+json", "+xml"))
+    )
 
-    JSON, form, multipart and XML bodies are tokenized; a body with no Content-Type counts as
-    JSON only if it parses as JSON. Any other content type with a body is refused."""
-    types = [
-        value for name, value in headers.items()
-        if isinstance(name, str) and name.lower() == "content-type"
-    ] if isinstance(headers, dict) else []
-    if len(types) > 1 or (types and not isinstance(types[0], str)):
-        return None
-    content_type = types[0] if types else ""
-    media_type, semicolon, parameters = content_type.partition(";")
-    kind = media_type.strip(" \t").lower()
-    if kind == "multipart/form-data":
-        return _multipart_names(body, semicolon + parameters)
-    if not body:
-        return []
+
+def _typed_names(kind: str, body: str) -> list[str] | None:
+    """Field names of a non-empty JSON, form or XML text (`kind` "" means JSON), or None."""
     names: list[str] = []
     if kind == "application/json" or kind.endswith("+json") or not kind:
         try:
@@ -572,6 +636,61 @@ def body_field_names(body: str, headers: object) -> list[str] | None:
             names.append(element or attribute)
         return names
     return None
+
+
+def _content_type(headers: object) -> str:
+    """The call's one Content-Type value ("" if absent); raises `_Unreadable` if ambiguous."""
+    types = [
+        value for name, value in headers.items()
+        if isinstance(name, str) and name.lower() == "content-type"
+    ] if isinstance(headers, dict) else []
+    if len(types) > 1 or (types and not isinstance(types[0], str)):
+        raise _Unreadable(_UNREADABLE_BODY)
+    return types[0] if types else ""
+
+
+def _screened_field_names(body: str, headers: object) -> list[str]:
+    """`body_field_names`, raising `_Unreadable` with a value-free remediation hint."""
+    media_type, semicolon, parameters = _content_type(headers).partition(";")
+    kind = media_type.strip(" \t").lower()
+    if kind == "multipart/form-data":
+        return _multipart_names(body, semicolon + parameters)
+    if not body:
+        return []
+    names = _typed_names(kind, body)
+    if names is None:
+        raise _Unreadable(_UNREADABLE_BODY)
+    return names
+
+
+def body_field_names(body: str, headers: object) -> list[str] | None:
+    """Field names of a write body (N3), or None when the body cannot be tokenized (refused).
+
+    JSON, form, multipart and XML bodies are tokenized; a body with no Content-Type counts as
+    JSON only if it parses as JSON. Any other content type with a body is refused. A JSON,
+    form or XML part of a multipart body contributes its own field names as well."""
+    try:
+        return _screened_field_names(body, headers)
+    except _Unreadable:
+        return None
+
+
+def canonical_multipart_body(body: object, headers: object) -> object:
+    """An LF-only `multipart/form-data` body respelled with CRLF line breaks (BUG-31).
+
+    Models often cannot emit CR characters, so they write multipart bodies with bare LF.
+    `http_send` resolves its arguments through this before the policy guard, so the bytes the
+    write policy screens are exactly the bytes sent. Any other body, a body with any CR, or a
+    call whose Content-Type is ambiguous is returned unchanged (W4 then decides on it)."""
+    if not isinstance(body, str) or "\n" not in body or "\r" in body:
+        return body
+    try:
+        media_type = _content_type(headers).partition(";")[0]
+    except _Unreadable:
+        return body
+    if media_type.strip(" \t").lower() != "multipart/form-data":
+        return body
+    return body.replace("\n", "\r\n")
 
 
 def write_ref(entry: int) -> str:
@@ -657,12 +776,10 @@ def screen_write(
         return _deny(
             WRITE_POLICY_BODY_DENIED, "write body exceeds the write policy's max_body_bytes",
         )
-    field_names = body_field_names(body, arguments.get("headers"))
-    if field_names is None:
-        return _deny(
-            WRITE_POLICY_BODY_DENIED,
-            "write body cannot be checked; send JSON, form, multipart or XML with its Content-Type",
-        )
+    try:
+        field_names = _screened_field_names(body, arguments.get("headers"))
+    except _Unreadable as unreadable:
+        return _deny(WRITE_POLICY_BODY_DENIED, unreadable.reason)
     if any(_credential_field(name) for name in (*field_names, *query_names)):
         return _deny(WRITE_POLICY_BODY_DENIED, "write carries a credential-change field; refused")
     if any(_DELAY_PATTERN.search(text) for text in (unquote(path), unquote(parts.query), body)):
@@ -964,6 +1081,7 @@ __all__ = [
     "AccountContextReader",
     "WritePolicyLedger",
     "body_field_names",
+    "canonical_multipart_body",
     "canonical_write_url",
     "check_write_policy_accounts",
     "parse_write_policy",

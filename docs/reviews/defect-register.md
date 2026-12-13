@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-12 19:19 KST (UTC+09:00)
+수정 일시: 2026-12-13 14:27 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -408,6 +408,14 @@ Opus 5.5 실행 `14f39847`에서 sqlmap 스캔 두 건이 요청 예산에 걸�
   5. 가리개는 나열한 변형만 가린다(이중 인코딩·전체 `\uXXXX` 미처리).
   6. 실행 중 가리개 목록이 커지면 같은 거래의 DB 투영과 내보내기 사본이 달라질 수 있다(미확인).
   7. DNS prefetch·WebRTC 는 Playwright `route` 를 거치지 않는다(미확인).
+
+### 12월 13일 — BUG-31 · `multipart/form-data` 쓰기가 `WRITE_POLICY_BODY_DENIED`로 전송 전 거부됨
+
+실행 `bank-full-checklist-basalt-qwen4-c1-coverage-0acb0156`에서 워커 `xss-inquiries-stored-r10`·`xss-stored-write-contract-r19`가 `http_send POST /api/inquiries`에 대상이 요구하는 multipart 본문을 보냈지만 모두 `write body cannot be checked`로 막혔다. 뒤이은 `xss-stored-planned-write-r20b`는 이 거부를 근거로 계획 도구 경로를 택했지만 `xss_send_planned_post`가 multipart를 받지 않았다. `events.jsonl`의 `tool_call` 인자를 보면 `Content-Type: multipart/form-data; boundary=XSSR19BOUNDARY`는 정상이고, 본문 줄바꿈이 LF뿐이었다. 재시도에서는 실제 줄바꿈 대신 `\r\n` 네 글자를 넣었다. W4의 엄격한 판독기 `_multipart_names`는 `body.startswith(delimiter + "\r\n")` 검사에서 두 형태를 모두 `None`으로 돌려주었고, 거부 사유는 원인과 무관한 일반 문구 하나뿐이어서 워커가 고칠 방법을 알 수 없었다.
+
+이제 쓰기 정책이 활성인 실행에서 `http_send`의 `resolve_arguments`(`_resolve_policy_write`)가 CR이 하나도 없는 multipart/form-data 본문의 LF를 CRLF로 바꾼다(`canonical_multipart_body`). 실행기는 이 결과를 가드와 핸들러에 똑같이 넘기므로 W4가 검사한 바이트가 그대로 전송되고, `max_body_bytes`와 지연 페이로드 검사도 변환 후 바이트에 적용된다. CR과 LF가 섞인 본문, 이스케이프 문자열 `\r\n`, Content-Type이 둘 이상인 호출은 바꾸지 않고 거부한다. 판독기는 JSON·`+json`·form·XML 파트의 내부 필드 이름과, 형식이 없는 파트 값이 JSON 객체·배열이면 그 키도 자격증명 필드 검사에 넣는다. 거부 사유는 boundary 누락, 이스케이프 줄바꿈, LF 줄바꿈, 앞뒤 군더더기, 파트 머리글 오류, `name*`, 중첩 multipart, 파트 형식 오류별 고정 문구이며 URL·머리글·본문 값은 넣지 않는다. 쓰기 정책이 없는 `http_send`는 본문을 바꾸지 않는다.
+
+Linux, Python 3.12.14, pytest 9.2.0에서 `0acb0156`의 두 본문을 실제 `http_send` 인자 해석 후 `screen_write`에 넣으면 수정 전 `write_policy.py`·`http.py`에서는 일반 사유로 거부, 수정 후에는 허용 항목 0으로 판정됐다. `uv run pytest tests/test_write_policy*.py tests/test_coverage_unlock_integration.py tests/test_http*.py -o addopts="" -q`는 288건 통과했다(신규 `tests/test_write_policy_multipart.py` 포함). Ruff 0.17.5는 변경 파일에서 통과했다. MockTransport와 스크립트 인자로 확인했으며 실제 대상 서버로의 전송, 전체 pytest 스위트, 쓰기 정책이 없는 승인 경로의 multipart 전송은 검증하지 않았다.
 
 ## 3. 증거 연결: 같은 거래인지 누가 어떻게 확인하는가
 
