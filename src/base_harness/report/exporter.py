@@ -17,10 +17,10 @@ import os
 import re
 import tempfile
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from zipfile import ZipFile, ZipInfo
 
 from base_harness.errors import HarnessError, RevisionReadError
@@ -83,6 +83,9 @@ from .xss_document_link_leads import public_document_link_review_candidates
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
 RUN_REPORT_JSON_NAME = "run-report.json"
 RUN_REPORT_MARKDOWN_NAME = "run-report.md"
+_MAX_EXPORT_BYTES = 128 << 20
+_MAX_ZIP_MEMBERS = 65_535
+_CHUNK = 8192
 _SUMMARY_EXCERPT_CHARS = 400  # per-intent closing text shown in run-report.md
 _ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 
@@ -413,18 +416,24 @@ def _csv_row_for_vulnerability(vuln: VulnerabilityRecord) -> CsvVulnerabilityRow
     )
 
 
+def _require_detail(result: EngineRunResult) -> None:
+    if detail_unavailable(result):
+        raise ExportError("finding detail unavailable for row export")
+
+
 def render_vulnerabilities_csv(
-    result: EngineRunResult,
+    result: EngineRunResult, *, limit: int = _MAX_EXPORT_BYTES
 ) -> tuple[str, tuple[CsvVulnerabilityRow, ...]]:
-    """Render formula-safe, secret-masked CSV text and structured rows from an EngineRunResult."""
+    """Render CSV and retain structured rows only for callers of this in-memory API."""
     _validate_run_isolation(result)
-    rows = tuple(_csv_row_for_vulnerability(vuln) for vuln in result.vulnerabilities)
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
-    writer.writerow(CSV_COLUMNS)
-    for row in rows:
-        writer.writerow(row.to_row())
-    return buf.getvalue(), rows
+    _require_detail(result)
+    rows: list[CsvVulnerabilityRow] = []
+    with tempfile.TemporaryFile() as stream:
+        output = _LimitedOutput(stream, limit)
+        for chunk in _result_csv(result, limit, retain=rows):
+            output.write(chunk)
+        stream.seek(0)
+        return stream.read().decode(), tuple(rows)
 
 
 def _sanitized_vulnerability_payload(vuln: VulnerabilityRecord) -> dict[str, Any]:
@@ -514,6 +523,10 @@ def render_report_json(
     result: EngineRunResult, *, citations: tuple[CitedObservation, ...] = ()
 ) -> str:
     """Render secret-masked, host-path-free EngineRunResult JSON."""
+    return json.dumps(_report_payload(result, citations), indent=2, ensure_ascii=False) + "\n"
+
+
+def _report_payload(result: EngineRunResult, citations: tuple[CitedObservation, ...]) -> dict:
     _validate_run_isolation(result)
     summary = summarize_findings(result)
     public_state = mask_export_mapping(result.state)
@@ -631,7 +644,7 @@ def render_report_json(
         # publish and wherever the selected verdict is read.
         publish_supersession(result, payload)
         bind_public_assurance(payload)
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return payload
 
 
 def contract_tally(contract: Mapping[str, Any]) -> dict[str, Any]:
@@ -918,78 +931,179 @@ def render_report_markdown(
     return escape_markdown_controls("\n".join(lines) + "\n")
 
 
-def _write_zip_member(
-    zf: ZipFile, *, arcname: str, kind: str, record_id: str, data: bytes
-) -> EvidenceZipMember:
-    safe_name = validate_zip_member_name(arcname)
-    info = ZipInfo(filename=safe_name, date_time=_ZIP_FIXED_DATE_TIME)
-    info.compress_type = zipfile.ZIP_DEFLATED
-    info.create_system = 3
-    info.external_attr = 0o644 << 16
-    zf.writestr(info, data)
-    return EvidenceZipMember(
-        arcname=safe_name,
-        kind=kind,
-        record_id=record_id,
-        size_bytes=len(data),
-        sha256=hashlib.sha256(data).hexdigest(),
-    )
+class _ExportTooLarge(ExportError):
+    def __init__(self) -> None:
+        super().__init__("export too large")
 
 
-def _dump_json_bytes(value: Any) -> bytes:
-    return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+def _check_size(size: int, limit: int) -> None:
+    if size > limit:
+        raise _ExportTooLarge()
 
 
-def build_evidence_zip_bytes(result: EngineRunResult) -> tuple[bytes, EvidenceZipManifest]:
-    """Build deterministic evidence ZIP bytes solely from masked immutable records."""
-    _validate_run_isolation(result)
-    csv_text, _ = render_vulnerabilities_csv(result)
-    vulns_payload = [_sanitized_vulnerability_payload(v) for v in result.vulnerabilities]
+def _check_record(value: Any, limit: int) -> None:
+    """Bound raw string inputs before joining fields, masking or quoting a row."""
+    def strings(item):
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, Mapping):
+            for part in item.values():
+                yield from strings(part)
+        elif isinstance(item, (tuple, list)):
+            for part in item:
+                yield from strings(part)
+        elif is_dataclass(item):
+            for field in fields(item):
+                yield from strings(getattr(item, field.name))
 
-    buf = io.BytesIO()
-    members: list[EvidenceZipMember] = []
-    with ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        members.append(
-            _write_zip_member(
-                zf,
-                arcname="vulnerabilities.csv",
-                kind="vulnerabilities_csv",
-                record_id=result.run_id,
-                data=csv_text.encode("utf-8"),
-            )
-        )
-        members.append(
-            _write_zip_member(
-                zf,
-                arcname="vulnerabilities.json",
-                kind="vulnerabilities_json",
-                record_id=result.run_id,
-                data=_dump_json_bytes(vulns_payload),
-            )
-        )
-        for idx, (vuln, v_payload) in enumerate(
-            zip(result.vulnerabilities, vulns_payload, strict=True), start=1
-        ):
+    used = 0
+    for part in strings(value):
+        _check_size(used + len(part), limit)
+        for offset in range(0, len(part), _CHUNK):
+            used += len(part[offset:offset + _CHUNK].encode())
+            _check_size(used, limit)
+
+
+class _LimitedOutput:
+    """Seekable bound including rewritten ZIP headers and the central directory."""
+
+    def __init__(self, stream: BinaryIO, limit: int):
+        self.stream = stream
+        self.limit = limit
+
+    def write(self, data: bytes) -> int:
+        _check_size(self.tell() + len(data), self.limit)
+        return self.stream.write(data)
+
+    def tell(self) -> int:
+        return self.stream.tell()
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self.stream.seek(offset, whence)
+
+    def flush(self) -> None:
+        self.stream.flush()
+
+
+def _json_chunks(value: Any, *, canonical: bool = False) -> Iterator[bytes]:
+    """Match pretty report JSON or compact canonical JSON, splitting large scalars too."""
+    def encode(item, level):
+        if isinstance(item, str) and len(item) > _CHUNK:
+            yield b'"'
+            for i in range(0, len(item), _CHUNK):
+                escaped = json.dumps(item[i:i + _CHUNK], ensure_ascii=canonical)
+                yield escaped[1:-1].encode()
+            yield b'"'
+        elif isinstance(item, (dict, list, tuple, Iterator)):
+            mapping = isinstance(item, dict)
+            yield b"{" if mapping else b"["
+            newline = b"" if canonical else b"\n" + b"  " * level
+            indent = b"" if canonical else newline + b"  "
+            first = True
+            sequence = sorted(item) if mapping and canonical else item
+            for part in sequence:
+                if not first:
+                    yield b","
+                first = False
+                yield indent
+                if mapping:
+                    key = part if isinstance(part, str) else json.dumps(part)
+                    yield from encode(key, level + 1)
+                    yield b":" if canonical else b": "
+                    part = item[part]
+                yield from encode(part, level + 1)
+            if not first:
+                yield newline
+            yield b"}" if mapping else b"]"
+        else:
+            yield json.dumps(item, ensure_ascii=canonical, allow_nan=not canonical).encode()
+
+    buf = bytearray()
+    for part in encode(value, 0):
+        buf.extend(part)
+        if len(buf) >= _CHUNK:
+            yield bytes(buf)
+            buf.clear()
+    if not canonical:
+        buf.extend(b"\n")
+    if buf:
+        yield bytes(buf)
+
+
+def _csv_chunks(rows: Iterable[Sequence[str]], limit: int) -> Iterator[bytes]:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    for row in rows:
+        _check_size(sum(map(len, row)), limit)
+        writer.writerow(row)
+        text = buf.getvalue()
+        for start in range(0, len(text), _CHUNK):
+            yield text[start:start + _CHUNK].encode()
+        buf.seek(0)
+        buf.truncate()
+
+
+def _result_csv(
+    result: EngineRunResult, limit: int, *, retain: list[CsvVulnerabilityRow] | None = None
+) -> Iterator[bytes]:
+    def rows():
+        yield CSV_COLUMNS
+        for vuln in result.vulnerabilities:
+            _check_record(vuln, limit)
+            row = _csv_row_for_vulnerability(vuln)
+            if retain is not None:
+                retain.append(row)
+            yield row.to_row()
+
+    yield from _csv_chunks(rows(), limit)
+
+
+class _ZipMembers:
+    def __init__(self, archive: ZipFile, limit: int):
+        self.archive = archive
+        self.remaining = limit
+        self.members: list[EvidenceZipMember] = []
+
+    def add(self, name: str, kind: str, record_id: str, chunks: Iterable[bytes]) -> None:
+        _check_size(len(self.members) + 1, _MAX_ZIP_MEMBERS)
+        info = ZipInfo(validate_zip_member_name(name), _ZIP_FIXED_DATE_TIME)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.create_system = 3
+        info.external_attr = 0o644 << 16
+        digest = hashlib.sha256()
+        size = 0
+        with self.archive.open(info, "w") as target:
+            for chunk in chunks:
+                _check_size(len(chunk), self.remaining)
+                self.remaining -= len(chunk)
+                size += len(chunk)
+                digest.update(chunk)
+                target.write(chunk)
+        self.members.append(EvidenceZipMember(name, kind, record_id, size, digest.hexdigest()))
+
+
+def _write_evidence_zip(result: EngineRunResult, output: _LimitedOutput) -> EvidenceZipManifest:
+    _require_detail(result)
+    _check_size(3 + len(result.vulnerabilities) + len(result.evidence_snapshots), _MAX_ZIP_MEMBERS)
+    with ZipFile(output, "w") as archive:
+        writer = _ZipMembers(archive, output.limit)
+        writer.add("vulnerabilities.csv", "vulnerabilities_csv", result.run_id,
+                   _result_csv(result, output.limit))
+        records = (_sanitized_vulnerability_payload(v) for v in result.vulnerabilities)
+        writer.add("vulnerabilities.json", "vulnerabilities_json", result.run_id,
+                   _json_chunks(records))
+        for idx, vuln in enumerate(result.vulnerabilities, start=1):
             safe_vid = sanitize_zip_token(vuln.vulnerability_id, f"vuln_{idx}")
-            members.append(
-                _write_zip_member(
-                    zf,
-                    arcname=f"vulnerabilities/{idx:04d}_{safe_vid}.json",
-                    kind="vulnerability",
-                    record_id=vuln.vulnerability_id,
-                    data=_dump_json_bytes(v_payload),
-                )
+            writer.add(
+                f"vulnerabilities/{idx:04d}_{safe_vid}.json", "vulnerability",
+                vuln.vulnerability_id, _json_chunks(_sanitized_vulnerability_payload(vuln)),
             )
         for idx, snap in enumerate(result.evidence_snapshots, start=1):
+            _check_record(snap, writer.remaining)
             safe_sid = sanitize_zip_token(snap.snapshot_id, f"snap_{idx}")
-            members.append(
-                _write_zip_member(
-                    zf,
-                    arcname=f"evidence/{idx:04d}_{safe_sid}.json",
-                    kind="evidence_snapshot",
-                    record_id=snap.snapshot_id,
-                    data=_dump_json_bytes(_sanitized_snapshot_payload(snap)),
-                )
+            writer.add(
+                f"evidence/{idx:04d}_{safe_sid}.json", "evidence_snapshot",
+                snap.snapshot_id, _json_chunks(_sanitized_snapshot_payload(snap)),
             )
         manifest = EvidenceZipManifest(
             schema_version=EXPORT_SCHEMA_VERSION,
@@ -1000,20 +1114,34 @@ def build_evidence_zip_bytes(result: EngineRunResult) -> tuple[bytes, EvidenceZi
             objective=sanitize_output_text(result.objective.objective),
             vulnerability_count=len(result.vulnerabilities),
             snapshot_count=len(result.evidence_snapshots),
-            members=tuple(members),
+            members=tuple(writer.members),
         )
-        _write_zip_member(
-            zf,
-            arcname="manifest.json",
-            kind="manifest",
-            record_id=result.run_id,
-            data=_dump_json_bytes(asdict(manifest)),
-        )
-    return buf.getvalue(), manifest
+        payload = {f.name: getattr(manifest, f.name) for f in fields(manifest)}
+        payload["members"] = (asdict(member) for member in manifest.members)
+        writer.add("manifest.json", "manifest", result.run_id, _json_chunks(payload))
+    return manifest
+
+
+def build_evidence_zip_bytes(
+    result: EngineRunResult, *, limit: int = _MAX_EXPORT_BYTES
+) -> tuple[bytes, EvidenceZipManifest]:
+    """Materialize bounded ZIP bytes only after its central directory has been written."""
+    _validate_run_isolation(result)
+    with tempfile.TemporaryFile() as stream:
+        manifest = _write_evidence_zip(result, _LimitedOutput(stream, limit))
+        stream.seek(0)
+        return stream.read(), manifest
 
 
 def atomic_write_bytes(out_dir: Path, filename: str, data: bytes) -> Path:
     """Atomically write bytes to `out_dir/filename`, rejecting traversal and symlinks."""
+    with _atomic_output(out_dir, filename) as (target, stream):
+        stream.write(data)
+    return target
+
+
+@contextlib.contextmanager
+def _atomic_output(out_dir: Path, filename: str) -> Iterator[tuple[Path, BinaryIO]]:
     if (
         not isinstance(filename, str)
         or not filename
@@ -1035,10 +1163,10 @@ def atomic_write_bytes(out_dir: Path, filename: str, data: bytes) -> Path:
     tmp_path: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="wb", dir=resolved_dir, prefix=f".{filename}.", suffix=".tmp", delete=False
+            mode="w+b", dir=resolved_dir, prefix=f".{filename}.", suffix=".tmp", delete=False
         ) as handle:
             tmp_path = handle.name
-            handle.write(data)
+            yield target, handle
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, target)
@@ -1047,7 +1175,6 @@ def atomic_write_bytes(out_dir: Path, filename: str, data: bytes) -> Path:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
                 Path(tmp_path).unlink(missing_ok=True)
-    return target
 
 
 def _coerce_export_format(fmt: ExportFormat | str) -> ExportFormat:
@@ -1109,6 +1236,7 @@ def _read_published_export(
     base: EngineRunResult,
     revision: int | None,
     fmt: ExportFormat,
+    limit: int,
 ) -> tuple[EngineRunResult, bytes | None]:
     from base_harness.run_db import (
         APPROVAL_WORKFLOW_VERSION,
@@ -1138,17 +1266,26 @@ def _read_published_export(
         selected = head if revision is None else revision
         if head is None or selected is None or selected > head:
             raise RevisionReadError(404, "revision_not_found")
+        if fmt in (ExportFormat.JSON, ExportFormat.MARKDOWN):
+            size = db.execute(
+                f"SELECT length(CAST({fmt.value} AS BLOB)) FROM main.public_reports "
+                "WHERE revision=?", (selected,),
+            ).fetchone()
+            if size and size[0] is not None and size[0] > limit:
+                raise RevisionReadError(413, "export_too_large")
         if ruleset == APPROVAL_WORKFLOW_VERSION:
             read_verified_approval_revision(db, run, selected)
-            # Approval documents have their own projection. The general CSV and ZIP
-            # exporters still use the caller's EngineRunResult for those archives.
-            content = None
-            if fmt in (ExportFormat.JSON, ExportFormat.MARKDOWN):
-                (content,) = db.execute(
-                    f"SELECT {fmt.value} FROM main.public_reports WHERE revision=?",
-                    (selected,),
-                ).fetchone()
-            return base, content
+            # Work records have their own trace format and no generic finding rows.
+            if fmt not in (ExportFormat.JSON, ExportFormat.MARKDOWN):
+                raise RevisionReadError(400, "unsupported_approval_report_format")
+            (content,) = db.execute(
+                f"SELECT {fmt.value} FROM main.public_reports WHERE revision=?",
+                (selected,),
+            ).fetchone()
+            return replace(
+                base, vulnerabilities=(), evidence_snapshots=(), finding_detail=None,
+                supersession=(),
+            ), content
 
         row = db.execute(
             "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
@@ -1216,7 +1353,11 @@ def _read_published_export(
 
 
 class DefaultRunExporter:
-    """Concrete `RunExporter` supporting CSV, Evidence ZIP, and optional JSON/Markdown."""
+    """Export stored documents when run_db is present, otherwise a memory draft.
+
+    The byte limit bounds individual input records, expanded ZIP data and final
+    output separately. Approval archives expose only their paired documents here.
+    """
 
     DEFAULT_FORMATS: tuple[ExportFormat, ...] = (
         ExportFormat.CSV,
@@ -1230,12 +1371,14 @@ class DefaultRunExporter:
         *,
         formats: Sequence[ExportFormat] | None = None,
         result_resolver: ResultRevisionResolver | None = None,
+        limit: int = _MAX_EXPORT_BYTES,
     ) -> None:
         chosen = tuple(self.DEFAULT_FORMATS if formats is None else formats)
         if not chosen:
             raise ValueError("formats must not be empty")
         self._formats = tuple(dict.fromkeys(_coerce_export_format(fmt) for fmt in chosen))
         self._result_resolver = result_resolver
+        self._limit = limit
 
     def supported_formats(self) -> tuple[ExportFormat, ...]:
         return self._formats
@@ -1269,37 +1412,49 @@ class DefaultRunExporter:
             raise ExportError("out_dir must not be empty")
 
         base = _base_export_result(result)
+        revision = _explicit_export_revision(result, base)
         resolved = resolve_export_result(
             base, resolver=self._result_resolver, revised_result=revised_result
         )
-        _validate_run_isolation(resolved)
-
         published_bytes = None
-        if resolved is base:
-            revision = _explicit_export_revision(result, base)
-            if base.reports.get("run_db"):
-                try:
-                    resolved, published_bytes = _read_published_export(base, revision, target_fmt)
-                except RevisionReadError as exc:
-                    raise ExportError(f"cannot export published report: {exc.code}") from exc
-                _validate_run_isolation(resolved)
+        if base.reports.get("run_db"):
+            if revised_result is not None or resolved != base:
+                raise ExportError("cannot combine a published result with a memory draft")
+            try:
+                resolved, published_bytes = _read_published_export(
+                    base, revision, target_fmt, self._limit
+                )
+            except RevisionReadError as exc:
+                raise ExportError(f"cannot export published report: {exc.code}") from exc
+        _validate_run_isolation(resolved)
+        detail = resolved.finding_detail if detail_unavailable(resolved) else {}
+        if target_fmt in (ExportFormat.CSV, ExportFormat.EVIDENCE_ZIP):
+            _require_detail(resolved)
 
         members: tuple[str, ...] = ()
-        if target_fmt is ExportFormat.CSV:
-            text, _ = render_vulnerabilities_csv(resolved)
-            payload_bytes = text.encode("utf-8")
-        elif target_fmt is ExportFormat.EVIDENCE_ZIP:
-            payload_bytes, manifest = build_evidence_zip_bytes(resolved)
-            members = tuple(m.arcname for m in manifest.members) + ("manifest.json",)
-        elif published_bytes is not None:
-            payload_bytes = published_bytes
-        elif target_fmt is ExportFormat.JSON:
-            payload_bytes = render_report_json(resolved).encode("utf-8")
-        else:
-            payload_bytes = render_report_markdown(resolved).encode("utf-8")
-
         filename, description = _FORMAT_META[target_fmt]
-        written_path = atomic_write_bytes(Path(out_dir), filename, payload_bytes)
+        with _atomic_output(Path(out_dir), filename) as (written_path, stream):
+            output = _LimitedOutput(stream, self._limit)
+            if target_fmt is ExportFormat.CSV:
+                for chunk in _result_csv(resolved, self._limit):
+                    output.write(chunk)
+            elif target_fmt is ExportFormat.EVIDENCE_ZIP:
+                manifest = _write_evidence_zip(resolved, output)
+                members = tuple(m.arcname for m in manifest.members) + ("manifest.json",)
+            elif published_bytes is not None:
+                output.write(published_bytes)
+            else:
+                _check_record(resolved, self._limit)
+                if target_fmt is ExportFormat.JSON:
+                    for chunk in _json_chunks(_report_payload(resolved, ())):
+                        output.write(chunk)
+                else:
+                    text = render_report_markdown(resolved)
+                    for start in range(0, len(text), _CHUNK):
+                        output.write(text[start:start + _CHUNK].encode())
+            size = stream.tell()
+            stream.seek(0)
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
         artifact = ExportArtifact(
             format=target_fmt, path=str(written_path), description=description
         )
@@ -1307,10 +1462,14 @@ class DefaultRunExporter:
             artifact=artifact,
             run_id=resolved.run_id,
             format=target_fmt,
-            size_bytes=len(payload_bytes),
-            sha256=hashlib.sha256(payload_bytes).hexdigest(),
-            vulnerability_count=len(resolved.vulnerabilities),
-            snapshot_count=len(resolved.evidence_snapshots),
+            size_bytes=size,
+            sha256=digest,
+            vulnerability_count=detail.get(
+                "recorded_vulnerabilities", len(resolved.vulnerabilities)
+            ),
+            snapshot_count=detail.get(
+                "recorded_evidence_snapshots", len(resolved.evidence_snapshots)
+            ),
             members=members,
         )
 

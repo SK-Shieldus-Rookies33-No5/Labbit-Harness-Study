@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,15 +25,11 @@ from base_harness.report.reporter import (
     load_report_history,
 )
 from base_harness.report.revalidation import (
+    RevalidationError,
     RevalidationHistoryEntry,
     SafeHttpVulnerabilityRevalidator,
 )
 from base_harness.run_db import NAME, RunDB
-
-
-def _report(out, fmt, revision=None):
-    db = RunDB(out / NAME)
-    return db.report(db.run_id(),fmt,revision).decode()
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
@@ -59,6 +57,11 @@ from base_harness.types import (
     freeze_mapping,
     to_jsonable,
 )
+
+
+def _report(out, fmt, revision=None):
+    db = RunDB(out / NAME)
+    return db.report(db.run_id(), fmt, revision).decode()
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,8 +393,12 @@ def test_published_revalidation_requires_original_owner_and_fresh_producer(
         include_persisted_revalidation=source == "sqlite",
         revalidation=supplied if source == "argument" else (),
     )
+    with pytest.raises(EvidenceBindingError, match="conflict"):
+        reporter.verify_and_bind(
+            run, out_dir=tmp_path, auto_discover=False, revalidation=supplied,
+        )
     revised = reporter.verify_and_bind(
-        run, out_dir=tmp_path, auto_discover=False, revalidation=supplied,
+        run, out_dir=tmp_path, auto_discover=False, revalidation=(foreign,),
         vulnerability_ids=(a.vulnerability_id,),
     )
     for revision, accepted in ((rejected, source == "sqlite"), (revised, True)):
@@ -431,6 +438,89 @@ def test_published_revalidation_accepts_owned_history_without_fresh_snapshot(
     assert revision.updated_vulnerabilities == (replace(vuln, revalidation_status=entry.status),)
     assert revision.result.evidence_snapshots == ()
     assert json.loads(_report(tmp_path, "json"))["revalidation_history"] == [to_jsonable(entry)]
+
+
+@pytest.mark.parametrize("events", [False, True])
+def test_report_history_uses_exact_run_database(tmp_path, events):
+    run = _sample_engine_result()
+    archive = RunDB(tmp_path / "specific.sqlite3")
+    archive.initialize(run.run_id)
+    other = tmp_path / "elsewhere"
+    run = replace(run, reports={"run_db": str(archive.path)},
+                  events_path=str(other / "events.jsonl") if events else "")
+    reporter = TrafficReporter(None)
+    first = reporter.verify_and_bind(run, auto_discover=False)
+    assert first.result.reports == run.reports
+    storage = SafeHttpVulnerabilityRevalidator(None)
+    # A fixed, unsupported record never calls a transport.
+    record = run.vulnerabilities[0]
+    record = replace(record, finding=replace(record.finding, check="fixture-offline"))
+    source = replace(first.result, vulnerabilities=(record,))
+    saved = storage.revalidate_run(source)
+    assert saved.history_path == str(archive.path)
+    assert not other.exists() and not (tmp_path / NAME).exists()
+    frozen = [to_jsonable(saved.outcomes[0])]
+    copy = tmp_path / "detached" / NAME
+    copy.parent.mkdir()
+    archive.backup(copy)
+    code = (
+        "import json,sys; from pathlib import Path; "
+        "from base_harness.report.revalidation import load_revalidation_history; "
+        "from base_harness.types import to_jsonable; "
+        "print(json.dumps(to_jsonable(load_revalidation_history(Path(sys.argv[1])).entries)))"
+    )
+    assert json.loads(subprocess.check_output([sys.executable, "-c", code, str(copy)])) == frozen
+    next_revision = reporter.verify_and_bind(source, auto_discover=False)
+    assert next_revision.revision == 2
+    assert json.loads(archive.report(run.run_id, "json", 2))["revalidation_history"] == frozen
+    archive.path.chmod(0o444)
+    before = archive.path.read_bytes()
+    with pytest.raises(RevalidationError, match="read-only"):
+        storage.revalidate_run(source)
+    explicit = tmp_path / "explicit"
+    assert storage.revalidate_run(source, out_dir=explicit).history_path == str(explicit / NAME)
+    assert archive.path.read_bytes() == before
+    assert not other.exists()
+
+
+def test_history_order_is_stable_and_conflicts_preserve_head(tmp_path):
+    run = _sample_engine_result()
+    record = run.vulnerabilities[0]
+    snap = EvidenceSnapshot("stable", run.run_id, record.intent_id, "worker-c",
+                            "call", "tx", "fixture", "offline")
+    recent = replace(_synthetic_revalidation(record, snap), recorded_at="2026-10-01T00:00:00Z")
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(run.run_id)
+    archive.append_revalidation(run.run_id, to_jsonable(recent))
+    storage = SafeHttpVulnerabilityRevalidator(None)
+    storage._record_entry(recent, tmp_path)
+    with pytest.raises(RevalidationError, match="conflict"):
+        storage._record_entry(
+            replace(recent, entry_id="another", fresh_snapshot=replace(snap, note="changed")),
+            tmp_path,
+        )
+    assert archive.revalidation(run.run_id) == [to_jsonable(recent)]
+    status = RevalidationStatus.INCONCLUSIVE
+    old = replace(recent, entry_id="old", recorded_at="2026-09-01T00:00:00Z",
+                  fresh_snapshot=None, status=status, result=replace(recent.result, status=status))
+    same = replace(old, entry_id="tie", recorded_at=recent.recorded_at)
+    reporter = TrafficReporter(None)
+    for n, entries in enumerate(((same, old, recent), (recent, old, same)), 1):
+        revision = reporter.verify_and_bind(run, out_dir=tmp_path, auto_discover=False,
+                                            revalidation=entries)
+        assert revision.result.vulnerabilities[0].revalidation_status == recent.status
+        assert revision.result.evidence_snapshots == (snap,)
+        saved = json.loads(archive.report(run.run_id, "json", n))
+        assert saved["revalidation_history"] == [to_jsonable(e) for e in (old, same, recent)]
+    frozen = [archive.report(run.run_id, fmt) for fmt in ("json", "markdown")]
+    for conflict in (replace(recent, detail="changed"),
+                     replace(recent, original_worker_run_id="other"),
+                     replace(recent, entry_id="other", fresh_snapshot=replace(snap, note="other"))):
+        with pytest.raises(EvidenceBindingError, match="conflict"):
+            reporter.verify_and_bind(run, out_dir=tmp_path, auto_discover=False,
+                                     revalidation=(conflict,))
+        assert len(archive.history(run.run_id)) == 2
+        assert [archive.report(run.run_id, fmt) for fmt in ("json", "markdown")] == frozen
 
 
 def test_search_durable_traffic_after_worker_discard_and_bind_immutable_snapshots(

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -190,6 +193,46 @@ class TrafficAppender(Protocol):
     ) -> Any: ...
 
 
+def _report_database(result: EngineRunResult, out_dir: Path | None) -> Path | None:
+    """Explicit destination, exact existing archive, then legacy output hints."""
+    from base_harness.run_db import NAME
+
+    if out_dir is not None:
+        path = Path(out_dir) / NAME
+    elif source := result.reports.get("run_db"):
+        path = Path(source)
+        if not path.is_file():
+            raise RevalidationError("missing report database")
+    elif hint := result.reports.get("json") or result.events_path:
+        path = Path(hint).parent / NAME
+    else:
+        return None
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+        raise RevalidationError("unsafe report database path")
+    for target in (path, path.parent):
+        if target.exists() and (
+            not target.stat().st_mode & 0o222 or not os.access(target, os.W_OK)
+        ):
+            raise RevalidationError("read-only report database")
+    return path
+
+
+def _public_hash(value: Any) -> bytes:
+    public = sanitize_output(to_jsonable(value))
+    return hashlib.sha256(json.dumps(
+        public, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()).digest()
+
+
+def _check_snapshot(previous: EvidenceSnapshot | None, snapshot: EvidenceSnapshot) -> None:
+    if previous is not None and (
+        (previous.run_id, previous.intent_id, previous.worker_run_id)
+        != (snapshot.run_id, snapshot.intent_id, snapshot.worker_run_id)
+        or _public_hash(previous) != _public_hash(snapshot)
+    ):
+        raise RevalidationError("conflicting snapshot ID")
+
+
 def _get_path_lock(path: Path) -> RLock:
     """Return an in-process RLock keyed by resolved directory path."""
     key = str(Path(path).resolve())
@@ -254,6 +297,31 @@ class RevalidationHistoryEntry:
         object.__setattr__(
             self, "observed_headers", _freeze_str_mapping(self.observed_headers)
         )
+
+
+def _check_history_ids(
+    previous: RevalidationHistoryEntry, entry: RevalidationHistoryEntry
+) -> bool:
+    """Return True only for an identical public entry within the same run."""
+    if previous.run_id != entry.run_id:
+        return False
+    fresh = entry.fresh_snapshot
+    old = previous.fresh_snapshot
+    same_entry = previous.entry_id == entry.entry_id
+    shared_snapshot = old and fresh and old.snapshot_id == fresh.snapshot_id
+    if not same_entry and not shared_snapshot:
+        return False
+    if (
+        previous.original_worker_run_id != entry.original_worker_run_id
+        or previous.vulnerability_id != entry.vulnerability_id
+        or previous.intent_id != entry.intent_id
+        or previous.revalidation_worker_run_id != entry.revalidation_worker_run_id
+        or (same_entry and _public_hash(previous) != _public_hash(entry))
+    ):
+        raise RevalidationError("conflicting revalidation record ID")
+    if shared_snapshot:
+        _check_snapshot(old, fresh)
+    return same_entry
 
 
 @dataclass(frozen=True, slots=True)
@@ -785,10 +853,12 @@ class SafeHttpVulnerabilityRevalidator:
         out_dir: Path | None = None,
     ) -> RunRevalidationReport:
         """Revalidate vulnerabilities, appending fresh snapshots while preserving originals."""
-        effective_out_dir = self._resolve_out_dir(result, out_dir)
-        snapshots_by_id = {snap.snapshot_id: snap for snap in result.evidence_snapshots}
-        merged_snapshots: list[EvidenceSnapshot] = list(result.evidence_snapshots)
-        seen_snapshot_ids = set(snapshots_by_id)
+        database = _report_database(result, out_dir if out_dir is not None else self._out_dir)
+        snapshots_by_id: dict[str, EvidenceSnapshot] = {}
+        for snap in result.evidence_snapshots:
+            _check_snapshot(snapshots_by_id.get(snap.snapshot_id), snap)
+            snapshots_by_id[snap.snapshot_id] = snap
+        merged_snapshots = list(snapshots_by_id.values())
         updated_vulns: list[VulnerabilityRecord] = []
         entries: list[RevalidationHistoryEntry] = []
 
@@ -802,28 +872,25 @@ class SafeHttpVulnerabilityRevalidator:
                 vuln,
                 vuln_snaps,
                 expected_run_id=result.run_id,
-                out_dir=effective_out_dir,
+                _database=database,
+                _known_snapshots=snapshots_by_id,
             )
             entries.append(entry)
             updated_vulns.append(replace(vuln, revalidation_status=entry.status))
-            if (
-                entry.fresh_snapshot is not None
-                and entry.fresh_snapshot.run_id == result.run_id
-                and entry.fresh_snapshot.snapshot_id not in seen_snapshot_ids
-            ):
-                merged_snapshots.append(entry.fresh_snapshot)
-                seen_snapshot_ids.add(entry.fresh_snapshot.snapshot_id)
+            fresh = entry.fresh_snapshot
+            if fresh is not None and fresh.run_id == result.run_id:
+                previous = snapshots_by_id.get(fresh.snapshot_id)
+                _check_snapshot(previous, fresh)
+                if previous is None:
+                    merged_snapshots.append(fresh)
+                    snapshots_by_id[fresh.snapshot_id] = fresh
 
         updated_result = replace(
             result,
             vulnerabilities=tuple(updated_vulns),
             evidence_snapshots=tuple(merged_snapshots),
         )
-        history_path = (
-            str(effective_out_dir / "run.sqlite3")
-            if effective_out_dir is not None
-            else ""
-        )
+        history_path = str(database) if database is not None else ""
         if history_path:
             run_history = load_revalidation_history(
                 Path(history_path), expected_run_id=result.run_id
@@ -844,6 +911,8 @@ class SafeHttpVulnerabilityRevalidator:
         *,
         expected_run_id: str | None = None,
         out_dir: Path | None = None,
+        _database: Path | None = None,
+        _known_snapshots: Mapping[str, EvidenceSnapshot] | None = None,
     ) -> RevalidationHistoryEntry:
         """Perform independent safe revalidation for a single `VulnerabilityRecord`."""
         scope_run_id = expected_run_id if expected_run_id is not None else self._expected_run_id
@@ -895,7 +964,12 @@ class SafeHttpVulnerabilityRevalidator:
                 original_snapshot_ids=original_snapshot_ids,
                 recorded_at=recorded_at,
             )
-            self._record_entry(entry, effective_out_dir if persist_to_disk else None)
+            if fresh_snapshot is not None and _known_snapshots is not None:
+                _check_snapshot(_known_snapshots.get(fresh_snapshot.snapshot_id), fresh_snapshot)
+            self._record_entry(
+                entry, effective_out_dir if persist_to_disk else None,
+                database=_database if persist_to_disk else None,
+            )
             return entry
 
         # 1. Strict run scope verification across record and snapshots.
@@ -1114,7 +1188,7 @@ class SafeHttpVulnerabilityRevalidator:
 
         headers_quote = json.dumps(to_jsonable(list(raw_headers)), ensure_ascii=False)
         fresh_snapshot = EvidenceSnapshot(
-            snapshot_id=f"reval-snap-{reval_worker_run_id[:8]}-{uuid4().hex[:6]}",
+            snapshot_id=f"reval-snap-{uuid4().hex}",
             run_id=record.run_id,
             intent_id=record.intent_id,
             worker_run_id=reval_worker_run_id,
@@ -1279,37 +1353,41 @@ class SafeHttpVulnerabilityRevalidator:
             fresh_snapshot=fresh_snapshot,
         )
 
-    def _resolve_out_dir(
-        self, result: EngineRunResult, out_dir: Path | None
-    ) -> Path | None:
-        if out_dir is not None:
-            return Path(out_dir)
-        if self._out_dir is not None:
-            return self._out_dir
-        json_report = result.reports.get("json", "")
-        if json_report:
-            return Path(json_report).parent
-        if result.events_path:
-            return Path(result.events_path).parent
-        return None
-
     def _record_entry(
-        self, entry: RevalidationHistoryEntry, out_dir: Path | None
+        self, entry: RevalidationHistoryEntry, out_dir: Path | None, *, database: Path | None = None
     ) -> None:
-        if out_dir is not None:
-            with _get_path_lock(out_dir):
-                from base_harness.run_db import NAME, RunDB
+        from base_harness.run_db import NAME, RunDB, publication
 
-                out_dir.mkdir(parents=True, exist_ok=True)
-                db = RunDB(out_dir / NAME)
+        if database is None and out_dir is not None:
+            database = out_dir / NAME
+        if database is not None:
+            with _get_path_lock(database.parent):
+                database.parent.mkdir(parents=True, exist_ok=True)
+                db = RunDB(database)
                 try:
                     db.initialize(entry.run_id)
-                    db.append_revalidation(entry.run_id, sanitize_output(to_jsonable(entry)))
-                except ValueError as exc:
+                    # Check and append in one SQLite write transaction, including
+                    # concurrent processes. Decode only possible ID collisions.
+                    with publication(database), db.connect() as connection:
+                        sql = "SELECT body FROM main.public_revalidation WHERE id=?"
+                        params = [entry.entry_id]
+                        if fresh := entry.fresh_snapshot:
+                            sql += " OR json_extract(body, '$.fresh_snapshot.snapshot_id')=?"
+                            params.append(fresh.snapshot_id)
+                        duplicate = False
+                        for (body,) in connection.execute(sql, params):
+                            old = _deserialize_entry(json.loads(body))
+                            duplicate |= _check_history_ids(old, entry)
+                        if duplicate:
+                            return
+                        db.append_revalidation(entry.run_id, sanitize_output(to_jsonable(entry)))
+                except (ValueError, sqlite3.Error) as exc:
                     raise RevalidationError(
                         f"failed to record revalidation for run_id {entry.run_id!r}: {exc}"
                     ) from exc
         with self._lock:
+            if database is None and any(_check_history_ids(old, entry) for old in self._history):
+                return
             self._history.append(entry)
 
 

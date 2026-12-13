@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event
@@ -17,7 +18,7 @@ import pytest
 from test_revision_views import disk  # noqa: F401
 
 from base_harness.errors import RevisionReadError
-from base_harness.report import revision_export, revision_view
+from base_harness.report import exporter, revision_export, revision_view
 
 
 def export(run, limit=1 << 20, fmt="json"):
@@ -206,3 +207,55 @@ def test_input_limit_checks_the_open_inode_after_path_replacement(tmp_path, monk
                 revision_view._read_bytes(parent, "archive", 4)
             assert err.value.status == 413
         assert revision_view._read_bytes(parent, "archive", 4) == b"safe"
+
+
+@pytest.mark.parametrize("approval", [False, True])
+def test_huge_json_scalar_fails_without_materializing_output(tmp_path, monkeypatch, approval):
+    schema = revision_export.APPROVAL_REPORT_SCHEMA if approval else "regular"
+    trace = {"schema_version": schema, "value": "\n" * (4 << 20)}
+    monkeypatch.setattr(revision_export, "load_revision_view", lambda *a, **kw: trace)
+    tracemalloc.start()
+    try:
+        with pytest.raises(RevisionReadError) as error:
+            export(tmp_path, 1024)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert error.value.status == 413
+    assert peak < 1 << 20
+    assert not (tmp_path / "exports").exists()
+
+
+def test_zip_final_size_includes_central_directory_and_member_limit(tmp_path, monkeypatch):
+    def trace(*a, **kw):
+        return {"run_id": "run_one", "schema_version": revision_export.APPROVAL_REPORT_SCHEMA,
+                "work_records": {"r": {"evidence": [
+                    {"key": str(i), "data": {}} for i in range(20)
+                ]}}}
+
+    monkeypatch.setattr(revision_export, "load_revision_view", trace)
+    data = export(tmp_path, fmt="evidence_zip")
+    with ZipFile(io.BytesIO(data)) as zipped:
+        assert len(data) > sum(m.file_size for m in zipped.infolist())
+    assert export(tmp_path, len(data), "evidence_zip") == data
+    assert export(tmp_path, len(data) + 1, "evidence_zip") == data
+    with pytest.raises(RevisionReadError) as error:
+        export(tmp_path, len(data) - 1, "evidence_zip")
+    assert error.value.status == 413
+    monkeypatch.setattr(exporter, "_MAX_ZIP_MEMBERS", 21)
+    assert export(tmp_path, fmt="evidence_zip") == data
+    monkeypatch.setattr(exporter, "_MAX_ZIP_MEMBERS", 20)
+    with pytest.raises(RevisionReadError) as error:
+        export(tmp_path, fmt="evidence_zip")
+    assert error.value.status == 413
+    folder = tmp_path / "exports/rev-0001"
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == {
+        "run_one.rev-0001.evidence.zip": data
+    }
+
+def test_streamed_json_keeps_pretty_and_canonical_bytes_across_chunks():
+    value = {"z": ["한글😀\n\r\t\"\"\\" * 3000, {}, [], True, None, 1.25], "a": 2}
+    pretty = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
+    compact = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    assert b"".join(exporter._json_chunks(value)) == pretty
+    assert b"".join(exporter._json_chunks(value, canonical=True)) == compact

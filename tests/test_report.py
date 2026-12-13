@@ -1,6 +1,8 @@
 """보고서 스키마와 한국어 표시 및 파일 출력을 검증한다."""
 
+import fcntl
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -258,6 +260,88 @@ def test_write_reports(tmp_path: Path) -> None:
     }
     assert paths["json"].read_text(encoding="utf-8") == JsonReporter().render(result())
     assert paths["markdown"].read_text(encoding="utf-8") == MarkdownReporter().render(result())
+
+
+@pytest.mark.parametrize("failure", ["read", "render", "sync", "replace", "write", "dir_sync"])
+def test_report_pair_failure_preserves_both_files(tmp_path, monkeypatch, failure):
+    paths = write_reports(result(), tmp_path)
+    before = {p.name: p.read_bytes() for p in paths.values()}
+
+    def fail(*args, **kwargs):
+        raise OSError("fixture failure")
+
+    if failure == "render":
+        monkeypatch.setattr(MarkdownReporter, "render", fail)
+    elif failure in ("sync", "replace", "write", "dir_sync"):
+        name = {"replace": "replace", "write": "fdopen"}.get(failure, "fsync")
+        original = getattr(os, name)
+        calls = 0
+
+        def second(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == (3 if failure == "dir_sync" else 2):
+                return fail()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(os, name, second)
+    with pytest.raises(OSError):
+        write_reports(replace(result(), task="changed"), tmp_path,
+                      transactions_path=tmp_path / "missing" if failure == "read" else None)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_report_pair_reader_lock_spans_both_replacements(tmp_path, monkeypatch):
+    paths = write_reports(result(), tmp_path)
+    updated = replace(result(), task="next version")
+    original = os.replace
+    reader = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    replacements = []
+
+    def observe(src, dst, **kwargs):
+        original(src, dst, **kwargs)
+        replacements.append(dst)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+    monkeypatch.setattr(os, "replace", observe)
+    try:
+        write_reports(updated, tmp_path)
+        fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        assert replacements == ["run-1.json", "run-1.md"]
+        assert paths["json"].read_text() == JsonReporter().render(updated)
+        assert paths["markdown"].read_text() == MarkdownReporter().render(updated)
+    finally:
+        os.close(reader)
+
+
+@pytest.mark.parametrize("run_id", ["../escape", "a/b", r"a\b", ".hidden", "a..b", "X:drive"])
+def test_writer_rejects_unsafe_names_before_creating_output(tmp_path, run_id):
+    with pytest.raises(ValueError):
+        write_reports(replace(result(), run_id=run_id), tmp_path / "out")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "parent"])
+def test_writer_rejects_link_targets(tmp_path, kind):
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"original")
+    out = tmp_path / "out"
+    if kind == "parent":
+        out.symlink_to(tmp_path, target_is_directory=True)
+        out /= "nested"
+    else:
+        out.mkdir()
+        target = out / "run-1.md"
+        if kind == "symlink":
+            target.symlink_to(outside)
+        else:
+            target.hardlink_to(outside)
+    with pytest.raises((ValueError, OSError)):
+        write_reports(result(), out)
+    assert outside.read_bytes() == b"original"
+    assert not (out / "run-1.json").exists()
+    assert not (tmp_path / "nested").exists()
 
 
 def test_worker_markdown_embeds_only_matching_stored_masked_http(tmp_path: Path) -> None:

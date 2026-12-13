@@ -161,7 +161,11 @@ def test_approval_trace_limits_selected_input_final_output_and_uncompressed_zip(
     ("DELETE FROM decisions WHERE parent<>''", 2, 404, "revision_not_found"),
     ("DELETE FROM decisions WHERE parent=''", 1, 422, "revision_unreadable"),
     ("DELETE FROM traffic_entries", 0, 422, "revision_unreadable"),
+    # The paired Markdown uses the 128 MiB stored-report limit (11f6e0e).
+    # A bad hash just over the former 32 MiB cap is now a validation failure.
     ("UPDATE public_reports SET markdown=zeroblob(33554433) WHERE revision=1",
+     1, 422, "revision_unreadable"),
+    ("UPDATE public_reports SET markdown=zeroblob(134217729) WHERE revision=1",
      1, 413, "export_too_large"),
     ("UPDATE public_reports SET meta='{}',json=zeroblob(33554433) WHERE revision=1",
      1, 413, "export_too_large"),

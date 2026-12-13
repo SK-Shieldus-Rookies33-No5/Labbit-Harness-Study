@@ -2,23 +2,32 @@
 
 from __future__ import annotations
 
-import csv
 import errno
-import io
 import os
 import re
 import stat
+import tempfile
 from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
 from zipfile import ZipFile
 
 from base_harness.errors import RevisionReadError
-from base_harness.settlement import canonical
 from base_harness.types import CSV_COLUMNS
 
 from .approval_validation import APPROVAL_REPORT_SCHEMA
-from .exporter import _dump_json_bytes, _write_zip_member, sanitize_csv_cell, sanitize_zip_token
+from .exporter import (
+    _MAX_ZIP_MEMBERS,
+    _check_record,
+    _check_size,
+    _csv_chunks,
+    _ExportTooLarge,
+    _json_chunks,
+    _LimitedOutput,
+    _ZipMembers,
+    sanitize_csv_cell,
+    sanitize_zip_token,
+)
 from .revision_view import load_revision_view, open_directory
 
 TRACE_SCHEMA = "base-harness-revision-trace-1"
@@ -26,11 +35,10 @@ ZIP_SCHEMA = "base-harness-revision-export-1"
 APPROVAL_TRACE_SCHEMA = "base-harness-revision-trace-2"
 
 
-def _csv_bytes(records: list[dict]) -> bytes:
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(CSV_COLUMNS)
+def _csv_rows(records: list[dict], limit: int):
+    yield CSV_COLUMNS
     for record in records:
+        _check_record(record, limit)
         finding = record["finding"]
         refs = finding.get("evidence", [])
         # IDs and lifecycle columns belong to the record, even if a finding has extra keys.
@@ -71,41 +79,27 @@ def _csv_bytes(records: list[dict]) -> bytes:
             if not isinstance(values, list):
                 raise RevisionReadError(422, "revision_unreadable")
             fields[key] = "; ".join(values)
-        writer.writerow(
-            [
-                sanitize_csv_cell(
-                    fields.get(k, ""), redact_paths=k not in ("target", "evidence_quotes")
-                )
-                for k in CSV_COLUMNS
-            ]
-        )
-    return buf.getvalue().encode()
+        yield [
+            sanitize_csv_cell(
+                fields.get(k, ""), redact_paths=k not in ("target", "evidence_quotes")
+            )
+            for k in CSV_COLUMNS
+        ]
 
 
-def _check_limit(size: int, limit: int) -> None:
-    if size > limit:
-        raise RevisionReadError(413, "export_too_large")
-
-
-def _zip_bytes(trace: dict, limit: int) -> bytes:
+def _write_zip(trace: dict, output: _LimitedOutput) -> None:
     report = trace["report"]
+    if (report.get("finding_detail") or {}).get("available") is False:
+        raise RevisionReadError(422, "finding_detail_unavailable")
     run_id = trace["run_id"]
     vulns, snapshots = report["vulnerabilities"], report["evidence_snapshots"]
-    buf = io.BytesIO()
-    with ZipFile(buf, "w") as archive:
-        members = []
-        expanded = 0
-
-        def add(name: str, kind: str, identity: str, data: bytes) -> None:
-            nonlocal expanded
-            expanded += len(data)
-            _check_limit(expanded, limit)
-            members.append(
-                _write_zip_member(archive, arcname=name, kind=kind, record_id=identity, data=data)
-            )
-
-        add("vulnerabilities.csv", "vulnerabilities_csv", run_id, _csv_bytes(vulns))
-        add("vulnerabilities.json", "vulnerabilities_json", run_id, _dump_json_bytes(vulns))
+    _check_size(4 + len(vulns) + len(snapshots), _MAX_ZIP_MEMBERS)
+    with ZipFile(output, "w") as archive:
+        writer = _ZipMembers(archive, output.limit)
+        add = writer.add
+        rows = _csv_rows(vulns, output.limit)
+        add("vulnerabilities.csv", "vulnerabilities_csv", run_id, _csv_chunks(rows, output.limit))
+        add("vulnerabilities.json", "vulnerabilities_json", run_id, _json_chunks(vulns))
         for index, vuln in enumerate(vulns, 1):
             vid = vuln["vulnerability_id"]
             token = sanitize_zip_token(vid, f"vuln_{index}")
@@ -113,7 +107,7 @@ def _zip_bytes(trace: dict, limit: int) -> bytes:
                 f"vulnerabilities/{index:04d}_{token}.json",
                 "vulnerability",
                 vid,
-                _dump_json_bytes(vuln),
+                _json_chunks(vuln),
             )
         evidence_members = {}
         for index, snapshot in enumerate(snapshots, 1):
@@ -121,11 +115,11 @@ def _zip_bytes(trace: dict, limit: int) -> bytes:
             token = sanitize_zip_token(sid, f"snap_{index}")
             name = f"evidence/{index:04d}_{token}.json"
             evidence_members[sid] = name
-            add(name, "evidence_snapshot", sid, _dump_json_bytes(snapshot))
+            add(name, "evidence_snapshot", sid, _json_chunks(snapshot))
         for item in trace["items"]:
             for citation in item["snapshots"]:
                 citation["evidence_member"] = evidence_members[citation["snapshot_id"]]
-        add("trace.json", "revision_trace", run_id, _dump_json_bytes(trace))
+        add("trace.json", "revision_trace", run_id, _json_chunks(trace))
         objective = report.get("objective", "legacy_unknown")
         if isinstance(objective, dict):
             objective = objective.get("objective", "legacy_unknown")
@@ -138,33 +132,41 @@ def _zip_bytes(trace: dict, limit: int) -> bytes:
             **{k: trace["conclusion"][k] for k in ("status", "stop_reason", "objective_outcome")},
             "vulnerability_count": len(vulns),
             "snapshot_count": len(snapshots),
-            "members": [asdict(member) for member in members],
+            "members": (asdict(member) for member in writer.members),
         }
-        add("manifest.json", "manifest", run_id, _dump_json_bytes(manifest))
-    return buf.getvalue()
+        add("manifest.json", "manifest", run_id, _json_chunks(manifest))
 
 
-def _approval_zip_bytes(trace: dict, trace_json: bytes, limit: int) -> bytes:
-    buf = io.BytesIO()
-    expanded = len(trace_json)
-    _check_limit(expanded, limit)
-    with ZipFile(buf, "w") as archive:
-        _write_zip_member(
-            archive, arcname="trace.json", kind="revision_trace",
-            record_id=trace["run_id"], data=trace_json,
-        )
+def _write_approval_zip(trace: dict, output: _LimitedOutput) -> None:
+    count = sum(len(row["evidence"]) for row in trace["work_records"].values())
+    _check_size(1 + count, _MAX_ZIP_MEMBERS)
+    with ZipFile(output, "w") as archive:
+        writer = _ZipMembers(archive, output.limit)
+        writer.add("trace.json", "revision_trace", trace["run_id"], _json_chunks(trace))
         index = 0
         for _, record in sorted(trace["work_records"].items()):
             for copy in sorted(record["evidence"], key=lambda row: row["key"]):
-                data = canonical(copy["data"]).encode()
-                expanded += len(data)
-                _check_limit(expanded, limit)
-                _write_zip_member(
-                    archive, arcname=f"evidence/{index:04d}.json",
-                    kind="work_evidence", record_id=copy["key"], data=data,
+                writer.add(
+                    f"evidence/{index:04d}.json", "work_evidence", copy["key"],
+                    _json_chunks(copy["data"], canonical=True),
                 )
                 index += 1
-    return buf.getvalue()
+
+
+def _serialize(trace: dict, fmt: str, limit: int) -> bytes:
+    approval = trace["schema_version"] == APPROVAL_REPORT_SCHEMA
+    trace["schema_version"] = APPROVAL_TRACE_SCHEMA if approval else TRACE_SCHEMA
+    with tempfile.TemporaryFile() as stream:
+        output = _LimitedOutput(stream, limit)
+        if fmt == "json":
+            for chunk in _json_chunks(trace):
+                output.write(chunk)
+        elif approval:
+            _write_approval_zip(trace, output)
+        else:
+            _write_zip(trace, output)
+        stream.seek(0)
+        return stream.read()
 
 
 @contextmanager
@@ -254,16 +256,12 @@ def export_report_revision(
                 archive_path=archive_path,
             )
             trace["run_loaded"] = None  # Process residency does not belong to a durable artifact.
-            if trace["schema_version"] == APPROVAL_REPORT_SCHEMA:
-                trace["schema_version"] = APPROVAL_TRACE_SCHEMA
-                trace_json = _dump_json_bytes(trace)
-                data = (
-                    trace_json if fmt == "json" else _approval_zip_bytes(trace, trace_json, limit)
-                )
-            else:
-                trace["schema_version"] = TRACE_SCHEMA
-                data = _dump_json_bytes(trace) if fmt == "json" else _zip_bytes(trace, limit)
-            _check_limit(len(data), limit)
+            try:
+                data = _serialize(trace, fmt, limit)
+            except _ExportTooLarge as exc:
+                raise RevisionReadError(413, "export_too_large") from exc
+            except OSError as exc:
+                raise RevisionReadError(500, "export_failed") from exc
             suffix = "json" if fmt == "json" else "evidence.zip"
             try:
                 if archive_path is None:  # Explicit export copy; mounted archives remain read-only.
