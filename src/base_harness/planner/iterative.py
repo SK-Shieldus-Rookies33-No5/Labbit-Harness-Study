@@ -3142,7 +3142,9 @@ def _stamp_xss_chain_tools(item: IntentTask, catalog: ToolCatalog) -> IntentTask
     closed set dispatch and `xss_workflow_issue` enforce.
     """
     allowed = chain_allowed_tools(item.xss_chain)
-    if allowed is None:
+    if not allowed:
+        # Undeclared, delayed_fire, or an unknown name (the schema enum rejects it; dispatch
+        # refuses it): nothing to stamp.
         return item
     return replace(item, tools=tuple(sorted(allowed & set(catalog.names()))))
 

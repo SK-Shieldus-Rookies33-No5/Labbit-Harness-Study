@@ -296,7 +296,12 @@ def xss_chain_availability_issue(
 def without_unavailable_xss_chains(
     decision: PlannerDecision, available_tools: Collection[str] | None = None
 ) -> tuple[PlannerDecision, tuple[tuple[str, str], ...]]:
-    """Drop intents whose declared xss_chain cannot run; keep every other intent.
+    """Drop intents whose declared xss_chain cannot run as declared; keep every other intent.
+
+    A chain cannot run when a tool it needs is unregistered, or when the intent breaks the
+    chain contract (`chain_contract_issue`: an unknown chain name, a listed tool or a mapped
+    permission outside the chain). Both are checked here, before permission review, so an
+    unusable grant on a declared chain never reaches the operator in any objective (BUG-32).
 
     For a run whose objective is not `xss_execution`, an unavailable chain is one unschedulable
     intent, not a reason to stop the run: the remaining intents (and permission requests mapped
@@ -307,7 +312,14 @@ def without_unavailable_xss_chains(
     dropped: list[tuple[str, str]] = []
     current = decision
     while True:
-        issue = xss_chain_availability_issue(current, available_tools)
+        issue = xss_chain_availability_issue(current, available_tools) or next(
+            (
+                (item.id, "xss_chain_unavailable", detail)
+                for item in current.intents
+                if (detail := chain_contract_issue(current, item)) is not None
+            ),
+            None,
+        )
         if issue is None:
             break
         intent_id, _reason, detail = issue
@@ -334,6 +346,10 @@ def without_unavailable_xss_chains(
     )
 
 
+class UnknownXssChainError(ValueError):
+    """A non-empty xss_chain that names no known chain reached dispatch (fail closed)."""
+
+
 # Support tools every stamped chain worker keeps next to its chain set. xss_capability_plan /
 # xss_capability_summary are deliberately excluded: that is a separate bounded capability flow
 # (xss-prove skill), not part of any verification chain; a planner wanting it leaves xss_chain
@@ -351,8 +367,15 @@ def chain_allowed_tools(chain: str) -> frozenset[str] | None:
     profile. Otherwise the chain's own, optional and support tools: the closed set that
     stamping, dispatch and validation all use, so a stored chain never reaches a
     reflected/DOM proof tool whatever an intent lists (BUG-32).
+
+    An unknown non-empty name is never unrestricted: it allows nothing (empty set), and
+    `chain_worker_tools` refuses to dispatch it.
     """
-    chain_tools = CHAIN_TOOLS.get(chain)
+    if not chain:
+        return None
+    if chain not in CHAIN_TOOLS:
+        return frozenset()
+    chain_tools = CHAIN_TOOLS[chain]
     if not chain_tools:
         return None
     return chain_tools | CHAIN_OPTIONAL_TOOLS.get(chain, frozenset()) | CHAIN_SUPPORT_TOOLS
@@ -365,8 +388,11 @@ def chain_worker_tools(chain: str, tools: Sequence[str]) -> tuple[str, ...]:
     chain never dispatches empty: an unstamped (directly built or replayed) intent gets the
     chain's allowed set, and a supplied list keeps only the tools inside that set. The profile
     and the run registry narrow the result further. Without a stamped chain `tools` is
-    returned unchanged.
+    returned unchanged. An unknown non-empty chain raises `UnknownXssChainError`: there is no
+    tool list that keeps it off the whole profile, so it is never dispatched.
     """
+    if chain and chain not in CHAIN_TOOLS:
+        raise UnknownXssChainError(f"unknown xss_chain {chain!r}")
     allowed = chain_allowed_tools(chain)
     if allowed is None:
         return tuple(tools)
@@ -375,8 +401,11 @@ def chain_worker_tools(chain: str, tools: Sequence[str]) -> tuple[str, ...]:
 
 
 def chain_permission_tools(chain: str, tools: Sequence[str] = ()) -> tuple[str, ...]:
-    """The permission tools a declared chain's worker holds, sorted (empty for delayed_fire)."""
-    if chain_allowed_tools(chain) is None:
+    """The permission tools a declared chain's worker holds, sorted (empty for delayed_fire).
+
+    Empty for an unknown chain as well: its worker holds nothing.
+    """
+    if not chain_allowed_tools(chain):
         return ()
     held = set(chain_worker_tools(chain, tuple(tools)))
     return tuple(sorted(held & PERMISSION_REQUEST_TOOLS))
@@ -390,6 +419,11 @@ def chain_contract_issue(decision: PlannerDecision, intent: IntentTask) -> str |
     would be silently dropped at dispatch, and a grant mapped for it is unusable, so both are
     rejected rather than trusted. None when the intent keeps to its chain.
     """
+    if intent.xss_chain and intent.xss_chain not in CHAIN_TOOLS:
+        return (
+            f"unknown xss_chain {intent.xss_chain!r}; declare one of "
+            f"{', '.join(CHAIN_TOOLS)} or omit xss_chain"
+        )
     allowed = chain_allowed_tools(intent.xss_chain)
     if allowed is None:
         return None

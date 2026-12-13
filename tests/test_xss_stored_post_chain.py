@@ -29,6 +29,8 @@ from base_harness.types import (
     PERMISSION_REQUEST_TOOLS,
     ExplorationState,
     ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
     ToolSpec,
 )
 from base_harness.xss_workflow import (
@@ -37,8 +39,12 @@ from base_harness.xss_workflow import (
     CHAIN_TOOLS,
     STORED_CHAINS,
     STORED_POST_WRITE_TOOL,
+    UnknownXssChainError,
     chain_allowed_tools,
+    chain_contract_issue,
     chain_permission_tools,
+    chain_worker_tools,
+    without_unavailable_xss_chains,
     xss_workflow_issue,
 )
 from tests.test_xss_chain import (
@@ -333,3 +339,140 @@ def test_replayed_unstamped_stored_intent_with_reflected_grant_is_rejected(tool:
     )
     assert issue is not None and issue[1] == "xss_workflow_plan"
     assert tool in issue[2]
+
+
+# ---------------------------------------- every objective, and unknown chains (review round 2)
+#
+# Round 2 of the review: chain_contract_issue ran only inside xss_workflow_issue, i.e. only for
+# goal_kind=xss_execution, so a checklist/mixed run sent an unusable grant on a declared chain
+# to permission review; and an unknown non-empty xss_chain was treated like "no chain", so an
+# unstamped intent naming one received the whole xss_proof profile.
+
+UNKNOWN_CHAIN = "stored_bogus"
+
+
+def _mixed_run_decisions(proof):
+    from tests.test_planner_defects import _complete, _task
+
+    other = replace(_task("other"), tools=("http_request",))
+    requests = (
+        {"tool": "http_request", "method": "GET", "url": READ, "max_calls": 2},
+        {"tool": "http_send", "method": "POST", "url": WRITE, "max_calls": 1},
+        {"tool": "xss_send_planned_post", "method": "POST", "url": WRITE, "max_calls": 1},
+        {"tool": "http_request", "method": "GET", "url": IDENTITY, "max_calls": 1},
+    )
+    first = PlannerDecision(
+        1, PlannerAction.CONTINUE, "go", (proof, other), permission_requests=requests,
+        permission_intents={0: ("proof",), 1: ("proof",), 2: ("proof",), 3: ("other",)},
+    )
+    return [first, _complete()]
+
+
+def _mixed_run(proof):
+    from base_harness.engine import ExplorationEngine
+    from tests.test_planner_defects import _FakeWorker
+    from tests.test_xss_runtime_availability import ENGINE_LIMITS, _CatalogPlanner
+
+    reviewed: list[tuple[str, ...]] = []
+
+    def gate(requests, mapping):
+        reviewed.append(tuple(request["tool"] for request in requests))
+        return True
+
+    worker = _FakeWorker()
+    names = set(ALL_XSS_TOOLS) | {"auth_context_handoff"}
+    result = ExplorationEngine(
+        _CatalogPlanner(_mixed_run_decisions(proof), names), worker, permission_gate=gate,
+    ).run(ObjectiveSpec("Checklist audit", constraints=ENGINE_LIMITS))
+    return result, worker, [tool for batch in reviewed for tool in batch]
+
+
+def _stamped_stored_post():
+    return replace(
+        _intent("stored_post", target=WRITE),
+        tools=tuple(sorted(chain_allowed_tools("stored_post") & set(ALL_XSS_TOOLS))),
+    )
+
+
+def test_checklist_run_drops_a_chain_intent_with_an_outside_grant_before_review() -> None:
+    result, worker, reviewed = _mixed_run(_stamped_stored_post())
+    assert "xss_send_planned_post" not in reviewed
+    assert "http_send" not in reviewed  # mapped only to the dropped intent
+    assert [intent.id for intent in worker.executed] == ["other"]
+    assert [(item.intent_id, item.reason) for item in result.incomplete_work] == [
+        ("proof", "xss_chain_unavailable")
+    ]
+    detail = result.incomplete_work[0].detail
+    assert "(xss_send_planned_post) is outside the tools of xss_chain stored_post" in detail
+
+
+def test_checklist_run_keeps_a_chain_intent_whose_grants_fit_its_chain() -> None:
+    # Allow twin: without the reflected grant the same stored intent is reviewed and runs.
+    from base_harness.engine import ExplorationEngine
+    from tests.test_planner_defects import _complete, _FakeWorker
+    from tests.test_xss_runtime_availability import ENGINE_LIMITS, _CatalogPlanner
+
+    proof = _stamped_stored_post()
+    decision = PlannerDecision(
+        1, PlannerAction.CONTINUE, "go", (proof,),
+        permission_requests=(
+            {"tool": "http_request", "method": "GET", "url": READ, "max_calls": 2},
+            {"tool": "http_send", "method": "POST", "url": WRITE, "max_calls": 1},
+        ),
+        permission_intents={0: ("proof",), 1: ("proof",)},
+    )
+    reviewed: list[str] = []
+    worker = _FakeWorker()
+    ExplorationEngine(
+        _CatalogPlanner([decision, _complete()], set(ALL_XSS_TOOLS)), worker,
+        permission_gate=lambda requests, _m: reviewed.extend(r["tool"] for r in requests)
+        or True,
+    ).run(ObjectiveSpec("Checklist audit", constraints=ENGINE_LIMITS))
+    assert sorted(reviewed) == ["http_request", "http_send"]
+    assert [intent.id for intent in worker.executed] == ["proof"]
+
+
+def test_without_unavailable_chains_drops_contract_breaks_in_any_objective() -> None:
+    proof = _stamped_stored_post()
+    decision = _mixed_run_decisions(proof)[0]
+    kept, dropped = without_unavailable_xss_chains(decision, ALL_XSS_TOOLS)
+    assert [item.id for item in kept.intents] == ["other"]
+    assert [request["tool"] for request in kept.permission_requests] == ["http_request"]
+    assert kept.permission_intents == {0: ("other",)}
+    assert [intent_id for intent_id, _ in dropped] == ["proof"]
+
+
+def test_unknown_chain_is_rejected_at_validation_in_every_objective() -> None:
+    intent = _intent(UNKNOWN_CHAIN)
+    assert intent.tools == ()
+    detail = chain_contract_issue(_decision(intent, []), intent)
+    assert detail is not None and f"unknown xss_chain {UNKNOWN_CHAIN!r}" in detail
+    issue = xss_workflow_issue(
+        SPEC, _decision(intent, []), state=ExplorationState(run_id="r"),
+        available_tools=ALL_XSS_TOOLS,
+    )
+    assert issue is not None and issue[:2] == ("proof", "xss_workflow_plan")
+    kept, dropped = without_unavailable_xss_chains(_decision(intent, []), ALL_XSS_TOOLS)
+    assert kept.intents == () and [intent_id for intent_id, _ in dropped] == ["proof"]
+    assert chain_allowed_tools(UNKNOWN_CHAIN) == frozenset()
+    assert chain_permission_tools(UNKNOWN_CHAIN) == ()
+
+
+def test_unknown_chain_is_refused_at_dispatch_never_given_the_whole_profile() -> None:
+    from base_harness.app_worker import WorkerProfile
+
+    for tools in ((), ("http_send", "xss_send_planned_post")):
+        intent = replace(_intent(UNKNOWN_CHAIN), tools=tools)
+        with pytest.raises(UnknownXssChainError):
+            chain_worker_tools(intent.xss_chain, intent.tools)
+        with pytest.raises(UnknownXssChainError):
+            WorkerProfile.general(model=None, intent=intent, limits=LoopLimits())
+
+
+def test_checklist_run_never_dispatches_an_unknown_chain() -> None:
+    result, worker, reviewed = _mixed_run(replace(_intent(UNKNOWN_CHAIN), tools=()))
+    assert [intent.id for intent in worker.executed] == ["other"]
+    assert "xss_send_planned_post" not in reviewed and "http_send" not in reviewed
+    assert [(item.intent_id, item.reason) for item in result.incomplete_work] == [
+        ("proof", "xss_chain_unavailable")
+    ]

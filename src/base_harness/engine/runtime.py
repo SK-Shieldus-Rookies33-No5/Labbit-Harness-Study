@@ -191,6 +191,7 @@ from base_harness.types import (
 )
 from base_harness.worker_profiles import effective_tools
 from base_harness.xss_workflow import (
+    CHAIN_TOOLS,
     chain_worker_tools,
     without_unavailable_xss_chains,
     xss_workflow_issue,
@@ -2321,6 +2322,9 @@ class ExplorationEngine:
         legacy stamped tools still decide; otherwise the mapping is accepted.
         """
         if item.max_tool_calls <= 0:
+            return False
+        if item.xss_chain and item.xss_chain not in CHAIN_TOOLS:
+            # An unknown chain is never dispatched (chain_worker_tools fails closed).
             return False
         snapshot = getattr(self._planner, "snapshot", None)
         catalog = getattr(self._planner, "catalog", None)

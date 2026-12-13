@@ -453,7 +453,8 @@ class WorkerProfile:
         return cls(
             model=model,
             # A declared XSS chain dispatches its closed chain set, never an empty list that
-            # would expand to the whole profile nor a listed tool outside the chain (BUG-32).
+            # would expand to the whole profile nor a listed tool outside the chain; an unknown
+            # chain raises UnknownXssChainError instead of getting any tools (BUG-32).
             allowed_tool_names=chain_worker_tools(intent.xss_chain, intent.tools),
             loop_limits=replace(
                 limits, max_steps=intent.max_steps, max_tool_calls=intent.max_tool_calls
