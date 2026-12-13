@@ -478,7 +478,11 @@ def _json_names(text: str) -> list[str]:
     nesting deeper than `_JSON_MAX_DEPTH` containers (a fixed bound, not the interpreter's
     recursion limit) or than the decoder can follow; the walk itself is iterative."""
     try:
-        document = json.loads(text, object_pairs_hook=_JsonObject)
+        # Numbers stay text: a valid huge integer must not raise past int_max_str_digits
+        # and silently skip the names of the text it sits in.
+        document = json.loads(
+            text, object_pairs_hook=_JsonObject, parse_int=str, parse_float=str,
+        )
     except RecursionError as exc:
         raise _JsonTooDeep("json nesting too deep") from exc
     names: list[str] = []

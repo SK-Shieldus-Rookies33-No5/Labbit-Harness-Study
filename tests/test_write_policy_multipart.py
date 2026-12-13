@@ -206,6 +206,8 @@ def test_executor_refusal_of_a_credential_part_spends_and_sends_nothing():
 _B = "B"
 _TYPE = f"multipart/form-data; boundary={_B}"
 _B64_CREDENTIAL = base64.b64encode(b'{"newPassword":"x"}').decode()
+_JSON_257 = "[" * 256 + '{"title":"t"}' + "]" * 256  # 256 arrays + one object
+_HUGE_INT_JSON = '{"n":' + "9" * 5_000 + ',"newPassword":"x"}'  # > int_max_str_digits
 _DEEP_JSON = "[" * 6_000 + '{"password":"x"}' + "]" * 6_000  # past _JSON_MAX_DEPTH
 
 
@@ -275,6 +277,14 @@ def _body(*parts: list[str], closing: str = f"--{_B}--") -> str:
         (_body(_part(_B, "data", _DEEP_JSON, "Content-Type: application/json")), _TYPE,
          "does not parse"),
         (_body(_part(_B, "data", _DEEP_JSON)), _TYPE, "does not parse"),
+        # Round 2: the first refused depth (257 containers), typed and untyped.
+        (_body(_part(_B, "data", _JSON_257, "Content-Type: application/json")), _TYPE,
+         "does not parse"),
+        (_body(_part(_B, "data", _JSON_257)), _TYPE, "does not parse"),
+        # Round 2: a valid integer past int_max_str_digits beside a credential field.
+        (_body(_part(_B, "data", _HUGE_INT_JSON)), _TYPE, "credential"),
+        (_body(_part(_B, "data", _HUGE_INT_JSON, "Content-Type: application/json")), _TYPE,
+         "credential"),
         # Review P1-4: legal XML names the old regex missed, and malformed or DTD XML.
         (_body(_part(_B, "data", '<ñpassword>x</ñpassword>', "Content-Type: text/xml")),
          _TYPE, "credential"),
