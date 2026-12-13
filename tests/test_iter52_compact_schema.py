@@ -104,6 +104,12 @@ def test_compact_prompt_is_a_fraction_of_the_legacy_prompt(snap) -> None:
     full = _spec(**COMPACT, requirements=("Test login",), core_compat=True,
                  required_work={"login": ("login_a", "login_b")})
     assert len(_before_schema(_messages(full, snap, reg)[0].content).encode()) < 4_000
+    # ...also with the BOLA preview among the permission tools (Iter53b URL rule).
+    bola = "bola_send_normal_post_preview"
+    reg.register(ToolSpec(bola, bola, {"type": "object"}, lambda a, c: "ok"))
+    with_bola = _before_schema(_messages(full, snap, reg)[0].content)
+    assert bola in with_bola
+    assert len(with_bola.encode()) < 4_000
 
 
 def test_compact_prompt_omits_paragraphs_for_tools_no_profile_reaches(snap) -> None:

@@ -128,6 +128,30 @@ def test_validator_reports_every_bad_request_by_index(engine):  # noqa: F811
     assert "permission_requests[2].url (http_request): must not contain a ?query" in message
 
 
+SECRET = "S3cr3t-Synthetic-PW"
+
+
+@pytest.mark.parametrize("url", [
+    f"https://alice:{SECRET}@[::1/api",          # unparseable
+    f"ftp://alice:{SECRET}@bank.test/api",       # wrong scheme
+    f"https://alice:{SECRET}@bank.test/api#top",  # credentials and fragment
+    f"https://alice:{SECRET}@*.bank.test/api?q=1",
+])
+def test_validation_error_never_echoes_the_url_or_its_credentials(engine, url):  # noqa: F811
+    # P1 (Codex review of efb07b6): the rejection text is shown to the planner model and
+    # logged, so it names index, tool and rule only, never the URL.
+    error = _validator_error(engine, _request("http_request", url))
+    assert error is not None and "permission_requests[0].url (http_request)" in error
+    assert SECRET not in error
+    assert "alice" not in error
+
+
+def test_query_rejection_names_both_query_capable_tools(engine):  # noqa: F811
+    error = _validator_error(engine, _request("http_request", "https://bank.test/a?q=1"))
+    assert error is not None
+    assert "1-call http_send POST or on bola_send_normal_post_preview" in error
+
+
 # ---------------------------------------------------------------- accepted (paired)
 
 ACCEPTED = [

@@ -2339,12 +2339,14 @@ from base_harness.run_db import RunDB
 from base_harness.types import ObjectiveSpec, RunConstraints, ScopeSpec
 from base_harness.planner import iterative as _iterative
 
-# Same opt-out as the `gate_only_permission_urls` fixture (absent on the 298520b tree).
-if hasattr(_iterative, "_permission_url_errors"):
+config = json.loads(Path(sys.argv[2]).read_text())
+
+# Same opt-out as the `gate_only_permission_urls` fixture, only for the revised (invalid URL)
+# case; the validator mirror is absent on the 298520b tree.
+if config.get("gate_only_permission_urls") and hasattr(_iterative, "_permission_url_errors"):
     _iterative._permission_url_errors = lambda _index, _request: []
 
 out = Path(sys.argv[1])
-config = json.loads(Path(sys.argv[2]).read_text())
 origin = config["origin"]
 guards, grants, reviews = [], [], []
 Base = app_module.DefaultPolicyGuard
@@ -2458,7 +2460,8 @@ print(json.dumps({"module": base_harness.__file__, "guards": len(guards), "grant
 
 
 def _int3_baseline_run(tree: Path, tmp_path: Path, name: str, origin: str,
-                       shared: dict[str, Any], shared_call: dict[str, Any]) -> dict[str, Any]:
+                       shared: dict[str, Any], shared_call: dict[str, Any],
+                       *, gate_only_permission_urls: bool = False) -> dict[str, Any]:
     """The same legacy INT-3 script as `_int3_run` (mode=LEGACY), run on `tree` alone."""
     rounds = {1: [_intent("prodzz")], 2: _int3_round(origin, refs=False, shared=shared)}
     script = {"ind1": [
@@ -2468,6 +2471,7 @@ def _int3_baseline_run(tree: Path, tmp_path: Path, name: str, origin: str,
     config = tmp_path / f"{name}.json"
     config.write_text(json.dumps({
         "origin": origin, "key": KEY, "complete": COMPLETE, "script": script,
+        "gate_only_permission_urls": gate_only_permission_urls,
         "rounds": {str(r): _continue(body) for r, body in rounds.items()},
     }))
     path = tmp_path / f"{name}_int3_legacy.py"
@@ -2564,11 +2568,14 @@ def test_int3_revised_approval_fence_through_the_assembled_recovery_gate(
     assert target_server.calls == [("GET", "/own")]
 
 
-@pytest.mark.usefixtures("gate_only_permission_urls")
 @pytest.mark.parametrize("path", ["initial", "revised"])
 def test_int3_legacy_control_has_no_grant_index_and_the_same_grants(
-    tmp_path, monkeypatch, target_server, path, old_tree,
+    tmp_path, monkeypatch, target_server, path, old_tree, request,
 ):
+    # Only the revised case drives an invalid URL to the gate; the valid initial path keeps the
+    # validator, so a false rejection there still fails this compatibility test.
+    if path == "revised":
+        request.getfixturevalue("gate_only_permission_urls")
     origin = f"http://127.0.0.1:{target_server.server_port}"
     spies = _GrantSpies(monkeypatch)
     if path == "initial":
@@ -2608,7 +2615,10 @@ def test_int3_legacy_control_has_no_grant_index_and_the_same_grants(
     observed: dict[str, Any] = {}
     for name, tree in (("old", old_tree), ("new", ROOT)):
         before = len(target_server.calls)
-        observed[name] = _int3_baseline_run(tree, tmp_path, name, origin, shared, shared_call)
+        observed[name] = _int3_baseline_run(
+            tree, tmp_path, name, origin, shared, shared_call,
+            gate_only_permission_urls=path == "revised",
+        )
         observed[name]["calls"] = sorted(target_server.calls[before:])
     for value in observed.values():
         assert [tuple(grant) for grant in value["grants"]] == spies.grants == expected

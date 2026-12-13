@@ -4201,7 +4201,8 @@ def _permission_url_errors(index: int, request: Mapping[str, Any]) -> list[str]:
         hostname = parsed.hostname
         has_credentials = parsed.username is not None or parsed.password is not None
     except ValueError:
-        return [f"{label}: {raw_url!r} is not a parseable URL; use https://host/path"]
+        # Never echo the URL: a malformed one may carry user:password@ credentials.
+        return [f"{label}: is not a parseable URL; use http(s)://host/path"]
     problems: list[str] = []
     if parsed.scheme not in {"http", "https"} or not hostname:
         problems.append("must be an absolute http(s) URL with a host (https://host/path)")
@@ -4214,7 +4215,8 @@ def _permission_url_errors(index: int, request: Mapping[str, Any]) -> list[str]:
     if parsed.query and name not in _QUERY_PERMISSION_TOOLS:
         problems.append(
             f"must not contain a ?query for {name}; request the path only "
-            "(a query is allowed only on a 1-call http_send POST)"
+            "(a query is allowed only on a 1-call http_send POST or on "
+            "bola_send_normal_post_preview)"
         )
     exact_url = name in _EXACT_URL_PERMISSION_TOOLS or (
         name == "http_send" and bool(parsed.query)
