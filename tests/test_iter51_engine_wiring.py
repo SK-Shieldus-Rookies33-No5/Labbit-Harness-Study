@@ -70,6 +70,8 @@ from base_harness.requirements import CatalogRequirementTracker, NoopRequirement
 from base_harness.run_plan import ExperimentError, load_experiment
 from base_harness.tools import ToolRegistry
 from base_harness.types import (
+    CONTEXT_MODE_INTENT_LINEAGE,
+    CONTEXT_MODE_LEGACY,
     AssurancePolicy,
     EngineStopReason,
     ExplorationState,
@@ -1196,9 +1198,11 @@ def test_h26_replan_keeps_the_proposal_review_on_the_single_intent() -> None:
 
 @pytest.mark.parametrize("spec", [CORE, ObjectiveSpec("o")], ids=["core_compat", "default"])
 @pytest.mark.parametrize("lineage", [False, True], ids=["legacy", "lineage"])
-def test_permission_intents_map_keys_are_never_echoed(spec, lineage) -> None:
+@pytest.mark.parametrize("key", ["9137", "9" * 5000], ids=["decimal", "5000_digits"])
+def test_permission_intents_map_keys_are_never_echoed(spec, lineage, key) -> None:
     """R3 P1: a decimal key under permission_intents ("9137": [] fails minItems) is written as
-    `<key>` in the schema error path; a canonical request position (< 20) is still shown."""
+    `<key>` in the schema error path; a canonical request position (< 20) is still shown. A
+    key of 5000 digits is masked the same way (no int() conversion that could raise first)."""
     from jsonschema import Draft202012Validator
 
     from base_harness.planner.iterative import (
@@ -1208,27 +1212,39 @@ def test_permission_intents_map_keys_are_never_echoed(spec, lineage) -> None:
 
     schema = decision_schema(_registry(), LoopLimits(), None)
     data = {"action": "continue", "summary": "go", "intents": [],
-            "permission_intents": {"9137": [], "1": []}}
+            "permission_intents": {key: [], "1": []}}
     errors = list(Draft202012Validator(schema).iter_errors(data))
     messages = (_lineage_schema_error_messages(errors) if lineage
                 else [_schema_error_message(e) for e in errors])
     text = "\n".join(messages)
-    assert errors and "9137" not in text
+    assert errors and key not in text
     assert "invalid decision at permission_intents.<key>: min_items" in messages
     assert "invalid decision at permission_intents.1: min_items" in messages
-    # Through a real planner run: neither the MODEL_ERROR event nor the retry prompt has it.
+    # Through a real planner + engine run in the same context mode: neither the MODEL_ERROR
+    # event nor the retry prompt has it.
     body = json.dumps(data)
     events: list[Any] = []
     model = ScriptedClient([_text(body), _decision_json("complete")])
     planner = Planner(model, _registry(), snapshot=load_snapshot())
-    engine = ExplorationEngine(planner, ProposingWorker({}), assurance_policy=AssurancePolicy())
+    engine = ExplorationEngine(
+        planner, ProposingWorker({}), assurance_policy=AssurancePolicy(),
+        **({"lineage_host": fx.FakeLineageHost(),
+            "document_reader": lambda _id, _digest: "doc text"} if lineage else {}),
+    )
     result = engine.run(ObjectiveSpec(
         "Assess the target", scope=ScopeSpec(allowed_hosts=(HOST,), target_urls=(TARGET + "/",)),
-        constraints=RunConstraints(max_rounds=2, max_run_seconds=None),
+        constraints=RunConstraints(
+            max_rounds=2, max_run_seconds=None,
+            context_mode=CONTEXT_MODE_INTENT_LINEAGE if lineage else CONTEXT_MODE_LEGACY,
+        ),
         core_compat=spec.core_compat,
-    ), on_event=events.append)
+    ), on_event=events.append, **({"run_id": fx.RUN_ID} if lineage else {}))
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED, result.error
-    errors_seen = [e for e in events if e.event == "model_error"]
-    assert errors_seen
-    assert "9137" not in json.dumps([to_jsonable(e) for e in events], default=str)
-    assert "9137" not in model.calls[1][0][-1].content
+    assert lineage_mode_of(result) is lineage
+    assert [e for e in events if e.event == "model_error"]
+    assert key not in json.dumps([to_jsonable(e) for e in events], default=str)
+    assert key not in model.calls[1][0][-1].content
+
+
+def lineage_mode_of(result: Any) -> bool:
+    return result.objective.constraints.context_mode == CONTEXT_MODE_INTENT_LINEAGE

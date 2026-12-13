@@ -438,17 +438,14 @@ def _requirement_schema_path(path: Sequence[Any]) -> str | None:
 # `permission_intents` keys name a permission request by position; the schema allows at most
 # this many requests, so only a canonical index below it is a host position (Iter51 round 3).
 _MAX_PERMISSION_KEY = 20
+_PERMISSION_KEYS = frozenset(str(index) for index in range(_MAX_PERMISSION_KEY))
 
 
 def _permission_key(key: Any) -> str:
     """A `permission_intents` key as an error may show it: a canonical request position
     (`0`..`19`) as is, anything else (larger decimals included) as `<key>`, never echoed."""
-    if (
-        isinstance(key, str) and _CANONICAL_INDEX.fullmatch(key)
-        and int(key) < _MAX_PERMISSION_KEY
-    ):
-        return key
-    return "<key>"
+    # String membership, never int(): a key of thousands of digits must not raise first.
+    return key if isinstance(key, str) and key in _PERMISSION_KEYS else "<key>"
 
 
 def _permission_schema_path(path: Sequence[Any]) -> str | None:
