@@ -20,6 +20,7 @@ identities (`context_compaction._lineage_identities`) hold over a projected ledg
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from collections.abc import Iterable, Mapping
@@ -75,6 +76,23 @@ def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
+def _elements_size(rows: list[Any]) -> int:
+    """UTF-8 bytes `rows` occupy inside a serialized list: each element plus the `", "`
+    separators between them, without the brackets a standalone list would add."""
+    return sum(_size(row) for row in rows) + 2 * max(len(rows) - 1, 0)
+
+
+def _require_bytes(
+    name: str, value: Any, *, optional: bool = False, positive: bool = False,
+) -> None:
+    """Fail closed on a byte count that is not a (non-negative, or positive) integer."""
+    if optional and value is None:
+        return
+    if type(value) is not int or value < (1 if positive else 0):
+        kind = "positive" if positive else "non-negative"
+        raise ValueError(f"{name} must be a {kind} integer")
+
+
 def round_digest(cards: Iterable[Mapping[str, Any]]) -> str:
     """SHA-256 of the canonical JSON of one round's full cards, in ledger order."""
     return hashlib.sha256(canonical_json(list(cards)).encode("utf-8")).hexdigest()
@@ -111,8 +129,9 @@ class SlidingWindowProjector:
         pinned_ids: Iterable[str] = (), minimal: bool = False,
         threshold_bytes: int | None = None, system_bytes: int = 0,
     ) -> dict[str, Any]:
+        _require_bytes("threshold_bytes", threshold_bytes, optional=True, positive=True)
+        _require_bytes("system_bytes", system_bytes)
         # The window folds on every round; the byte threshold does not apply to it.
-        del threshold_bytes, system_bytes
         return dict(fold_planner_ledger(
             payload, planning_round=current_round, pinned_intent_ids=pinned_ids,
             window=self.window, minimal=minimal,
@@ -135,11 +154,13 @@ def _closed_requirements(payload: Mapping[str, Any]) -> set[str]:
     elif isinstance(progress, list):
         rows = ((row.get("id"), row) for row in progress if isinstance(row, Mapping))
     closed: set[str] = set()
+    still_open: set[str] = set()
     for key, value in rows:
         status = value.get("status") if isinstance(value, Mapping) else value
-        if type(key) is str and status in _CLOSED_STATUSES:
-            closed.add(key)
-    return closed
+        if type(key) is str:
+            (closed if status in _CLOSED_STATUSES else still_open).add(key)
+    # A requirement with any row that is not closed (conflicting rows) stays open.
+    return closed - still_open
 
 
 def _requirements_closed(card: Mapping[str, Any], closed: set[str]) -> bool:
@@ -175,19 +196,21 @@ class StablePrefixProjector:
         self, *, threshold_bytes: int | None = None,
         protect_recent_rounds: int = PROTECT_RECENT_ROUNDS,
     ) -> None:
-        if threshold_bytes is not None and (
-            type(threshold_bytes) is not int or threshold_bytes <= 0
-        ):
-            raise ValueError("threshold_bytes must be a positive integer")
+        _require_bytes("threshold_bytes", threshold_bytes, optional=True, positive=True)
         if type(protect_recent_rounds) is not int or protect_recent_rounds < 0:
             raise ValueError("protect_recent_rounds must be a non-negative integer")
         self.threshold_bytes = threshold_bytes
         self.protect_recent_rounds = protect_recent_rounds
         self._folded: dict[int, dict[str, Any]] = {}
+        # One recall per planner turn: the round of the latest `project` call and whether a
+        # recall already succeeded for it.
+        self._turn_round: int | None = None
+        self._recalled = False
 
     @property
     def folded(self) -> Mapping[int, Mapping[str, Any]]:
-        return dict(self._folded)
+        """A deep copy of the marker cache: callers cannot reach the cached markers."""
+        return copy.deepcopy(self._folded)
 
     @staticmethod
     def _rounds(ledger: list[Any]) -> dict[int, list[int]]:
@@ -256,7 +279,7 @@ class StablePrefixProjector:
         rows: list[Any] = []
         for position, item in enumerate(ledger):
             if position in first:
-                rows.append(dict(markers[first[position]]))
+                rows.append(copy.deepcopy(markers[first[position]]))
             elif position not in dropped:
                 rows.append(item)
         out: dict[str, Any] = {}
@@ -279,6 +302,10 @@ class StablePrefixProjector:
         `minimal` (the one retry after a model refusal) is the sliding window's minimal mode:
         that view is rebuilt from the full payload and leaves the marker cache untouched.
         """
+        _require_bytes("threshold_bytes", threshold_bytes, optional=True, positive=True)
+        _require_bytes("system_bytes", system_bytes)
+        if current_round != self._turn_round:
+            self._turn_round, self._recalled = current_round, False
         if minimal:
             return dict(fold_planner_ledger(
                 payload, planning_round=current_round, pinned_intent_ids=pinned_ids, minimal=True,
@@ -310,7 +337,8 @@ class StablePrefixProjector:
             if rnd in protected or rnd in self._folded:
                 continue
             marker = self._marker(rnd, cards(rnd))
-            if _size(marker) < _size(cards(rnd)):
+            # Strictly smaller than the bytes the cards take inside the serialized ledger.
+            if _size(marker) < _elements_size(cards(rnd)):
                 self._folded[rnd] = marker
         return self._apply(payload, ledger, by_round, applicable())
 
@@ -321,31 +349,53 @@ class StablePrefixProjector:
         """`projected_payload` plus the verified full cards of one folded round.
 
         Fails closed (`ValueError`) on a round not folded in `projected_payload`, a second
-        recall in the same turn, cards whose digest differs from the marker, and a result past
-        `budget_bytes`.
+        recall in the same turn (the projector's own turn, so also from an unchained earlier
+        view), a round of `full_payload` holding a row that is not a readable card, cards whose
+        rebuilt marker differs from the shown one or from the cached one, and a result past
+        `budget_bytes`. Nothing is truncated; the restored cards are copies.
         """
+        _require_bytes("budget_bytes", budget_bytes, optional=True)
+        _require_bytes("system_bytes", system_bytes)
+        if type(round_index) is not int:
+            raise ValueError("round_index must be an integer")
         ledger = projected_payload.get(_LEDGER_KEY)
         marker = next(
             (
                 row for row in (ledger if isinstance(ledger, list) else ())
                 if isinstance(row, Mapping) and row.get("folded_round") == round_index
-                and type(row.get("sha256")) is str
+                and type(row.get("folded_round")) is int and type(row.get("sha256")) is str
             ),
             None,
         )
-        if marker is None or RECALLED_KEY in projected_payload:
+        if marker is None or RECALLED_KEY in projected_payload or self._recalled:
             raise ValueError("unknown or repeated recall")
         full = full_payload.get(_LEDGER_KEY)
-        restored = [
-            item for item in (full if isinstance(full, list) else ())
-            if isinstance(item, Mapping) and item.get("round") == round_index and _is_card(item)
-        ]
-        if not restored or round_digest(restored) != marker["sha256"]:
+        if not isinstance(full, list):
+            raise ValueError("recalled round does not match its folded digest")
+        restored: list[Mapping[str, Any]] = []
+        for item in full:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("folded_round") == round_index or (
+                item.get("round") == round_index and type(item.get("round")) is int
+            ):
+                # Every row of the round is hashed; one that is not a readable card fails.
+                if not _is_card(item) or _verdict_counts(item) is None:
+                    raise ValueError("recalled round holds an unreadable row")
+                restored.append(item)
+        if not restored:
+            raise ValueError("recalled round does not match its folded digest")
+        rebuilt = self._marker(round_index, restored)
+        cached = self._folded.get(round_index)
+        if canonical_json(rebuilt) != canonical_json(marker) or (
+            cached is not None and canonical_json(cached) != canonical_json(rebuilt)
+        ):
             raise ValueError("recalled round does not match its folded digest")
         result = {
             **projected_payload,
-            RECALLED_KEY: {"round": round_index, "cards": [dict(card) for card in restored]},
+            RECALLED_KEY: {"round": round_index, "cards": copy.deepcopy(restored)},
         }
         if budget_bytes is not None and system_bytes + _size(result) > budget_bytes:
             raise ValueError("recalled round exceeds input budget")
+        self._recalled = True
         return result

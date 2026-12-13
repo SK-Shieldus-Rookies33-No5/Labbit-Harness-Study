@@ -300,14 +300,114 @@ def test_recall_rejects_a_tampered_digest_or_changed_cards():
         projector.recall(view, missing, 7)
 
 
-def test_recall_over_budget_fails_explicitly():
+def test_recall_over_budget_fails_explicitly_and_does_not_spend_the_turn():
     projector, full, view = _folded_view()
-    size = len(wire(projector.recall(view, full, 7)))
-    assert projector.recall(view, full, 7, budget_bytes=size)
+    size = len(wire(_folded_view()[0].recall(_folded_view()[2], full, 7)))
     with pytest.raises(ValueError, match="exceeds input budget"):
         projector.recall(view, full, 7, budget_bytes=size - 1)
     with pytest.raises(ValueError, match="exceeds input budget"):
         projector.recall(view, full, 7, budget_bytes=size, system_bytes=1)
+    assert projector.recall(view, full, 7, budget_bytes=size)       # failures spent nothing
+
+
+# ============================================================ review regressions (59ccdb6..5f390be)
+
+
+def test_cached_markers_cannot_be_corrupted_through_returned_objects():
+    projector, full, view = _folded_view()
+    cached = wire({str(k): v for k, v in projector.folded.items()})
+    projector.folded[7]["intents"].clear()                         # the property is a copy
+    marker = markers(view)[7]
+    marker["intents"][0]["id"] = "forged"                          # so is the projected marker
+    marker["sha256"] = "0" * 64
+    assert wire({str(k): v for k, v in projector.folded.items()}) == cached
+    again = project(projector, long_run(RUN), PLAN)
+    assert markers(again)[7]["intents"][0]["id"] == "s7_0"
+    recalled = projector.recall(again, full, 7)
+    recalled[RECALLED_KEY]["cards"][0]["subject"] = "changed"      # restored cards are copies
+    assert full_cards(full, 7)[0]["subject"] != "changed"
+
+
+def test_second_recall_from_the_unchained_view_is_rejected_until_the_next_round():
+    projector, full, view = _folded_view()
+    projector.recall(view, full, 7)
+    with pytest.raises(ValueError, match="unknown or repeated"):
+        projector.recall(view, full, 8)                            # same original view
+    same_round = project(projector, long_run(RUN), PLAN)
+    with pytest.raises(ValueError, match="unknown or repeated"):
+        projector.recall(same_round, full, 8)                      # re-projected, same turn
+    full_next = unfolded(long_run(RUN + 1), PLAN + 1)
+    next_view = projector.project(full_next, current_round=PLAN + 1, pinned_ids=PINS)
+    assert projector.recall(next_view, full_next, 8)[RECALLED_KEY]["round"] == 8
+
+
+def test_recall_fails_closed_on_an_unreadable_row_or_a_forged_marker():
+    projector, full, view = _folded_view()
+    extra = copy.deepcopy(full)
+    extra["intent_ledger"].append({"id": "x", "round": 7})        # not a readable card
+    with pytest.raises(ValueError, match="unreadable row"):
+        projector.recall(view, extra, 7)
+    forged = copy.deepcopy(view)                                   # digest kept, summary changed
+    markers(forged)[7]["intents"][0]["pass"] = 99
+    with pytest.raises(ValueError, match="does not match"):
+        projector.recall(forged, full, 7)
+    other = StablePrefixProjector(threshold_bytes=1)               # cache disagrees with view
+    other._folded[7] = {**projector.folded[7], "count": 0}
+    with pytest.raises(ValueError, match="does not match"):
+        other.recall(view, full, 7)
+    assert StablePrefixProjector().recall(view, full, 7)            # no cache: view verified
+
+
+def test_conflicting_requirement_progress_rows_keep_the_requirement_open():
+    payload = unfolded(long_run(RUN), PLAN)
+    for card in full_cards(payload, 7):
+        card["requirement_ids"] = ["U1"]
+    payload["requirement_progress"] = [{"id": "U1", "status": "satisfied"}]
+    out = StablePrefixProjector(threshold_bytes=1).project(
+        payload, current_round=PLAN, pinned_ids=PINS)
+    assert 7 in markers(out)
+    payload["requirement_progress"].append({"id": "U1", "status": "open"})
+    out = StablePrefixProjector(threshold_bytes=1).project(
+        payload, current_round=PLAN, pinned_ids=PINS)
+    assert 7 not in markers(out)
+
+
+@pytest.mark.parametrize("projector", [StablePrefixProjector(), SlidingWindowProjector()])
+def test_negative_byte_counts_are_rejected(projector):
+    payload = unfolded(long_run(RUN), PLAN)
+    with pytest.raises(ValueError, match="system_bytes"):
+        projector.project(payload, current_round=PLAN, system_bytes=-1)
+    for bad in (-1, 0):
+        with pytest.raises(ValueError, match="threshold_bytes"):
+            projector.project(payload, current_round=PLAN, threshold_bytes=bad)
+    with pytest.raises(ValueError, match="threshold_bytes"):
+        StablePrefixProjector(threshold_bytes=-5)
+    if isinstance(projector, StablePrefixProjector):
+        projector, full, view = _folded_view()
+        with pytest.raises(ValueError, match="budget_bytes"):
+            projector.recall(view, full, 7, budget_bytes=-1)
+        with pytest.raises(ValueError, match="system_bytes"):
+            projector.recall(view, full, 7, system_bytes=-1)
+
+
+def _single_card_payload(pad: int) -> dict[str, Any]:
+    card = {"id": "c1", "round": 1, "profile": "general", "subject": "/a", "end": "completed",
+            "clean": True, "vis": "shareable", "skip": "", "outcomes": [], "pad": "x" * pad}
+    return {"intent_ledger": [card], "intent_ledger_total": 1}
+
+
+def test_a_marker_must_be_smaller_than_the_cards_it_replaces_on_the_wire():
+    """A one-card round whose card takes exactly the marker's bytes stays a card; the list
+    brackets of the old comparison made such a round fold."""
+    def fold(pad):
+        projector = StablePrefixProjector(threshold_bytes=1)
+        return markers(projector.project(_single_card_payload(pad), current_round=10))
+    marker_bytes = len(wire(fold(4_000)[1]))                       # the pad is not in the marker
+    base = len(wire(_single_card_payload(0)["intent_ledger"][0]))
+    assert base < marker_bytes
+    equal = marker_bytes - base
+    assert fold(equal) == {}                                       # card bytes == marker bytes
+    assert len(wire(fold(equal + 1)[1])) == marker_bytes           # one byte more: folds
 
 
 # ============================================================================ Planner wiring
