@@ -1126,8 +1126,12 @@ def _login_recipe_candidate(args: Mapping[str, Any], storage_key: str = "") -> d
 
 
 def _run_secret_in(store: TransactionStore, run_id: str, text: str) -> bool | None:
-    """Whether `text`, as written or case-folded, holds a secret the host indexed for the run
-    (None for a coverage gap, which the recipe sanitizer treats as a match)."""
+    """Whether `text`, as written or case-folded, holds a secret the host indexed for the run.
+
+    None (the recipe sanitizer treats it as a match) for a coverage gap and for a run with no
+    secret index at all: nothing was fingerprinted there, so a miss proves nothing."""
+    if not store.run_secret_index_present(run_id):
+        return None
     found = store.run_text_contains_secret(run_id, text)
     if found is not False:
         return found

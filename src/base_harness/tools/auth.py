@@ -21,7 +21,7 @@ from http.cookies import CookieError, SimpleCookie
 from secrets import token_bytes
 from threading import RLock
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 from uuid import UUID
 
 import httpx
@@ -528,6 +528,29 @@ def _contains_forbidden(value: str, forbidden: tuple[str, ...]) -> bool:
     return False
 
 
+_RECIPE_DECODE_ROUNDS = 3
+
+
+def _decoded_forms(value: str) -> tuple[str, ...]:
+    """`value` and its percent-decoded forms (`unquote` and `unquote_plus`, applied up to
+    `_RECIPE_DECODE_ROUNDS` times), each also case-folded: an encoded cookie or token is
+    still that secret."""
+    forms: dict[str, None] = {value: None}
+    frontier = [value]
+    for _ in range(_RECIPE_DECODE_ROUNDS):
+        decoded = [
+            form for item in frontier for form in (unquote(item), unquote_plus(item))
+            if form not in forms
+        ]
+        if not decoded:
+            break
+        forms.update(dict.fromkeys(decoded))
+        frontier = decoded
+    return tuple(dict.fromkeys(
+        variant for form in forms for variant in (form, form.casefold())
+    ))
+
+
 def _recipe_url(value: object, origin: str) -> str:
     """`value` as origin + path when it is on `origin`, else "".
 
@@ -564,11 +587,14 @@ def sanitize_login_recipe(
     and the three form selectors the recipe could not log in, so none is returned."""
 
     def clean(value: object) -> bool:
-        return (
-            isinstance(value, str) and bool(value.strip())
-            and len(value) <= _LOGIN_RECIPE_MAX_CHARS
-            and not _contains_forbidden(value, forbidden)
-            and (contains_secret is None or contains_secret(value) is False)
+        if not (
+            isinstance(value, str) and value.strip() and len(value) <= _LOGIN_RECIPE_MAX_CHARS
+        ):
+            return False
+        return all(
+            not _contains_forbidden(form, forbidden)
+            and (contains_secret is None or contains_secret(form) is False)
+            for form in _decoded_forms(value)
         )
 
     kept: dict[str, object] = {}
@@ -632,7 +658,10 @@ class AuthContextStore:
         self._variant_accounts: frozenset[str] = frozenset()
         # BUG-28: (run, origin) -> the non-secret recipe of the latest successful
         # browser_login there (`sanitize_login_recipe`). No account, context or credential.
-        self._login_recipes: dict[tuple[str, str], dict[str, object]] = {}
+        # Each with the run's secret check, run again on every read (`login_recipe`).
+        self._login_recipes: dict[
+            tuple[str, str], tuple[dict[str, object], Callable[[str], bool | None]]
+        ] = {}
 
     def record_login_recipe(
         self, run_id: str, origin: str, recipe: Mapping[str, object], *,
@@ -652,24 +681,37 @@ class AuthContextStore:
             canonical = _origin(origin)
         except (AuthContextError, ValueError):
             return False
+        if contains_secret is None:
+            return False  # fail closed: without the run's secret index nothing is cleared
         kept = sanitize_login_recipe(
             recipe, origin=canonical, forbidden=forbidden, contains_secret=contains_secret,
         )
         if not kept:
             return False
         with self._lock:
-            self._login_recipes[(run_id, canonical)] = kept
+            self._login_recipes[(run_id, canonical)] = (kept, contains_secret)
         return True
 
     def login_recipe(self, run_id: str, origin: str) -> dict[str, object] | None:
-        """A copy of the verified login recipe of (run, origin), or None."""
+        """A copy of the verified login recipe of (run, origin), or None.
+
+        Every read checks the recipe again against the run's secret index: a secret the host
+        observed after the recipe was stored, or a coverage gap since, makes it unavailable
+        (fail closed; it is not partly handed out)."""
         try:
             canonical = _origin(origin)
         except (AuthContextError, ValueError):
             return None
         with self._lock:
-            recipe = self._login_recipes.get((run_id, canonical))
-            return deepcopy(recipe) if recipe is not None else None
+            entry = self._login_recipes.get((run_id, canonical))
+        if entry is None:
+            return None
+        recipe, contains_secret = entry
+        if sanitize_login_recipe(
+            recipe, origin=canonical, contains_secret=contains_secret,
+        ) != recipe:
+            return None
+        return deepcopy(recipe)
 
     def begin_xss_cookie_login(self, run_id: str, origin: str, credential_id: str) -> None:
         """Reserve a bounded XSS cookie login without changing bearer account state."""

@@ -359,3 +359,77 @@ def test_a_secret_index_coverage_gap_keeps_no_field_it_cannot_clear():
     assert sanitize_login_recipe(
         FORM, origin=ORIGIN, contains_secret=lambda _text: False
     ) == FORM
+
+
+# --------------------------------------------------------------------------- review round 3
+
+
+def _percent(value: str) -> str:
+    return "".join(f"%{ord(char):02X}" for char in value)
+
+
+@pytest.mark.parametrize("encode", [
+    _percent,                                         # every character percent-encoded
+    lambda value: _percent(value).replace("%", "%25"),  # and encoded again
+    lambda value: _percent(value).lower(),            # lower-case hex digits
+])
+def test_a_percent_encoded_session_cookie_in_the_page_path_drops_the_recipe(
+    monkeypatch, encode,
+):
+    """Round 3 P1: the encoded cookie value passed the literal and case-folded checks."""
+    kit = Kit(monkeypatch, set_cookie=f"sid={SESSION}; Path=/")
+    assert not kit.log_in("test1", page_url=ORIGIN + f"/s/{encode(SESSION)}/login").is_error
+    assert kit.auth.login_recipe("run", ORIGIN) is None
+    kit.auth.invalidate("login-worker-test1")
+    message = kit.handoff_refusal("acquire", "test1")
+    assert message == INVALIDATED
+
+
+def test_a_percent_encoded_secret_in_an_optional_field_drops_that_field():
+    kept = sanitize_login_recipe(
+        {**FORM, "storage_key": "k-" + _percent(SESSION)}, origin=ORIGIN,
+        contains_secret=lambda text: SESSION.casefold() in text.casefold(),
+    )
+    assert "storage_key" not in kept and kept["user_selector"] == FORM["user_selector"]
+
+
+@pytest.mark.parametrize("later", ["observed_secret", "coverage_gap"])
+def test_a_cached_recipe_is_checked_again_on_every_read(monkeypatch, later):
+    """Round 3 P1: a recipe stored before a secret was observed (or before an index gap) was
+    still handed out. Every read checks it again and fails closed."""
+    kit = Kit(monkeypatch)
+    assert not kit.log_in("test1", storage_key=f"cache-{SESSION}").is_error
+    assert kit.auth.login_recipe("run", ORIGIN)["storage_key"] == f"cache-{SESSION}"
+    kit.auth.invalidate("login-worker-test1")
+    assert LOGIN_RECIPE_HINT in kit.handoff_refusal("acquire", "test1")
+    if later == "observed_secret":
+        kit.traffic.register_run_secrets("later-worker", SESSION)
+    else:
+        kit.traffic.mark_run_secret_coverage_incomplete("later-worker")
+    assert kit.auth.login_recipe("run", ORIGIN) is None
+    message = kit.handoff_refusal("acquire", "test1")
+    assert message == INVALIDATED and SESSION not in message
+    failed = kit.log_in("test2", user_selector="#guess")
+    assert failed.is_error and module.LOGIN_RECIPE_FAILURE_HINT not in failed.content
+
+
+def test_without_a_secret_index_no_recipe_is_stored(monkeypatch):
+    """Round 3 P1: a run with no secret index (nothing fingerprinted) cleared every field."""
+    # browser_login wired without a TransactionStore: no index, no recipe.
+    auth = AuthContextStore()
+    monkeypatch.setattr(module, "_browser_login", lambda *_a, **_kw: TOKEN)
+    output = module.browser_login_tool(auth, POLICY).handler(
+        login_args("test1"), ToolContext("run", "login")
+    )
+    assert not output.is_error, output.content
+    assert auth.login_recipe("run", ORIGIN) is None
+    # A store whose run has no index answers "cannot tell" (None), never a clean miss...
+    empty = TransactionStore()
+    assert module._run_secret_in(empty, "run", FORM["page_url"]) is None
+    # ...and the auth store refuses a recipe without a secret check or with an absent index.
+    assert not auth.record_login_recipe("run", ORIGIN, FORM)
+    assert not auth.record_login_recipe(
+        "run", ORIGIN, FORM,
+        contains_secret=lambda text: module._run_secret_in(empty, "run", text),
+    )
+    assert auth.login_recipe("run", ORIGIN) is None

@@ -372,6 +372,12 @@ class TransactionStore:
                 return True
             return False if index.complete else None
 
+    def run_secret_index_present(self, run_id: str) -> bool:
+        """Whether planner run `run_id` has a secret index at all (no value, no digest). A run
+        without one has fingerprinted nothing, so a miss there proves nothing."""
+        with self._lock:
+            return run_id in self._run_secret_indices
+
     def run_secret_epoch(self, run_id: str) -> tuple[int, bool]:
         """(fingerprint count, complete) of the run-secret index; (0, True) without one."""
         with self._lock:
