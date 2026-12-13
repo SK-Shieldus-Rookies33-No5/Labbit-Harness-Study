@@ -47,6 +47,7 @@ from base_harness.settlement import (
     contract_catalog_attempt,
     contract_rules,
 )
+from base_harness.types import freeze_mapping
 
 CATALOG_VERSION = 2
 EVALUATOR_VERSION = "contract-evaluator-v1"
@@ -63,6 +64,7 @@ METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 CALLERS = ("anonymous", "authenticated", "any")
 BASES = ("specification", "observed_baseline")
 COMPLETIONS = ("performed", "decided")
+_REVIEW_ONLY = frozenset({"manual", "identifier_sequence"})
 PLANNER_CLAIMS = ("binding", "advisory")
 PASSIVE_KINDS = ("sensitive_value", "debug_disclosure", "cors_credentials", "cookie_attributes",
                  "directory_listing", "identifier_sequence")
@@ -305,6 +307,9 @@ class ContractRule:
     cookie_name: str = ""
     marker: str = ""
     stimulus: tuple[str, str, str] = ("baseline", "", "")
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "equals", freeze_mapping(self.equals))
 
     def to_json(self) -> dict[str, Any]:
         out: dict[str, Any] = {"kind": self.kind}
@@ -571,7 +576,7 @@ def _passive_rule(value: dict, where: str) -> ContractRule:
     return ContractRule(**config)
 
 
-def _rule(value: Any, where: str, *, transport: str, completion: str) -> ContractRule:
+def _rule(value: Any, where: str, *, transport: str) -> ContractRule:
     if not isinstance(value, dict):
         raise ContractCatalogError(f"{where}: must be an object")
     kind = _choice(value.get("kind"), RULE_KINDS, f"{where}.kind")
@@ -579,10 +584,6 @@ def _rule(value: Any, where: str, *, transport: str, completion: str) -> Contrac
         raise ContractCatalogError(f"{where}.kind: an item without HTTP transport must be manual")
     if kind == "manual":
         _obj(value, where, required=("kind",))
-        if completion == "decided":
-            raise ContractCatalogError(
-                f"{where}: a manual rule can never decide PASS or FAIL; use completion performed"
-            )
         return ContractRule(kind=kind)
     if kind in PASSIVE_KINDS:
         return _passive_rule(value, where)
@@ -684,7 +685,7 @@ def _item(value: Any, where: str) -> ContractItem:
         stray = sorted(k for k in ("origin", "method", "route", "caller") if k in value)
         if stray:
             raise ContractCatalogError(f"{where}.{stray[0]}: not allowed with transport none")
-        rule = _rule(value["rule"], f"{where}.rule", transport=transport, completion=completion)
+        rule = _rule(value["rule"], f"{where}.rule", transport=transport)
         return ContractItem(item_id, title, "none", "", "", "", "", basis, completion, rule)
     for key in ("origin", "method", "route", "caller"):
         if key not in value:
@@ -697,14 +698,18 @@ def _item(value: Any, where: str) -> ContractItem:
     method = _choice(value["method"], METHODS, f"{where}.method")
     route = _validate_route(value["route"], f"{where}.route")
     caller = _choice(value["caller"], CALLERS, f"{where}.caller")
-    rule = _rule(value["rule"], f"{where}.rule", transport=transport, completion=completion)
+    rule = _rule(value["rule"], f"{where}.rule", transport=transport)
     return ContractItem(
         item_id, title, "http", origin, method, route, caller, basis, completion, rule
     )
 
 
 def parse_catalog(value: Any, where: str = "$.contract_checks") -> ContractCatalog:
-    """Validate a v1 catalog; raise ContractCatalogError naming the offending path."""
+    """Validate a new v1/v2 declaration, naming the offending path."""
+    return _parse_catalog(value, where, archived_text=None)
+
+
+def _parse_catalog(value: Any, where: str, *, archived_text: str | None) -> ContractCatalog:
     _obj(value, where, required=("version", "catalog_id", "items"), optional=("planner_claim",))
     if type(value["version"]) is not int or value["version"] not in (1, CATALOG_VERSION):
         raise ContractCatalogError(f"{where}.version: must be 1 or {CATALOG_VERSION}")
@@ -722,22 +727,34 @@ def parse_catalog(value: Any, where: str = "$.contract_checks") -> ContractCatal
     items = tuple(_item(raw, f"{where}.items[{index}]") for index, raw in enumerate(raw_items))
     if value["version"] == 1 and any(i.rule.kind in PASSIVE_KINDS for i in items):
         raise ContractCatalogError(f"{where}.version: passive rules require version 2")
+    catalog = ContractCatalog(catalog_id=catalog_id, planner_claim=planner_claim, items=items,
+                              version=value["version"])
+    # Existing v2 archives contain the exact normalized text. Preserve their completion
+    # condition and receipt bytes. Manual + decided has never been valid in either version.
+    archived_v2 = (catalog.version == 2 and archived_text is not None
+                   and archived_text == catalog.canonical_text())
     seen: set[str] = set()
     for index, item in enumerate(items):
+        kind = item.rule.kind
+        if (kind in _REVIEW_ONLY and item.completion == "decided"
+                and not (archived_v2 and kind == "identifier_sequence")):
+            raise ContractCatalogError(
+                f"{where}.items[{index}].completion: {kind} cannot decide PASS or FAIL; "
+                "use performed"
+            )
         if item.id in seen:
             raise ContractCatalogError(f"{where}.items[{index}].id: duplicate item id")
         seen.add(item.id)
-    return ContractCatalog(catalog_id=catalog_id, planner_claim=planner_claim, items=items,
-                           version=value["version"])
+    return catalog
 
 
 def load_catalog_text(text: str, where: str = "$.contract_checks") -> ContractCatalog:
-    """Parse catalog JSON text strictly (unique keys, finite numbers)."""
+    """Read JSON, including exact canonical catalogs pinned by earlier v2 evaluators."""
     try:
         value = json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
     except (ValueError, RecursionError) as exc:
         raise ContractCatalogError(f"{where}: invalid JSON: {exc}") from None
-    return parse_catalog(value, where)
+    return _parse_catalog(value, where, archived_text=text)
 
 
 # --------------------------------------------------------------------------- samples
@@ -752,14 +769,6 @@ def _unique_pairs(pairs):
 
 def _reject_constant(name):
     raise ValueError(f"non-finite number {name}")
-
-
-def _thaw(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(k): _thaw(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_thaw(v) for v in value]
-    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -779,6 +788,11 @@ class ContractSample:
     capture_facts: Mapping[str, Any] | None = None
     input_basis: str = INPUT_BASIS
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "record", freeze_mapping(self.record))
+        if self.capture_facts is not None:
+            object.__setattr__(self, "capture_facts", freeze_mapping(self.capture_facts))
+
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> ContractSample:
         record = row.get("record")
@@ -791,7 +805,7 @@ class ContractSample:
             worker_run_id=str(row.get("worker_run_id", "")),
             transaction_id=str(row.get("transaction_id", "")),
             source=str(row.get("source", "")),
-            record=_thaw(record),
+            record=record,
         )
 
     @property
@@ -850,7 +864,7 @@ def prepared_request_digest(
 
 def _header_pairs(section: Mapping[str, Any]) -> list[tuple[str, str]] | None:
     headers = section.get("headers")
-    if not isinstance(headers, list):
+    if not isinstance(headers, (list, tuple)):
         return None
     pairs = []
     for header in headers:
@@ -1116,6 +1130,9 @@ class ItemResult:
     # for which that could not be decided (e.g. an unreadable body).
     accepted_violations: int = 0
     accepted_unknown: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "excluded", freeze_mapping(self.excluded))
 
     @property
     def excluded_total(self) -> int:

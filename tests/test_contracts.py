@@ -447,6 +447,50 @@ HEADER_ORDER = {
 }
 
 
+def test_evaluation_owns_nested_records_rules_and_exclusions_across_replay(tmp_path):
+    declaration = catalog(HEADER_ORDER)
+    cat = parse_catalog(declaration)
+    row = http_row(1, f"{API}/", headers=[{"name": "x-frame-options", "value": "DENY"},
+                                         {"name": "x-z", "value": "1"},
+                                         {"name": "x-a", "value": "bad"}])
+    row["run_id"] = RUN
+    record_hash = hashlib.sha256(json.dumps(row["record"], sort_keys=True).encode()).hexdigest()
+    built, evaluation = _contract_build(tmp_path, cat, [row], planner_outcome="achieved")
+    result = only(evaluation)
+    assert result.verdict == "FAIL"
+    expected = receipt_bytes(evaluation)
+    public = canonical(evaluation.public())
+    catalog_hash = cat.sha256
+    assert evaluation.public()["items"][0]["citations"][0]["record_sha256"] == record_hash
+    with closing(sqlite3.connect(built.original)) as db:
+        report = db.execute("SELECT json,markdown FROM public_reports WHERE revision=0").fetchone()
+    path = built.copy(tmp_path)
+    shutil.rmtree(built.original.parent)
+    declaration["items"][0]["rule"]["equals"]["x-a"].append("bad")
+    row["record"]["response"]["status"] = 500
+    sample = result.samples[0].sample
+    with pytest.raises(TypeError):
+        result.item.rule.equals["x-a"] = ("bad",)
+    with pytest.raises(TypeError):
+        sample.response["headers"][0]["value"] = "changed"
+    with pytest.raises(TypeError):
+        sample.response["status"] = 500
+    with pytest.raises(TypeError):
+        result.excluded["caller_mismatch"] = 8
+    assert (cat.sha256, sample.record_sha256) == (catalog_hash, record_hash)
+    assert canonical(evaluation.public()) == public and receipt_bytes(evaluation) == expected
+    with closing(sqlite3.connect(f"{path.as_uri()}?immutable=1", uri=True)) as db:
+        restored_report = db.execute("SELECT json,markdown FROM public_reports WHERE revision=0")
+        assert restored_report.fetchone() == report
+        assert dict(db.execute("SELECT artifact,data FROM receipts")) == expected
+        (text,) = db.execute("SELECT catalog FROM contract_catalogs").fetchone()
+        pinned = load_catalog_text(text)
+        restored, receipts = replay_receipts(
+            pinned, contract_traffic_rows(db, RUN, 1), run_id=RUN, high_water=1,
+        )
+    assert receipts == expected and canonical(restored.public()) == public
+
+
 def test_header_violation_beats_mask_and_receipts_survive_canonical_reload():
     row = http_row(1, f"{API}/", headers=[{"name": "x-frame-options", "value": "DENY"},
                                           {"name": "x-z", "value": MASK},
@@ -1193,12 +1237,23 @@ def test_legacy_settlement_and_report_bytes_are_unchanged():
     """Golden bytes were rendered at main@96e9064 by tests/support/contract_legacy_result.py.
 
     export.md alone was re-pinned for the user-requested Iter7 report layout (verdict counts and
-    the result table first, run metadata under `## 실행 정보`); no value changed, and the other
-    legacy files keep their main@96e9064 bytes.
+    the result table first, run metadata under `## 실행 정보`). The JSON exports also include
+    the empty discovery release state present at 5d7adee.
     """
     current = legacy_renderings()
     for name, text in current.items():
-        assert text == (FIXTURES / "legacy" / name).read_text(encoding="utf-8"), name
+        expected = (FIXTURES / "legacy" / name).read_text(encoding="utf-8")
+        if name in {"export.json", "revision.json"}:
+            expected = expected.replace(
+                '    "e2e_observations": []\n',
+                '    "e2e_observations": [],\n'
+                '    "discovery_release": {\n'
+                '      "withheld_ids": [],\n'
+                '      "suspended": false,\n'
+                '      "withdrawals": 0\n'
+                '    }\n',
+            )
+        assert text == expected, name
     assert "contract" not in json.loads(current["decision.json"])
     assert '"contract"' not in current["export.json"]
     assert '"contract"' not in current["revision.json"]
