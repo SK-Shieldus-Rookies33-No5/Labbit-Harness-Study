@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import partial
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, Morsel, SimpleCookie
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -434,6 +434,52 @@ def _enabled_submit(
                 raise BrowserLoginError("login_submit", "element is disabled") from exc
     submit, _ = _validated_submit(page, args)
     return submit
+
+
+# Match one complete field. A semicolon inside a quoted value belongs to that value.
+_SET_COOKIE_FIELD = re.compile(
+    r"[ \t]*+(?P<name>[A-Za-z0-9!#$%&'*+.^_`|~-]+)[ \t]*+"
+    r'(?:=[ \t]*+(?P<value>"(?:[^"\\\r\n]|\\.)*"|[^";\r\n]*+))?[ \t]*+(?:;|$)'
+)
+
+
+def _parse_set_cookie(raw: str) -> list[str]:
+    """Collect original cookie values, or raise if any nonblank line is unattestable."""
+    if not raw.strip():
+        return []
+    values = []
+    for line in re.split(r"\r\n|\n", raw):
+        line = line.strip(" \t")
+        pos = 0
+        while pos < len(line):
+            field = _SET_COOKIE_FIELD.match(line, pos)
+            if field is None:
+                raise CookieError("invalid Set-Cookie field")
+            first = pos == 0
+            pos = field.end()
+            name, coded = field.group("name", "value")
+            lower_name = name.lower()
+            if coded is None:
+                if first or lower_name not in {"secure", "httponly", "partitioned"}:
+                    raise CookieError("invalid valueless Set-Cookie field")
+                continue
+
+            # A comma-folded second cookie can otherwise disappear into the first
+            # cookie's value or Path. Expires dates contain a comma followed by a date.
+            if not coded.startswith('"') and re.search(r",\s*[^,;=\s]+\s*=", coded):
+                raise CookieError("ambiguous folded Set-Cookie")
+            # A neutral key lets SimpleCookie decode reserved attribute values and
+            # cookies named Partitioned on versions that reserve that name.
+            attribute = not first and lower_name != "partitioned" and Morsel().isReservedKey(name)
+            key = "v" if attribute or lower_name == "partitioned" else name
+            coded = coded.rstrip(" \t")
+            morsel = SimpleCookie(f"{key}={coded}").get(key)
+            # SimpleCookie can return a morsel after consuming only a prefix.
+            if morsel is None or morsel.coded_value != coded:
+                raise CookieError("incomplete Set-Cookie value")
+            if not attribute and morsel.value:
+                values.extend((morsel.value, coded))
+    return values
 
 
 def _origin(url: str) -> str:
@@ -1296,21 +1342,21 @@ def browser_login_tool(
         def observe_cookie_header(raw: str | None) -> None:
             if transaction_store is None:
                 return
+            # Coverage contract: an unreadable header (None / non-str) or a
+            # non-blank header SimpleCookie cannot parse may hide a secret, so
+            # it fails closed.  A blank header or parsed morsels whose values
+            # are all empty (cookie deletion such as ``sid=; Max-Age=0``)
+            # carry nothing to redact and must not poison run coverage.
             try:
-                parsed = SimpleCookie()
-                if raw is None:
+                if not isinstance(raw, str):
                     raise ValueError("cookie header unavailable")
-                parsed.load(raw)
-                values = tuple(
-                    value
-                    for morsel in parsed.values()
-                    for value in (morsel.value, morsel.coded_value)
-                    if value
-                )
-                if not values:
-                    raise ValueError("cookie header could not be parsed")
-                transaction_store.register_run_secrets(context.run_id, *values)
-            except (TypeError, ValueError, RecursionError, UnicodeError):
+                values = _parse_set_cookie(raw)
+                if values:
+                    transaction_store.register_run_secrets(context.run_id, *values)
+            except (
+                CookieError, TypeError, ValueError, AttributeError,
+                RecursionError, UnicodeError,
+            ):
                 transaction_store.mark_run_secret_coverage_incomplete(context.run_id)
         try:
             if transaction_store is not None:
