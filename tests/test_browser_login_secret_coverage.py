@@ -68,6 +68,7 @@ def test_secretless_set_cookie_keeps_coverage_complete(monkeypatch, header):
     assert transactions.run_secret_coverage_gaps("main") == {}
     # Coverage is still usable: the password stays fingerprinted.
     assert _contains(transactions, "super-secret-password") is True
+    assert _contains(transactions, '""') is False
 
 
 @pytest.mark.parametrize(
@@ -95,6 +96,26 @@ def test_multiple_set_cookie_headers_with_deletion_stay_complete(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("header", "value"),
+    [
+        ("Partitioned=opaque-value; Secure; pArTiTiOnEd", "opaque-value"),
+        ("sid=; Partitioned=opaque-value", "opaque-value"),
+        (r'sid="left\"; Partitioned; right"; Partitioned', 'left"; Partitioned; right'),
+        (r'sid="left\"; Partitioned; right"; Partitioned', r'"left\"; Partitioned; right"'),
+        ("sid=opaque-value; Path=/a\r\nsid=; Max-Age=0; Path=/b", "opaque-value"),
+    ],
+    ids=[
+        "cookie-named-partitioned", "valued-partitioned", "quoted-decoded", "quoted-coded",
+        "same-name-deletion",
+    ],
+)
+def test_original_cookie_value_is_fingerprinted(monkeypatch, header, value):
+    transactions = _login_with_set_cookie(monkeypatch, header)
+    assert transactions.run_secret_index_state("login-worker") == (True, 0)
+    assert _contains(transactions, value) is True
+
+
+@pytest.mark.parametrize(
     "header",
     [
         None,
@@ -103,8 +124,17 @@ def test_multiple_set_cookie_headers_with_deletion_stay_complete(monkeypatch):
         "session=secret\x01123",
         "session=secret 123",
         "JSESSIONID=; Max-Age=0\nbroken cookie=x",
+        "bad@name=value",
+        'sid=; Max-Age=0; "broken',
+        "sid=; Max-Age=0\nPath=/hidden",
+        "sid=; Path=/,session=hidden",
+        'sid="abc\x00def"; Partitioned',
     ],
-    ids=["unreadable", "non-str", "no-equals", "control-char", "space-in-value", "mixed-broken"],
+    ids=[
+        "unreadable", "non-str", "no-equals", "control-char", "space-in-value", "mixed-broken",
+        "cookie-error", "partial-parse", "attribute-only-line", "comma-folded-cookie",
+        "quoted-control",
+    ],
 )
 def test_unattestable_set_cookie_fails_closed(monkeypatch, header):
     transactions = _login_with_set_cookie(monkeypatch, header)

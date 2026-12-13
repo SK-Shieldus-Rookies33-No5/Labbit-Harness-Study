@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import partial
-from http.cookies import CookieError, SimpleCookie
+from http.cookies import CookieError, Morsel, SimpleCookie
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -436,35 +436,50 @@ def _enabled_submit(
     return submit
 
 
-# Valueless Set-Cookie attribute flags that older ``http.cookies`` releases do
-# not know (Python 3.12 rejects the whole header on ``Partitioned``).  They
-# carry no value, so dropping them cannot hide a secret.
-_VALUELESS_SET_COOKIE_FLAGS = frozenset({"partitioned"})
+# Match one complete field. A semicolon inside a quoted value belongs to that value.
+_SET_COOKIE_FIELD = re.compile(
+    r"[ \t]*+(?P<name>[A-Za-z0-9!#$%&'*+.^_`|~-]+)[ \t]*+"
+    r'(?:=[ \t]*+(?P<value>"(?:[^"\\\r\n]|\\.)*"|[^";\r\n]*+))?[ \t]*+(?:;|$)'
+)
 
 
-def _parse_set_cookie(raw: str) -> SimpleCookie:
-    """Parse a Set-Cookie value; empty result means unparseable.
+def _parse_set_cookie(raw: str) -> list[str]:
+    """Collect original cookie values, or raise if any nonblank line is unattestable."""
+    if not raw.strip():
+        return []
+    values = []
+    for line in re.split(r"\r\n|\n", raw):
+        line = line.strip(" \t")
+        pos = 0
+        while pos < len(line):
+            field = _SET_COOKIE_FIELD.match(line, pos)
+            if field is None:
+                raise CookieError("invalid Set-Cookie field")
+            first = pos == 0
+            pos = field.end()
+            name, coded = field.group("name", "value")
+            lower_name = name.lower()
+            if coded is None:
+                if first or lower_name not in {"secure", "httponly", "partitioned"}:
+                    raise CookieError("invalid valueless Set-Cookie field")
+                continue
 
-    The raw header is tried first.  Only if that yields nothing is a copy
-    retried with known valueless flags removed from each line's attribute
-    segments (never the leading ``name=value`` pair).
-    """
-    parsed = SimpleCookie()
-    parsed.load(raw)
-    if parsed:
-        return parsed
-    lines = []
-    for line in raw.splitlines():
-        head, *attrs = line.split(";")
-        kept = [
-            attr for attr in attrs
-            if attr.strip().lower() not in _VALUELESS_SET_COOKIE_FLAGS
-        ]
-        lines.append(";".join([head, *kept]))
-    normalized = "\n".join(lines)
-    if normalized != raw:
-        parsed.load(normalized)
-    return parsed
+            # A comma-folded second cookie can otherwise disappear into the first
+            # cookie's value or Path. Expires dates contain a comma followed by a date.
+            if not coded.startswith('"') and re.search(r",\s*[^,;=\s]+\s*=", coded):
+                raise CookieError("ambiguous folded Set-Cookie")
+            # A neutral key lets SimpleCookie decode reserved attribute values and
+            # cookies named Partitioned on versions that reserve that name.
+            attribute = not first and lower_name != "partitioned" and Morsel().isReservedKey(name)
+            key = "v" if attribute or lower_name == "partitioned" else name
+            coded = coded.rstrip(" \t")
+            morsel = SimpleCookie(f"{key}={coded}").get(key)
+            # SimpleCookie can return a morsel after consuming only a prefix.
+            if morsel is None or morsel.coded_value != coded:
+                raise CookieError("incomplete Set-Cookie value")
+            if not attribute and morsel.value:
+                values.extend((morsel.value, coded))
+    return values
 
 
 def _origin(url: str) -> str:
@@ -1335,17 +1350,7 @@ def browser_login_tool(
             try:
                 if not isinstance(raw, str):
                     raise ValueError("cookie header unavailable")
-                if not raw.strip():
-                    return
-                parsed = _parse_set_cookie(raw)
-                if not parsed:
-                    raise ValueError("cookie header could not be parsed")
-                values = tuple(
-                    value
-                    for morsel in parsed.values()
-                    for value in (morsel.value, morsel.coded_value)
-                    if value
-                )
+                values = _parse_set_cookie(raw)
                 if values:
                     transaction_store.register_run_secrets(context.run_id, *values)
             except (
