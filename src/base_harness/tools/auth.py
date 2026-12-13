@@ -528,49 +528,62 @@ def _contains_forbidden(value: str, forbidden: tuple[str, ...]) -> bool:
     return False
 
 
+def _recipe_url(value: object, origin: str) -> str:
+    """`value` as origin + path when it is on `origin`, else "".
+
+    No query, fragment or user info, and no path parameter (`;jsessionid=...` in any
+    segment): each may carry a nonce, session or account value of the login that worked."""
+    if not isinstance(value, str):
+        return ""
+    try:
+        parts = urlsplit(value)
+        if parts.username is not None or parts.password is not None or _origin(
+            f"{parts.scheme}://{parts.netloc}"
+        ) != origin:
+            return ""
+        path = parts.path
+    except (AuthContextError, ValueError):
+        return ""
+    path = "/".join(segment.split(";", 1)[0] for segment in path.split("/"))
+    return origin + (path or "/")
+
+
 def sanitize_login_recipe(
     recipe: Mapping[str, object], *, origin: str, forbidden: tuple[str, ...] = (),
+    contains_secret: Callable[[str], bool | None] | None = None,
 ) -> dict[str, object]:
     """The allowlisted, non-secret part of a `browser_login` call, or {} when nothing usable
     remains.
 
     Only `LOGIN_RECIPE_STRING_FIELDS` and the activation selector list are kept, `url` and
-    `page_url` reduced to origin and path (no query, fragment or user info); a field whose
-    value is not a bounded string (list of at most three strings), holds any `forbidden` value
-    (the login's credentials and token, every configured credential) or, for `url` and
-    `page_url`, is not on `origin`, is dropped. Without both URLs and the three form selectors
-    the recipe could not log in, so none is returned."""
+    `page_url` reduced by `_recipe_url`. A field is dropped when its value is not a bounded
+    string (list of at most three strings), when it holds any `forbidden` value (the login's
+    credentials and token, every configured credential), or when `contains_secret` (the run's
+    host-observed secret index: session cookies, tokens) does not answer False for it; a
+    coverage gap (None) counts as a match. A URL not on `origin` is dropped. Without both URLs
+    and the three form selectors the recipe could not log in, so none is returned."""
+
+    def clean(value: object) -> bool:
+        return (
+            isinstance(value, str) and bool(value.strip())
+            and len(value) <= _LOGIN_RECIPE_MAX_CHARS
+            and not _contains_forbidden(value, forbidden)
+            and (contains_secret is None or contains_secret(value) is False)
+        )
+
     kept: dict[str, object] = {}
     for name in LOGIN_RECIPE_STRING_FIELDS:
         value = recipe.get(name)
-        if (
-            isinstance(value, str) and value.strip() and len(value) <= _LOGIN_RECIPE_MAX_CHARS
-            and not _contains_forbidden(value, forbidden)
-        ):
+        if name in {"url", "page_url"}:
+            value = _recipe_url(value, origin)
+        if clean(value):
             kept[name] = value
     activations = recipe.get(LOGIN_RECIPE_ACTIVATION_FIELD)
     if (
         isinstance(activations, (list, tuple)) and 0 < len(activations) <= 3
-        and all(
-            isinstance(item, str) and item.strip() and len(item) <= _LOGIN_RECIPE_MAX_CHARS
-            and not _contains_forbidden(item, forbidden)
-            for item in activations
-        )
+        and all(clean(item) for item in activations)
     ):
         kept[LOGIN_RECIPE_ACTIVATION_FIELD] = list(activations)
-    for name in ("url", "page_url"):
-        value = kept.get(name)
-        try:
-            same_origin = isinstance(value, str) and _origin(value) == origin
-            path = urlsplit(value).path if same_origin else ""
-        except (AuthContextError, ValueError):
-            same_origin = False
-        if not same_origin:
-            kept.pop(name, None)
-            continue
-        # Origin and path only: a query or fragment may carry a nonce, token or account
-        # value of the login that worked, which another account's refusal must never show.
-        kept[name] = origin + (path or "/")
     required = ("url", "page_url", "user_selector", "password_selector", "submit_selector")
     if not all(name in kept for name in required):
         return {}
@@ -624,11 +637,13 @@ class AuthContextStore:
     def record_login_recipe(
         self, run_id: str, origin: str, recipe: Mapping[str, object], *,
         forbidden: tuple[str, ...] = (),
+        contains_secret: Callable[[str], bool | None] | None = None,
     ) -> bool:
         """Keep the non-secret recipe of a successful `browser_login` for (run, origin).
 
         `forbidden` names every secret the recipe must not contain (the login's user ID,
-        password and token; the configured credentials). The latest success replaces an older
+        password and token; the configured credentials) and `contains_secret` the run's
+        host-observed secret index (`sanitize_login_recipe`). The latest success replaces an older
         recipe; one that sanitizes to nothing leaves it unchanged. Returns whether one was
         stored."""
         if not run_id:
@@ -637,7 +652,9 @@ class AuthContextStore:
             canonical = _origin(origin)
         except (AuthContextError, ValueError):
             return False
-        kept = sanitize_login_recipe(recipe, origin=canonical, forbidden=forbidden)
+        kept = sanitize_login_recipe(
+            recipe, origin=canonical, forbidden=forbidden, contains_secret=contains_secret,
+        )
         if not kept:
             return False
         with self._lock:

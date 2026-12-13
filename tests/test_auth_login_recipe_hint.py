@@ -64,12 +64,16 @@ def login_args(account: str, **overrides) -> dict:
 class Kit:
     """A run with a login worker, a later worker, browser_login and auth_context_handoff."""
 
-    def __init__(self, monkeypatch, *, credentials=None, recovered_key: str = ""):
+    def __init__(
+        self, monkeypatch, *, credentials=None, recovered_key: str = "", set_cookie: str = "",
+    ):
         self.auth, self.traffic = AuthContextStore(), TransactionStore()
         for worker in ("login-worker", "later-worker"):
             self.traffic.bind_worker(worker, "run")
 
-        def fake_login(args, policy, timeout, *, diagnostic, **_kwargs):
+        def fake_login(args, policy, timeout, *, diagnostic, on_set_cookie=None, **_kwargs):
+            if set_cookie and on_set_cookie is not None:
+                on_set_cookie(set_cookie)  # the login page's Set-Cookie, as the browser saw it
             if recovered_key:
                 diagnostic["_selected_storage_key"] = recovered_key
             if args["user_selector"] != FORM["user_selector"]:
@@ -306,3 +310,52 @@ def test_display_control_characters_are_escaped_in_the_hint(char):
     text = login_recipe_text(recipe)
     assert char not in text
     assert json.loads(text) == recipe  # still the recorded value once parsed
+
+
+SESSION = "SESSv4lue7781"
+
+
+def test_a_path_parameter_session_id_is_stripped_from_the_recipe(monkeypatch):
+    """Review round 2 P1: `;jsessionid=` in the login page path survived into another
+    account's refusal."""
+    kit = Kit(monkeypatch, set_cookie=f"JSESSIONID={SESSION}; Path=/")
+    assert not kit.log_in(
+        "test1", page_url=ORIGIN + f"/login;jsessionid={SESSION}",
+        url=ORIGIN + f"/api/session;jsessionid={SESSION}",
+    ).is_error
+    recipe = kit.auth.login_recipe("run", ORIGIN)
+    assert recipe["page_url"] == ORIGIN + "/login"
+    assert recipe["url"] == ORIGIN + "/api/session"
+    kit.auth.invalidate("login-worker-test1")
+    message = kit.handoff_refusal("acquire", "test1")
+    assert SESSION not in message and "jsessionid" not in message
+    assert split_hint(message, INVALIDATED)["page_url"] == ORIGIN + "/login"
+
+
+def test_a_host_observed_session_cookie_in_a_path_segment_drops_the_recipe(monkeypatch):
+    """The cookie value is a plain path segment: no stripping can tell, so the host's own
+    secret index refuses the field, and without a page URL no recipe is kept at all."""
+    kit = Kit(monkeypatch, set_cookie=f"sid={SESSION}; Path=/")
+    assert not kit.log_in("test1", page_url=ORIGIN + f"/s/{SESSION}/login").is_error
+    assert kit.auth.login_recipe("run", ORIGIN) is None
+    kit.auth.invalidate("login-worker-test1")
+    assert kit.handoff_refusal("acquire", "test1") == INVALIDATED  # byte-identical, no value
+
+
+def test_a_host_observed_secret_in_an_optional_field_drops_only_that_field(monkeypatch):
+    kit = Kit(monkeypatch, set_cookie=f"sid={SESSION}; Path=/")
+    assert not kit.log_in("test1", storage_key=f"cache-{SESSION.lower()}").is_error
+    recipe = kit.auth.login_recipe("run", ORIGIN)
+    assert "storage_key" not in recipe and recipe["user_selector"] == FORM["user_selector"]
+    kit.auth.invalidate("login-worker-test1")
+    message = kit.handoff_refusal("acquire", "test1")
+    assert SESSION not in message and SESSION.lower() not in message
+    assert message.endswith(LOGIN_RECIPE_STORAGE_NOTE.format(fields="storage_key"))
+
+
+def test_a_secret_index_coverage_gap_keeps_no_field_it_cannot_clear():
+    """Fail closed: a sanitizer that cannot tell (None) treats the value as a secret."""
+    assert sanitize_login_recipe(FORM, origin=ORIGIN, contains_secret=lambda _text: None) == {}
+    assert sanitize_login_recipe(
+        FORM, origin=ORIGIN, contains_secret=lambda _text: False
+    ) == FORM

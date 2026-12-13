@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -274,18 +274,18 @@ def bola_case_tools(
                     *finding.missing_evidence,
                 ),
             )
+        controls: list[dict] = []
         if read_attestation and args["operation"] == "read":
             cited = set(ids)
+            # The worker's other direct captures: where the host looks for the anonymous
+            # control of the cross URL. The model does not choose it.
+            controls = [
+                control for item in order
+                if item not in cited
+                and (control := store.get(context.run_id, item)) is not None
+            ]
             finding = _with_read_attestation(
-                finding, records, args, auth_store,
-                # The worker's other direct captures: where the host looks for the anonymous
-                # control of the cross URL. The model does not choose it.
-                [
-                    control for item in order
-                    if item not in cited
-                    and (control := store.get(context.run_id, item)) is not None
-                ],
-                context.run_id,
+                finding, records, args, auth_store, controls, context.run_id,
             )
         if isinstance(attested_claim, BolaFamilyClaim):
             assert family_pair is not None
@@ -386,7 +386,10 @@ def bola_case_tools(
             hints = tuple(
                 hint for hint in (
                     *_read_case_hints(records, args),
-                    *_retry_hints(finding, records, host_distinct=host_distinct),
+                    *_retry_hints(
+                        finding, records, host_distinct=host_distinct,
+                        controls=controls, run_id=context.run_id,
+                    ),
                 )
                 if hint not in finding.next_checks
             )
@@ -887,6 +890,7 @@ def _cited_statuses(records: list[dict]) -> tuple[int | None, ...]:
 
 def _retry_hints(
     finding: Finding, records: list[dict], *, host_distinct: bool,
+    controls: list[dict] | None = None, run_id: str = "",
 ) -> tuple[str, ...]:
     """BUG-30 next checks of a read REVIEW: whether a retry can change it at all.
 
@@ -897,7 +901,9 @@ def _retry_hints(
       (200) and no cited request was refused as unauthenticated (401): a 401 can be an expired
       token, which a new login does fix.
     - TERMINAL_RETRY_HINT only for a TERMINAL_ATTESTATION_REASONS reason over three final
-      answers (FINAL_ANSWER_STATUSES); SUSPECTED_UNCONFIRMED only for a 200 cross read."""
+      answers (FINAL_ANSWER_STATUSES); SUSPECTED_UNCONFIRMED only for a 200 cross read, and
+      PUBLIC_OR_SHARED_RESOURCE only when an anonymous control of the cross URL was read with
+      a 200 (a 202 pending, 429 or 5xx anonymous answer can change)."""
     hints: list[str] = []
     attestation = (finding.collection or {}).get(READ_ATTESTATION_KEY)
     reason = attestation.get("reason") if isinstance(attestation, dict) else None
@@ -912,6 +918,10 @@ def _retry_hints(
         and reason in TERMINAL_ATTESTATION_REASONS
         and len(statuses) == 3 and all(status in FINAL_ANSWER_STATUSES for status in statuses)
         and (reason != "SUSPECTED_UNCONFIRMED" or statuses[2] == 200)
+        and (
+            reason != "PUBLIC_OR_SHARED_RESOURCE"
+            or _anonymous_read_200(records, controls or [], run_id)
+        )
     ):
         hints.append(TERMINAL_RETRY_HINT.format(reason=reason))
     return tuple(hints)
@@ -960,13 +970,8 @@ def _with_read_attestation(
     return replace(outcome, collection={**collection, **(outcome.collection or {})})
 
 
-def _anonymous_control(url: str, controls: list[dict], run_id: str) -> dict | str:
-    """The worker's own unauthenticated GET of `url` that the target refused, or why not.
-
-    It shows the route is not public. One readable anonymous answer makes the object public
-    whatever another attempt returned.
-    """
-    refused: dict | None = None
+def _anonymous_answers(url: str, controls: list[dict], run_id: str) -> Iterator[dict]:
+    """The worker's own observable, unchallenged GETs of `url` that carried no credential."""
     for record in controls:
         request = record.get("request")
         if (
@@ -986,6 +991,29 @@ def _anonymous_control(url: str, controls: list[dict], run_id: str) -> dict | st
             continue  # a request that carried a credential is no anonymous control
         if _unobservable([record], require_no_store=False) or _challenge_reason(record):
             continue
+        yield record
+
+
+def _anonymous_read_200(records: list[dict], controls: list[dict], run_id: str) -> bool:
+    """Whether an anonymous control of the cited cross URL was answered with a plain 200."""
+    try:
+        url = records[2]["request"]["url"]
+    except (IndexError, KeyError, TypeError):
+        return False
+    return any(
+        record["response"]["status"] == 200
+        for record in _anonymous_answers(url, controls, run_id)
+    )
+
+
+def _anonymous_control(url: str, controls: list[dict], run_id: str) -> dict | str:
+    """The worker's own unauthenticated GET of `url` that the target refused, or why not.
+
+    It shows the route is not public. One readable anonymous answer makes the object public
+    whatever another attempt returned.
+    """
+    refused: dict | None = None
+    for record in _anonymous_answers(url, controls, run_id):
         status = record["response"]["status"]
         if 200 <= status < 300:
             return "PUBLIC_OR_SHARED_RESOURCE"

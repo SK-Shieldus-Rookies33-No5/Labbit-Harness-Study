@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from functools import partial
 from http.cookies import SimpleCookie
 from pathlib import Path
 from threading import RLock
@@ -1124,6 +1125,15 @@ def _login_recipe_candidate(args: Mapping[str, Any], storage_key: str = "") -> d
     return recipe
 
 
+def _run_secret_in(store: TransactionStore, run_id: str, text: str) -> bool | None:
+    """Whether `text`, as written or case-folded, holds a secret the host indexed for the run
+    (None for a coverage gap, which the recipe sanitizer treats as a match)."""
+    found = store.run_text_contains_secret(run_id, text)
+    if found is not False:
+        return found
+    return store.run_text_contains_secret(run_id, text.casefold())
+
+
 def _recipe_hint(
     auth_store: AuthContextStore, run_id: str, origin: str, args: Mapping[str, Any],
 ) -> str:
@@ -1418,6 +1428,12 @@ def browser_login_tool(
                 ),
                 forbidden=(
                     resolved.user_id, resolved.password, token, context_id, *configured_secrets,
+                ),
+                # Every secret the host observed in this run (the login's session cookies,
+                # tokens of other captures): a recipe field holding one is never kept.
+                contains_secret=(
+                    partial(_run_secret_in, transaction_store, run_id)
+                    if transaction_store is not None else None
                 ),
             )
         return ToolOutput(json.dumps(result_payload))

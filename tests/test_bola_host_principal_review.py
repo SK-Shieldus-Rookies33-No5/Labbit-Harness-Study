@@ -162,3 +162,22 @@ def test_hints_name_no_principal_or_context():
     for context in ("ctx-a", "ctx-b"):
         assert case.auth.host_verified_principal(context) not in text
         assert context not in text
+
+
+@pytest.mark.parametrize("anonymous", [202, 203])
+def test_a_non_200_anonymous_control_is_public_but_not_terminal(anonymous):
+    """Review round 2 P1: a pending 202 anonymous control with three cited 200 answers decided
+    PUBLIC_OR_SHARED_RESOURCE with 'do not retry'. The reason stands; the advice does not."""
+    case = Case(Bank(200, anonymous=anonymous), attestation=True)
+    assert case.record("anon")["response"]["status"] == anonymous
+    assert [case.record(i)["response"]["status"] for i in ("owner", "own", "cross")] == [
+        200, 200, 200,
+    ]
+    finding = case.finding()
+    assert not_attested(finding) == "PUBLIC_OR_SHARED_RESOURCE"
+    assert terminal_hints(finding) == []
+    # Paired: once the anonymous GET reads the object with a 200, it is terminal.
+    case.record("anon")["response"]["status"] = 200
+    assert terminal_hints(case.finding()) == [
+        TERMINAL_RETRY_HINT.format(reason="PUBLIC_OR_SHARED_RESOURCE")
+    ]
