@@ -41,14 +41,16 @@ from test_time_budgets import FakePlanner
 
 from base_harness import run_checkpoint
 from base_harness.config import LoopLimits
-from base_harness.core_compat import ProposalLedger, QuestionLedger
+from base_harness.core_compat import CoreCompatError, ProposalLedger, QuestionLedger
 from base_harness.core_compat_wiring import (
     DEFAULT_FOLD_THRESHOLD_BYTES,
     CoreCompatState,
+    core_intent_alias,
     ledger_projector_for,
     ledger_threshold_bytes,
     placeholder_task_errors,
     proposal_ledger,
+    proposal_review_errors,
 )
 from base_harness.engine import ExplorationEngine
 from base_harness.engine.checkpoint import spec_shape_digest
@@ -593,6 +595,100 @@ def test_proposal_ledger_replays_the_recorded_history() -> None:
         proposal_ledger(forged, summaries[:2])
 
 
+def test_proposal_review_binds_only_the_exact_original_id() -> None:
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a"),))
+    origin = summary("a", 1, [PROPOSAL])
+    original = "_draft"
+    alias = core_intent_alias(original)
+    ledger = proposal_ledger([first], [origin])
+    for issued, other in ((alias, original), (original, alias)):
+        review = {"proposal_id": "P1", "verdict": "adopt", "reason": "r", "intent_ids": [issued]}
+        good = PlannerDecision(2, PlannerAction.CONTINUE, "go", (task(issued),),
+                               proposal_reviews=(review,))
+        ran = (origin, summary(issued, 2))
+        assert not proposal_review_errors(ledger, good)
+        assert proposal_ledger([first, good], ran).bound_intents("P1") == (issued,)
+        crossed = replace(good, proposal_reviews=({**review, "intent_ids": [other]},))
+        errors = proposal_review_errors(ledger, crossed)
+        assert errors and all(original not in e and alias not in e for e in errors)
+        with pytest.raises(CoreCompatError, match=r"proposal_reviews\[0\]"):
+            proposal_ledger([first, crossed], ran)
+        collision = replace(good, intents=(task(issued), task(other)))
+        assert proposal_review_errors(ledger, collision)
+        with pytest.raises(CoreCompatError, match="alias"):
+            proposal_ledger([first, collision], (*ran, summary(other, 2)))
+        later = PlannerDecision(3, PlannerAction.CONTINUE, "go", (task(other),))
+        recorded = proposal_ledger([first, good], ran)
+        assert proposal_review_errors(recorded, later)
+        with pytest.raises(CoreCompatError, match="alias"):
+            proposal_ledger([first, good, later], ran)
+
+
+def test_proposal_history_order_is_checked_before_assigning_ids() -> None:
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a"), task("b")))
+    reject = {"proposal_id": "P2", "verdict": "reject", "reason": "r"}
+    second = PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("c"),),
+                             proposal_reviews=(reject,))
+    a, b, c = summary("a", 1, [PROPOSAL]), summary("b", 1, [PROPOSAL]), summary("c", 2)
+    history = (first, second)
+    ledger = proposal_ledger(history, (a, b, c), allowed=lambda origin, row: origin != "a")
+    assert not ledger.pending() and ledger.status("P2") == "rejected"
+    for rows in ((c, a, b), (b, a, c), (a, a, c)):
+        with pytest.raises(CoreCompatError, match=r"summaries\[1\]"):
+            proposal_ledger(history, rows)
+    with pytest.raises(CoreCompatError, match=r"decisions\[1\]"):
+        proposal_ledger(history[::-1], (a, b, c))
+    with pytest.raises(CoreCompatError, match=r"proposal_reviews\[0\]"):
+        proposal_ledger(history, (a, c))
+    # A dependency may legitimately put a later-declared task in an earlier wave.
+    dependent = replace(first, intents=(task("b", depends_on=("a",)), task("a")))
+    assert proposal_ledger([dependent], (a, b)).origins == {"P1": "a", "P2": "b"}
+    with pytest.raises(CoreCompatError, match=r"summaries\[0\]"):
+        proposal_ledger([dependent], (b,))
+
+
+@pytest.mark.parametrize(("action", "verdict", "duplicate"), [
+    (PlannerAction.CONTINUE, "reject", False),
+    (PlannerAction.CONTINUE, "adopt", True),
+    (PlannerAction.COMPLETE, "adopt", False),
+    (PlannerAction.ABORT, "reframe", False),
+    (PlannerAction.COMPLETE, "defer", False),
+])
+def test_replay_rejects_the_same_invalid_transitions_as_live(action, verdict, duplicate):
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a"),))
+    origin = summary("a", 1, [PROPOSAL])
+    review = {"proposal_id": "P1", "verdict": verdict, "reason": "r",
+              "intent_ids": [] if verdict == "defer" else ["b"]}
+    decision = PlannerDecision(2, action, "go", (task("b"),),
+                               proposal_reviews=(review,) * (1 + duplicate))
+    ledger = proposal_ledger([first], [origin])
+    assert proposal_review_errors(ledger, decision)
+    assert ledger.status("P1") == "pending"
+    with pytest.raises(CoreCompatError, match=rf"proposal_reviews\[{int(duplicate)}\]"):
+        proposal_ledger([first, decision], [origin, summary("b", 2)])
+
+
+def test_proposal_history_owns_rows_and_preserves_checkpoint_replay() -> None:
+    proposal = dict(PROPOSAL)
+    review = {"proposal_id": "P1", "verdict": "reframe", "reason": "r", "intent_ids": ["b"]}
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a"),))
+    second = PlannerDecision(2, PlannerAction.CONTINUE, "go", (task("b"),),
+                             proposal_reviews=(review,))
+    origin = summary("a", 1, [proposal])
+    before = run_checkpoint.encode((second, origin), "A", [])
+    review["intent_ids"].clear()
+    proposal.clear()
+    with pytest.raises(TypeError):
+        second.proposal_reviews[0]["verdict"] = "reject"
+    with pytest.raises(TypeError):
+        origin.proposals[0]["issue"] = "changed"
+    assert run_checkpoint.encode((second, origin), "A", []) == before
+    restored, restored_origin = run_checkpoint.decode(before)
+    ledger = proposal_ledger([first, restored], [restored_origin, summary("b", 2)])
+    assert ledger.status("P1") == "reframed" and ledger.bound_intents("P1") == ("b",)
+    assert ledger.proposal("P1").issue == PROPOSAL["issue"]
+
+
 def test_placeholder_check_names_positions_only() -> None:
     errors = placeholder_task_errors((task("a1"), task(SECRET, SECRET)))
     assert errors == [
@@ -944,6 +1040,13 @@ def test_replay_accepts_underscore_ids_and_queues_past_the_pending_cap() -> None
     big = proposal_ledger(many, summaries)
     assert len(big.pending()) == MAX_PENDING_PROPOSALS == 64
     assert [p.id for p in big.queued] == [f"P{n}" for n in range(65, 73)]
+    # P65 was queued. Rejecting P64 cannot make P65 reviewable in that same decision.
+    boundary = PlannerDecision(2, PlannerAction.CONTINUE, "go", proposal_reviews=tuple(
+        {"proposal_id": pid, "verdict": "reject", "reason": "r"} for pid in ("P64", "P65")
+    ))
+    replay = proposal_ledger((*many, boundary), summaries)
+    assert replay.status("P64") == "rejected" and replay.status("P65") == "pending"
+    assert replay.origins["P65"] == "m16" and replay.queued[0].id == "P66"
     state = ExplorationState(run_id="r1", round_index=1, decisions=many, summaries=summaries)
     payload = json.loads(_messages(CORE, state)[1].content)
     assert len(payload["pending_proposals"]) == 64 and payload["pending_proposals_queued"] == 8

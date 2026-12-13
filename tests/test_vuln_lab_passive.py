@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -9,6 +10,7 @@ from base_harness.contracts import (
     ContractCatalogError,
     ContractSample,
     evaluate_catalog,
+    load_catalog_text,
     parse_catalog,
     receipt_bytes,
 )
@@ -220,6 +222,33 @@ def test_identifier_sequence_only_advisory():
     for values in ([51, 68, 20], [51, 51, 51], [51, None, 53], [51, MASK, 53], ["***"]):
         result = issue(values)
         assert result.verdict == "REVIEW" and result.reason != "observed_sequence"
+
+
+def test_sequence_completion_is_performed_but_pinned_v2_replays_unchanged(tmp_path):
+    from test_contracts import _contract_build
+
+    cat = catalog("identifier_sequence")
+    observation = capture({"id": 51})
+    assert grade(cat, observation).closed
+    assert not grade(cat).closed and not grade(cat, capture({"id": None})).closed
+    declaration = cat.to_json()
+    declaration["items"][0]["completion"] = "decided"
+    for parse in (lambda: parse_catalog(declaration),
+                  lambda: load_catalog_text(json.dumps(declaration))):
+        with pytest.raises(ContractCatalogError, match=r"items\[0\].completion.*performed"):
+            parse()
+
+    # Canonical catalog and both receipt digests captured before the change at 5d7adee.
+    archived = load_catalog_text(canonical(declaration).decode())
+    assert archived.sha256 == "f6af444e5aa5034aefaee6e71c1b8e4fc11a767dfe04730653d8903d2dcd0e1b"
+    built, result = _contract_build(tmp_path, archived, [observation], planner_outcome="achieved")
+    assert result.unfinished() == ("contract:check",)
+    assert built.saved["contract_unfinished"] == ["contract:check"]
+    receipts = receipt_bytes(result)
+    assert {key: hashlib.sha256(data).hexdigest() for key, data in receipts.items()} == {
+        "contract_ledger": "d1c38fe87a9ca1d632009098272b27cb95c9e03711a7e2cf73696995f19c3a93",
+        "contract_samples": "fa45e5e9994fec3b16e8d9d783f1ba1dd561f26800debd98b90f20223f06d020",
+    }
 
 
 def test_closed_contract_and_replay_have_separate_provenance(tmp_path):

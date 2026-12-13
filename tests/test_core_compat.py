@@ -60,8 +60,8 @@ ALPHA_LINE3 = QuestionEvidence("alpha", 3, "The budget is 42 units.", 7, ALPHA_S
 BETA_LINE2 = QuestionEvidence("beta", 2, "Beta line two", 14, BETA_SHA)
 
 
-def read_all(*names: str) -> AccessLedger:
-    access = AccessLedger(DOCS, reader_tools={"read_document"})
+def read_all(*names: str, intent_id: str = "w1") -> AccessLedger:
+    access = AccessLedger(DOCS, reader_tools={"read_document"}, run_id="run", intent_id=intent_id)
     for name in names:
         assert access.record_access(
             name, tool_name="read_document", ok=True, returned_content=DOCS[name],
@@ -281,23 +281,24 @@ Q2 = InvestigationQuestion("Q2", "Is there a second fact?", "Names the second fa
 
 
 def answered_ledger() -> QuestionLedger:
-    ledger = QuestionLedger()
+    ledger = QuestionLedger(run_id="run")
     ledger.open_question(Q1)
     ledger.open_question(Q2)
-    alpha = read_all("alpha")
+    alpha = read_all("alpha", intent_id="r1t1")
     ledger.record_answer(QuestionAnswer("Q1", "r1t1", 1, "Budget is 42", (ALPHA_LINE3,)),
                          access=alpha)
     ledger.record_answer(QuestionAnswer("Q2", "r1t1", 1, "", (), gap="beta was not read"),
                          access=alpha)
-    both = read_all("alpha", "beta")
+    both = read_all("alpha", "beta", intent_id="r2t1")
     ledger.record_answer(QuestionAnswer("Q1", "r2t1", 2, "Budget is 42 units",
                                         (ALPHA_LINE3,)), access=both)
     ledger.record_answer(QuestionAnswer("Q2", "r2t1", 2, "Beta line two",
                                         (BETA_LINE2,)), access=both)
+    blocked = read_all(intent_id="r2t2")
     ledger.record_answer(QuestionAnswer("Q1", "r2t2", 2, "", (), blocked_by="claim check"),
-                         access=both)
+                         access=blocked)
     ledger.record_answer(QuestionAnswer("Q2", "r2t2", 2, "", (), blocked_by="claim check"),
-                         access=both)
+                         access=blocked)
     return ledger
 
 
@@ -325,9 +326,9 @@ def test_question_ids_and_answer_shape() -> None:
 
 
 def test_answer_evidence_is_verified_against_the_tasks_reads() -> None:
-    ledger = QuestionLedger()
+    ledger = QuestionLedger(run_id="run")
     ledger.open_question(Q1)
-    unread = AccessLedger(DOCS)
+    unread = AccessLedger(DOCS, run_id="run", intent_id="w1")
     with pytest.raises(CoreCompatError, match="never successfully read"):
         ledger.record_answer(QuestionAnswer("Q1", "w1", 1, "42", (ALPHA_LINE3,)), access=unread)
     assert ledger.answers() == ()
@@ -336,6 +337,70 @@ def test_answer_evidence_is_verified_against_the_tasks_reads() -> None:
     with pytest.raises(CoreCompatError, match="duplicate"):
         ledger.record_answer(QuestionAnswer("Q1", "w1", 1, "42", (ALPHA_LINE3,)),
                              access=read_all("alpha"))
+
+
+def test_answers_require_the_assigned_run_and_intent_even_after_sqlite_restore(tmp_path: Path):
+    def assigned(run, intent):
+        access = AccessLedger(DOCS, run_id=run, intent_id=intent)
+        access.record_access("alpha", tool_name="read", ok=True, returned_content=ALPHA)
+        return access
+
+    ledger = QuestionLedger(run_id="run1")
+    ledger.open_question(Q1)
+    alpha = assigned("run1", "a")
+    beta = AccessLedger(DOCS, run_id="run1", intent_id="b")
+    foreign = assigned("run2", "a")
+    answer = QuestionAnswer("Q1", "a", 1, "42", (ALPHA_LINE3,))
+    other = QuestionAnswer("Q1", "b", 1, "42", (ALPHA_LINE3,))
+    before = ledger.to_records(), alpha.log, beta.log, foreign.log
+    for candidate, reads in ((other, alpha), (answer, foreign), (other, beta)):
+        with pytest.raises(CoreCompatError):
+            ledger.record_answer(candidate, access=reads)
+        assert (ledger.to_records(), alpha.log, beta.log, foreign.log) == before
+    ledger.record_answer(answer, access=alpha)
+    assert ledger.answers() == (answer,) and ledger.access_verified
+    expected = ledger.to_records()
+    path = tmp_path / "original" / "run.sqlite3"
+    path.parent.mkdir()
+    ledger.save_sqlite(path)
+    detached = tmp_path / "copy" / "run.sqlite3"
+    detached.parent.mkdir()
+    shutil.copyfile(path, detached)
+    shutil.rmtree(path.parent)
+    structural = QuestionLedger.load_sqlite(detached)
+    assert not structural.access_verified and structural.to_records() == expected
+    # The wrong task now has the exact same read. The owner alone distinguishes it.
+    beta.record_access("alpha", tool_name="read", ok=True, returned_content=ALPHA)
+    for wrong in (beta, foreign):
+        with pytest.raises(CoreCompatError, match="owner"):
+            QuestionLedger.load_sqlite(detached, access={"a": wrong})
+        with pytest.raises(CoreCompatError, match="owner"):
+            QuestionLedger.from_records(expected, run_id="run1", access={"a": wrong})
+    restored = QuestionLedger.load_sqlite(detached, access={"a": alpha})
+    assert restored.access_verified and restored.answers() == (answer,)
+    assert restored.to_records() == expected
+
+
+def test_unowned_reads_cannot_certify_an_answer_or_a_legacy_archive(tmp_path: Path):
+    ledger = QuestionLedger(run_id="run")
+    ledger.open_question(Q1)
+    answer = QuestionAnswer("Q1", "w1", 1, "42", (ALPHA_LINE3,))
+    unowned = AccessLedger(DOCS)
+    unowned.record_access("alpha", tool_name="read", ok=True, returned_content=ALPHA)
+    with pytest.raises(CoreCompatError, match="owner"):
+        ledger.record_answer(answer, access=unowned)
+    access = read_all("alpha")
+    ledger.record_answer(answer, access=access)
+    records = ledger.to_records()
+    assert set(records) == {"version", "questions", "status", "answers"}
+    # A v1 save carries no run binding. Only an external run ID enables verification.
+    path = tmp_path / "run.sqlite3"
+    QuestionLedger.from_records(records).save_sqlite(path)
+    assert QuestionLedger.load_sqlite(path).answers() == (answer,)
+    reads = {"w1": access}
+    with pytest.raises(CoreCompatError, match="owner"):
+        QuestionLedger.load_sqlite(path, access=reads)
+    assert QuestionLedger.load_sqlite(path, access=reads, run_id="run").access_verified
 
 
 def test_eligibility_of_answers_and_drafts() -> None:
@@ -787,15 +852,21 @@ def test_p1_from_records_revalidates_every_record(change, needle) -> None:
         QuestionLedger.from_records(forged)
 
 
+def assigned_reads() -> dict[str, AccessLedger]:
+    return {"r1t1": read_all("alpha", intent_id="r1t1"),
+            "r2t1": read_all("alpha", "beta", intent_id="r2t1"),
+            "r2t2": read_all(intent_id="r2t2")}
+
+
 def test_p1_from_records_verifies_evidence_against_supplied_access() -> None:
     records = answered_ledger().to_records()
-    reads = {"r1t1": read_all("alpha"), "r2t1": read_all("alpha", "beta"),
-             "r2t2": read_all("alpha", "beta")}
-    assert QuestionLedger.from_records(records, access=reads).to_records() == records
+    reads = assigned_reads()
+    assert QuestionLedger.from_records(records, run_id="run", access=reads).to_records() == records
     with pytest.raises(CoreCompatError, match="never successfully read"):
-        QuestionLedger.from_records(records, access={**reads, "r2t1": read_all("alpha")})
+        wrong = {**reads, "r2t1": read_all("alpha", intent_id="r2t1")}
+        QuestionLedger.from_records(records, run_id="run", access=wrong)
     with pytest.raises(CoreCompatError, match="no access ledger"):
-        QuestionLedger.from_records(records, access={"r1t1": reads["r1t1"]})
+        QuestionLedger.from_records(records, run_id="run", access={"r1t1": reads["r1t1"]})
 
 
 def test_p1_sqlite_reload_rejects_a_forged_state_with_a_recomputed_digest(
@@ -814,13 +885,15 @@ def test_p1_sqlite_reload_rejects_a_forged_state_with_a_recomputed_digest(
         forged = hashlib.sha256(json.dumps(records, ensure_ascii=False, sort_keys=True,
                                            separators=(",", ":")).encode()).hexdigest()
         db.execute("UPDATE core_question_meta SET value=? WHERE key='records_sha256'", (forged,))
+        bound = hashlib.sha256(json.dumps(["run", forged], separators=(",", ":")).encode())
+        db.execute("UPDATE core_question_meta SET value=? WHERE key='run_sha256'",
+                   (bound.hexdigest(),))
     with pytest.raises(CoreCompatError, match="objective"):
         QuestionLedger.load_sqlite(path)
     # Twin: the untouched save reloads (and verifies against supplied reads).
     clean = tmp_path / "clean.sqlite3"
     answered_ledger().save_sqlite(clean)
-    reads = {"r1t1": read_all("alpha"), "r2t1": read_all("alpha", "beta"),
-             "r2t2": read_all("alpha", "beta")}
+    reads = assigned_reads()
     assert QuestionLedger.load_sqlite(clean, access=reads).eligible_drafts() == ("r2t1",)
 
 
@@ -919,12 +992,12 @@ def test_p1_recall_validates_bytes_and_the_whole_packet_before_spending() -> Non
 
 def test_p1_record_answer_rejects_a_second_content_under_one_source_id(tmp_path: Path) -> None:
     other_alpha = "Title\n\nThe budget is 99 units.\nSecond fact here.\n"
-    ledger = QuestionLedger()
+    ledger = QuestionLedger(run_id="run")
     ledger.open_question(Q1)
     ledger.record_answer(QuestionAnswer("Q1", "r1t1", 1, "Budget is 42", (ALPHA_LINE3,)),
-                         access=read_all("alpha"))
+                         access=read_all("alpha", intent_id="r1t1"))
     # A separate, internally valid AccessLedger that received other text under "alpha".
-    forked = AccessLedger({"alpha": other_alpha})
+    forked = AccessLedger({"alpha": other_alpha}, run_id="run", intent_id="r1t2")
     forked.record_access("alpha", tool_name="read_document", ok=True,
                          returned_content=other_alpha)
     conflicting = QuestionAnswer("Q1", "r1t2", 1, "Budget is 99", (forked.locate("alpha", 3),))
@@ -935,7 +1008,7 @@ def test_p1_record_answer_rejects_a_second_content_under_one_source_id(tmp_path:
     # Twin: another task that read the same alpha text is recorded, and the ledger that
     # settle() and save() accept also reloads.
     ledger.record_answer(QuestionAnswer("Q1", "r1t3", 1, "Budget is 42 units", (ALPHA_LINE3,)),
-                         access=read_all("alpha"))
+                         access=read_all("alpha", intent_id="r1t3"))
     judgment = [QuestionJudgment("Q1", "resolved", "r1t3", "cited")]
     assert ledger.settle(judgment, report_id="r1t3").passed
     path = tmp_path / "run.sqlite3"

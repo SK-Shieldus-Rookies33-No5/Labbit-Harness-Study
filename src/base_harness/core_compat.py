@@ -293,6 +293,11 @@ class ProposalReview:
         _text(self.reason, "reason", limit=MAX_TEXT_CHARS)
         _unique_ids(_str_tuple(self, "intent_ids"), "intent_ids", _INTENT_ID)
 
+    @property
+    def binding_ids(self) -> tuple[str, ...]:
+        """IDs in the issuing ledger's namespace, before any adapter conversion."""
+        return self.intent_ids
+
 
 _SETTLED_PROPOSAL = {"adopt": "adopted", "reframe": "reframed", "reject": "rejected"}
 
@@ -333,76 +338,86 @@ class ProposalLedger:
             for p in self.pending()
         ]
 
-    def _shape_errors(
-        self, reviews: Sequence[Any],
-    ) -> tuple[list[str], list[tuple[int, ProposalReview]]]:
+    def _review_plan(
+        self, reviews: Sequence[Any], *, action: str, issued_intent_ids: Collection[str],
+        replay: bool = False,
+    ) -> tuple[list[str], list[ProposalReview]]:
+        """Validate the entire batch before committing any transition.
+
+        Replay does not know the historical disclosure screen. Unavailable proposals (screened
+        or queued) and bindings to work that did not run cannot settle, but their reviews still
+        have to satisfy the shape, uniqueness and action rules.
+        """
+        if action not in ACTIONS:
+            return ["unknown decision action"], []
+        if isinstance(issued_intent_ids, (str, bytes)) or not isinstance(
+            issued_intent_ids, Collection,
+        ):
+            return ["issued_intent_ids must be a collection of intent IDs"], []
         errors: list[str] = []
-        valid: list[tuple[int, ProposalReview]] = []
+        transitions: list[ProposalReview] = []
         pending = {p.id for p in self.pending()}
+        issued = set(issued_intent_ids)
         seen: set[str] = set()
         for position, review in enumerate(reviews):
             where = f"reviews[{position}]"
             if not isinstance(review, ProposalReview):
                 errors.append(f"{where} is not a ProposalReview")
                 continue
-            if review.proposal_id not in pending:
-                errors.append(f"{where} names an unknown or already settled proposal")
-                continue
-            if review.proposal_id in seen:
+            pid = review.proposal_id
+            if pid in seen:
                 errors.append(f"{where} reviews a proposal a second time")
                 continue
-            seen.add(review.proposal_id)
+            seen.add(pid)
             linked = review.verdict in ("adopt", "reframe")
             if linked and not review.intent_ids:
                 errors.append(f"{where}: {review.verdict} must name the intents it became")
             elif not linked and review.intent_ids:
                 errors.append(f"{where}: {review.verdict} must not name intents")
+            elif linked and action != "continue":
+                errors.append(f"{where}: {review.verdict} is only allowed on continue")
+            elif review.verdict == "defer" and action == "complete":
+                errors.append(f"{where}: defer is not allowed on complete")
+            elif pid not in pending:
+                if not replay or pid in self._proposals:
+                    errors.append(f"{where} names an unknown or already settled proposal")
+            elif not issued.issuperset(review.intent_ids):
+                if not replay:
+                    errors.append(f"{where}: intent_ids must name intents issued in this decision")
             else:
-                valid.append((position, review))
-        for pid in sorted(pending - seen):
-            errors.append(f"pending proposal {pid} has no review")
-        return errors, valid
+                transitions.append(review)
+        if not replay:
+            for pid in sorted(pending - seen):
+                errors.append(f"pending proposal {pid} has no review")
+        return errors, transitions
 
     def validate_reviews(
         self, reviews: Sequence[Any], *, action: str, issued_intent_ids: Collection[str],
     ) -> list[str]:
-        """Every violation of `reviews` for a decision with `action` that issued
-        `issued_intent_ids`. Empty means the reviews may be applied."""
-        if action not in ACTIONS:
-            return ["unknown decision action"]
-        if isinstance(issued_intent_ids, (str, bytes)) or not isinstance(
-            issued_intent_ids, Collection,
-        ):
-            return ["issued_intent_ids must be a collection of intent IDs"]
-        errors, valid = self._shape_errors(reviews)
-        issued = set(issued_intent_ids)
-        for position, review in valid:
-            where = f"reviews[{position}]"
-            if review.verdict in ("adopt", "reframe"):
-                if action != "continue":
-                    errors.append(f"{where}: {review.verdict} is only allowed on continue")
-                if any(i not in issued for i in review.intent_ids):
-                    errors.append(f"{where}: intent_ids must name intents issued in this decision")
-            elif review.verdict == "defer" and action == "complete":
-                errors.append(f"{where}: defer is not allowed on complete")
+        """Empty means the reviews may be applied to the current pending set."""
+        errors, _ = self._review_plan(reviews, action=action, issued_intent_ids=issued_intent_ids)
         return errors
 
     def apply_reviews(
         self, reviews: Sequence[ProposalReview], *, action: str,
         issued_intent_ids: Collection[str] = (),
     ) -> None:
-        """Record the reviews of a decision with `action` that issued `issued_intent_ids`.
+        """Record a live decision atomically after validating every pending proposal."""
+        self._apply_reviews(reviews, action=action, issued_intent_ids=issued_intent_ids,
+                            replay=False)
 
-        The full `validate_reviews` gate runs first; on any violation nothing is recorded."""
-        errors = self.validate_reviews(
-            reviews, action=action, issued_intent_ids=issued_intent_ids,
+    def _apply_reviews(
+        self, reviews: Sequence[ProposalReview], *, action: str,
+        issued_intent_ids: Collection[str], replay: bool,
+    ) -> None:
+        errors, transitions = self._review_plan(
+            reviews, action=action, issued_intent_ids=issued_intent_ids, replay=replay,
         )
         _require(not errors, "invalid proposal reviews: " + "; ".join(errors))
-        _, valid = self._shape_errors(reviews)
-        for _, review in valid:
+        for review in transitions:
             self._state[review.proposal_id] = {
                 "status": _SETTLED_PROPOSAL.get(review.verdict, "pending"),
-                "intent_ids": review.intent_ids,
+                "intent_ids": review.binding_ids,
                 "reason": review.reason,
             }
 
@@ -446,11 +461,17 @@ class ResourceAccess:
 
 
 class AccessLedger:
-    """Assigned resources of one task and the ones its worker actually read."""
+    """One assignment's reads. Ownerless ledgers support standalone document inspection."""
 
     def __init__(
         self, assigned: Mapping[str, str], *, reader_tools: Collection[str] | None = None,
+        run_id: str | None = None, intent_id: str | None = None,
     ) -> None:
+        if run_id is not None or intent_id is not None:
+            _ident(run_id, "run_id", _RESOURCE_ID)
+            _ident(intent_id, "intent_id")
+        self._run_id = run_id
+        self._intent_id = intent_id
         _require(isinstance(assigned, Mapping), "assigned must map resource IDs to text")
         copied: dict[str, str] = {}
         for key, value in assigned.items():
@@ -462,6 +483,21 @@ class AccessLedger:
         self._reader_tools = None if reader_tools is None else frozenset(reader_tools)
         self._accessed: dict[str, str] = {}
         self._log: list[ResourceAccess] = []
+
+    @property
+    def run_id(self) -> str | None:
+        return self._run_id
+
+    @property
+    def intent_id(self) -> str | None:
+        return self._intent_id
+
+    def verify_answer(self, answer: QuestionAnswer, *, run_id: str | None) -> None:
+        _require(
+            run_id is not None and self.run_id == run_id and self.intent_id == answer.intent_id,
+            "access ledger owner does not match the answering run and intent",
+        )
+        self.verify_evidence_access(answer.evidence)
 
     @property
     def assigned(self) -> Mapping[str, str]:
@@ -672,10 +708,21 @@ class QuestionLedger:
     SQLite pair rebuild the same state.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, run_id: str | None = None) -> None:
+        self._run_id = None if run_id is None else _ident(run_id, "run_id", _RESOURCE_ID)
+        self._access_verified = True
         self._questions: dict[str, InvestigationQuestion] = {}
         self._status: dict[str, dict[str, str]] = {}
         self._answers: dict[tuple[str, str], QuestionAnswer] = {}
+
+    @property
+    def run_id(self) -> str | None:
+        return self._run_id
+
+    @property
+    def access_verified(self) -> bool:
+        """False for a structural restore without the answering tasks' read ledgers."""
+        return self._access_verified
 
     # -------------------------------------------------------------- questions
 
@@ -721,7 +768,7 @@ class QuestionLedger:
         )
         key = (answer.question_id, answer.intent_id)
         _require(key not in self._answers, "duplicate answer of one task to one question")
-        access.verify_evidence_access(answer.evidence)
+        access.verify_answer(answer, run_id=self.run_id)
         self._require_consistent_evidence(answer.evidence)
         self._answers[key] = answer
 
@@ -915,6 +962,7 @@ class QuestionLedger:
     @classmethod
     def from_records(
         cls, records: Mapping[str, Any], *, access: Mapping[str, AccessLedger] | None = None,
+        run_id: str | None = None,
     ) -> QuestionLedger:
         """Rebuild a ledger, re-validating every record as if it were new.
 
@@ -924,7 +972,8 @@ class QuestionLedger:
         the ledger itself could have produced (an excluded question has origins, a resolved
         one cites an eligible answer, only resolved cites `by`). When `access` (intent ID ->
         that task's `AccessLedger`) is given, every answer's evidence is verified against it
-        again. Any violation raises `CoreCompatError`.
+        again. Supply the trusted run ID separately because v1 records do not contain it.
+        Any violation raises `CoreCompatError`.
         """
         _require(isinstance(records, Mapping), "records must be a mapping")
         _require(records.get("version") == _RECORD_VERSION, "unknown question record version")
@@ -942,7 +991,8 @@ class QuestionLedger:
             _require(isinstance(value, Mapping) and set(value) == fields, f"invalid {name} record")
             return value
 
-        ledger = cls()
+        ledger = cls(run_id=run_id)
+        ledger._access_verified = access is not None
         try:
             for raw in listed(records["questions"], "questions"):
                 row = row_of(raw, {"id", "ask", "criterion", "origins", "checks"}, "question")
@@ -966,14 +1016,14 @@ class QuestionLedger:
                 key = (answer.question_id, answer.intent_id)
                 _require(key not in ledger._answers, "duplicate answer record")
                 ledger._require_consistent_evidence(evidence)
-                if access is not None and evidence:
+                if access is not None:
                     task_access = access.get(answer.intent_id)
                     _require(
                         isinstance(task_access, AccessLedger),
-                        "no access ledger for a restored answer with evidence",
+                        "no access ledger for a restored answer",
                     )
                     assert task_access is not None
-                    task_access.verify_evidence_access(evidence)
+                    task_access.verify_answer(answer, run_id=ledger.run_id)
                 ledger._answers[key] = answer
             status = records["status"]
             _require(
@@ -1031,11 +1081,18 @@ class QuestionLedger:
                 f"INSERT INTO {_META}(key, value) VALUES (?, ?)",
                 [("version", str(_RECORD_VERSION)), ("records_sha256", digest)],
             )
+            if self.run_id is not None:
+                # Keep v1 answer records and their public digest byte-for-byte compatible.
+                db.executemany(
+                    f"INSERT INTO {_META}(key, value) VALUES (?, ?)",
+                    [("run_id", self.run_id), ("run_sha256", _digest([self.run_id, digest]))],
+                )
         return digest
 
     @classmethod
     def load_sqlite(
         cls, path: str | Path, *, access: Mapping[str, AccessLedger] | None = None,
+        run_id: str | None = None,
     ) -> QuestionLedger:
         """Open `path` read-only and rebuild the ledger through `from_records`, failing closed
         on a digest mismatch. The digest is unkeyed (it detects corruption, not a forger who
@@ -1054,7 +1111,16 @@ class QuestionLedger:
         except ValueError as exc:
             raise CoreCompatError("question records are not JSON") from exc
         _require(meta.get("records_sha256") == _digest(records), "question records digest mismatch")
-        return cls.from_records(records, access=access)
+        if "run_id" in meta or "run_sha256" in meta:
+            saved_run = meta.get("run_id")
+            _require(
+                saved_run is not None
+                and meta.get("run_sha256") == _digest([saved_run, meta["records_sha256"]]),
+                "question ledger run digest mismatch",
+            )
+            _require(run_id is None or run_id == saved_run, "question ledger owner mismatch")
+            run_id = saved_run
+        return cls.from_records(records, access=access, run_id=run_id)
 
 
 # --------------------------------------------------------------------------- axis 5: projection
