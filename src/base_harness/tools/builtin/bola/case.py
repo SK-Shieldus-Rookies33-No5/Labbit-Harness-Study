@@ -212,6 +212,11 @@ def bola_case_tools(
         if not _in_collection_order(
             order, ids, store, auth_store, context.run_id,
             tolerate_identity_checks=args["operation"] == "read",
+        ) and not (
+            args["operation"] == "read"
+            and _baselines_collected_requester_first(
+                order, ids, records, args, store, auth_store, context.run_id,
+            )
         ):
             return ToolOutput(
                 "Transactions must be supplied in consecutive collection order "
@@ -361,6 +366,13 @@ def bola_case_tools(
                         "운영자 정책 근거가 이 사례에 결합됨; 요청 주체 독립 검증은 대기",
                     ),
                 )
+        if args["operation"] == "read" and finding.verdict is Verdict.REVIEW:
+            hints = tuple(
+                hint for hint in _read_case_hints(records, args)
+                if hint not in finding.next_checks
+            )
+            if hints:
+                finding = replace(finding, next_checks=(*finding.next_checks, *hints))
         subject = (
             _read_subject(records, store, context.run_id) if args["operation"] == "read" else None
         )
@@ -427,12 +439,14 @@ def bola_case_tools(
 # shown only when this worker's transaction store holds it (a host-issued call ID), and a
 # URL only as the masked public copy of that capture. No gate below is weaker for it.
 READ_CASE_SHAPE = (
-    "A read case cites 3 transaction IDs in collection order: (1) owner_baseline, a GET of "
+    "A read case cites 3 transaction IDs in role order: (1) owner_baseline, a GET of "
     "the owner's object sent with owner_context_id; (2) requester_own_baseline, a GET of the "
     "requester's own object on the same route sent with requester_context_id; (3) "
     "cross_read, a GET of the owner_baseline URL sent with requester_context_id; optionally "
-    "(4) a bystander read sent with bystander_context_id. Send them back-to-back in that "
-    "order; only an auth_context_handoff identity check (GET /api/users/me) of a context "
+    "(4) a bystander read sent with bystander_context_id. Send them back-to-back with "
+    "cross_read after both baselines (the two baselines may be collected in either order; "
+    "the requester is the context that sent cross_read); "
+    "only an auth_context_handoff identity check (GET /api/users/me) of a context "
     "that no earlier cited request used may come between them. Do not cite identity, list, "
     "anonymous or failed requests: the host finds the anonymous control (the same URL sent "
     "without auth_context_id) among this worker's other captures."
@@ -525,6 +539,84 @@ def _in_collection_order(
     return True
 
 
+def _baselines_collected_requester_first(
+    order: list[str], ids: list[str], records: list[dict | None], args: dict[str, Any],
+    store: TransactionStore, auth_store: AuthContextStore, run_id: str,
+) -> bool:
+    """A 3-transaction read case cited in role order whose two baselines were collected
+    requester-first: own(B), owner(A), cross(B reads A).
+
+    Both orders of the two own-object baselines put the cross read last, so the captures are
+    as consecutive as the role order would be (`_in_collection_order` on the collection
+    order, identity-check tolerance included). The roles are read from the auth context the
+    host recorded on each capture, never from a position or label alone: the cited owner
+    baseline carries owner_context_id and both the requester baseline and the cross read carry
+    requester_context_id. Every later check of the case is unchanged. A bystander case keeps
+    the strict collection order.
+    """
+    if len(ids) != 3 or len(records) != 3:
+        return False
+    owner_context = args.get("owner_context_id")
+    requester_context = args.get("requester_context_id")
+    if not owner_context or not requester_context or owner_context == requester_context:
+        return False
+    contexts = tuple(
+        ((record or {}).get("request") or {}).get("auth_context_id") for record in records
+    )
+    if contexts != (owner_context, requester_context, requester_context):
+        return False
+    return _in_collection_order(
+        order, [ids[1], ids[0], ids[2]], store, auth_store, run_id,
+        tolerate_identity_checks=True,
+    )
+
+
+def _read_case_hints(records: list[dict], args: dict[str, Any]) -> tuple[str, ...]:
+    """What the worker can do about a read REVIEW whose cause it can act on (fddd2eb6).
+
+    Hints only: they never change a verdict, reason code or attestation. Positions are named,
+    never a model-supplied string or a raw context ID.
+    """
+    hints: list[str] = []
+    try:
+        contexts = tuple(record["request"].get("auth_context_id") for record in records[:3])
+        owner_context = args["owner_context_id"]
+        requester_context = args["requester_context_id"]
+        if (
+            len(contexts) == 3 and owner_context != requester_context
+            and contexts == (owner_context, requester_context, owner_context)
+        ):
+            # bola_limits_cross_r20: A own, B own, A reads B's object, cited with A as owner.
+            hints.append(
+                "세 번째(교차) 요청이 owner_context_id 문맥으로 보내졌다. 교차 요청을 보낸 "
+                "계정이 요청자이므로, 이 세 요청이 맞다면 새 요청 없이 owner_context_id와 "
+                "requester_context_id를 맞바꾸고 transaction_ids의 첫째와 둘째를 맞바꿔 "
+                "[소유자 기준, 요청자 기준, 교차] 순서로 다시 검증한다"
+            )
+        owner, requester_own = records[0], records[1]
+        if (
+            args.get("evidence_mode", "json_object") == "body_digest"
+            and all(r["response"]["status"] == 200 for r in (owner, requester_own))
+            and not _empty_baseline(owner, requester_own)
+            and str(_request_value(owner, args)) != str(_request_value(requester_own, args))
+            and _same_baseline_body(owner, requester_own)
+        ):
+            # bola_limits_order_r21: both accounts' limits read the same constant body.
+            hints.append(
+                "두 기준 응답 본문이 같아 body_digest로는 서로 다른 두 객체를 입증할 수 "
+                "없다(계정과 무관한 공통 값을 돌려주는 경로일 수 있음). 같은 요청을 다시 "
+                "보내거나 순서를 바꿔도 결과는 같으므로 재수집하지 말고, 응답이 객체 ID를 "
+                "담으면 evidence_mode json_object와 object_pointer로 다시 검증하고, 아니면 "
+                "이 경로를 이 사유의 REVIEW로 보고한다"
+            )
+    except (
+        AttributeError, KeyError, IndexError, TypeError, ValueError, PointerError,
+        RecursionError,
+    ):
+        pass  # unreadable evidence: keep only the hints already established
+    return tuple(hints)
+
+
 def _capture_line(
     store: TransactionStore, run_id: str, item: str, args: dict[str, Any],
     auth_store: AuthContextStore | None = None,
@@ -597,10 +689,11 @@ def _order_diagnosis(
         tolerate_identity_checks=args["operation"] == "read",
     ):
         advice = (
-            "these captures are back-to-back but listed out of collection order; roles are "
-            "assigned by collection order, which is " + json.dumps(in_order) + ". Resend in "
-            "that order only if it is owner_baseline, requester_own_baseline, cross_read; "
-            "otherwise send the missing GETs again in that order."
+            "these captures are back-to-back but listed out of collection order, which is "
+            + json.dumps(in_order) + ". Cite owner_baseline, "
+            "requester_own_baseline, cross_read: the cross read must be the last capture and "
+            "its sender is the requester; only the two baselines may be listed in the other "
+            "order. If the captures do not fit these roles, send the missing GETs again."
         )
     else:
         advice = (
