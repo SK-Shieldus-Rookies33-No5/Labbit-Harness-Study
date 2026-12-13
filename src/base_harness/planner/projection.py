@@ -174,8 +174,11 @@ def _requirements_closed(card: Mapping[str, Any], closed: set[str]) -> bool:
 
 def _rollup_span(item: Mapping[str, Any]) -> range | None:
     """The rounds a row with a `rounds` key (a rollup row or a marker) stands for; None for a
-    row without one. A `rounds` that is not an `[lo, hi]` pair of integers, lo <= hi, raises."""
+    row without one that is not a rollup row. A `rounds` that is not an `[lo, hi]` pair of
+    integers, lo <= hi, raises, and so does a rollup row without `rounds` (unknown coverage)."""
     if "rounds" not in item:
+        if item.get("rollup") is True:
+            raise ValueError("ledger row holds unreadable rounds")
         return None
     span = item["rounds"]
     if (

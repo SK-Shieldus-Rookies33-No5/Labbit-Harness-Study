@@ -391,6 +391,20 @@ def test_recall_and_project_fail_closed_on_unreadable_rounds_spans():
         assert markers(out) == {}                                  # folds nothing
 
 
+def test_rollup_row_without_rounds_fails_recall_and_folds_nothing():
+    projector, full, view = _folded_view()
+    row = {key: value for key, value in _rollup(7, 7).items() if key != "rounds"}
+    partial = copy.deepcopy(full)
+    ledger = partial["intent_ledger"]
+    ledger[next(i for i, card in enumerate(ledger) if card.get("round") == 7)] = row
+    with pytest.raises(ValueError, match="unreadable rounds"):
+        projector.recall(view, partial, 7)
+    out = StablePrefixProjector(threshold_bytes=1).project(
+        partial, current_round=PLAN, pinned_ids=PINS)
+    assert markers(out) == {}
+    assert projector.recall(view, full, 7)                         # paired allow case
+
+
 @pytest.mark.parametrize("span", [[7, 7], [5, 8]])
 def test_project_does_not_fold_a_round_a_native_rollup_covers(span):
     payload = unfolded(long_run(RUN), PLAN)
