@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from threading import Lock
@@ -35,6 +35,7 @@ import httpx
 
 from base_harness.auth_contract import canonical_http_origin
 from base_harness.config import _url_path_matches, url_path_is_ambiguous
+from base_harness.redaction import MASK, expand_literal_secrets, run_credential_pattern
 from base_harness.types import PolicyDecision
 
 WRITE_POLICY_RULESET = "write-policy-1"
@@ -159,19 +160,36 @@ class WritePolicy:
         index into this tuple is the `WRITE-POLICY-<n>` reference and the ledger's entry key."""
         return (*self.allow, *self.allow_value_transfer)
 
-    def planner_manifest(self) -> dict[str, Any]:
+    def planner_manifest(self, redactions: Sequence[str] = ()) -> dict[str, Any]:
         """The planner's non-secret view of the declared policy (RFC 2.4, Opus audit H-3).
 
         Only declared policy fields: no credential, secret, user ID, ledger spend or derived
-        target origin. `max_calls` is always present (None: only the run and path budgets)."""
+        target origin. `max_calls` is always present (None: only the run and path budgets).
+
+        Allow and deny paths are operator text, so a run credential or login user ID typed
+        into one is masked here with the run's credential matcher (`run_credential_pattern`:
+        encoded variants and values of 8+ characters anywhere, shorter ones at token
+        boundaries). Only this copy is masked; the policy object the guard and the write
+        ledger enforce keeps its declared paths."""
+        pattern = run_credential_pattern(
+            redactions, literals=expand_literal_secrets(redactions)
+        )
+
+        def path(value: str) -> str:
+            return pattern.sub(MASK, value) if pattern is not None else value
+
         return {
             "mode": self.mode,
             "accounts": list(self.accounts),
             "allow": [
-                {"path": rule.path, "methods": list(rule.methods), "max_calls": rule.max_calls}
+                {
+                    "path": path(rule.path),
+                    "methods": list(rule.methods),
+                    "max_calls": rule.max_calls,
+                }
                 for rule in self.allow
             ],
-            "deny": list(self.deny),
+            "deny": [path(value) for value in self.deny],
             "max_writes_total": self.max_writes_total,
             "max_writes_per_path": self.max_writes_per_path,
         }

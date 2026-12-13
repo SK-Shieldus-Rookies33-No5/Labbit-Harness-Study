@@ -1128,6 +1128,22 @@ class Harness:
                 values.update(self._config.credentials.values())
             return tuple(values)
 
+    def _write_policy_planner_redactions(self) -> tuple[str, ...]:
+        """Raw values masked out of the planner's write-policy manifest paths.
+
+        The run's event secrets (passwords, PINs, objective secrets and their encodings), every
+        configured credential value and every login user ID: a write-policy path is planner
+        input, so it gets the run credential boundary even where events would not."""
+        config = self._config
+        logins = (*config.login_credentials.values(), *config.xss_login_credentials.values())
+        values = [
+            *self._event_secrets(),
+            *config.credentials.values(),
+            *(reference.password for reference in logins),
+            *(reference.user_id for reference in logins),
+        ]
+        return tuple(dict.fromkeys(value for value in values if isinstance(value, str) and value))
+
     def _checkpoint_support(
         self,
         run_store: TransactionStore,
@@ -3343,6 +3359,9 @@ class Harness:
                 # RFC 2.4 / H-3: the same frozen policy the run's ledger enforces, carried
                 # non-wire on http_send so the planner can see the declared write manifest.
                 write_policy=scoped_policy.write_policy,
+                # Its paths are operator text: mask run credentials and login user IDs in the
+                # planner's copy only (the enforced policy above keeps its declared paths).
+                write_policy_redactions=self._write_policy_planner_redactions(),
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))

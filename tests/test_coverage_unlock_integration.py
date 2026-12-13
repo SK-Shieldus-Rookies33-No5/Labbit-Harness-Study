@@ -492,3 +492,74 @@ def test_engine_run_planner_sees_the_scoped_write_policy_without_credentials(tmp
         revalidator=None, exporter=None,
     )._planner
     assert configured_write_policy(bare_planner._catalog, bare_planner.snapshot) is None
+
+
+# Synthetic sensitive values an operator typed into declared write-policy paths.
+LEAK_USER_ID = "leakuser7731"  # credential test1's login user ID
+LEAK_CREDENTIAL = "SynthCredValue9931"  # a configured run credential value
+LEAK_ALLOW = [
+    {"path": f"/api/inquiries/{LEAK_USER_ID}/**", "methods": ["POST"]},
+    {"path": f"/api/vault/{LEAK_CREDENTIAL}/**", "methods": ["POST"]},
+]
+LEAK_DENY = [
+    f"/api/inquiries/{LEAK_USER_ID}/locked/**",
+    f"/api/vault/{LEAK_CREDENTIAL}/admin/**",
+]
+
+
+def test_engine_run_planner_masks_login_user_ids_and_credentials_in_write_policy_paths(tmp_path):
+    declared = policy(allow=LEAK_ALLOW, deny=LEAK_DENY)
+    harness = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",), write_policy=declared),
+            login_credentials=_credentials(test1=LEAK_USER_ID),
+            credentials={"vault_key": LEAK_CREDENTIAL},
+        ),
+        model=ScriptedClient([]),
+    )
+    run_dir = tmp_path / "run-leak"
+    run_dir.mkdir()
+    engine = harness._build_engine(
+        ObjectiveSpec("Check writes"), run_dir, planner_model=None,
+        revalidator=None, exporter=None,
+    )
+    planner = engine._planner
+    messages = build_decision_messages(
+        ObjectiveSpec("check"), ExplorationState("run"), planner._catalog, LoopLimits(),
+        1, (1, 2, 3, 4), snapshot=planner.snapshot,
+    )
+    text = "\n".join(message.content for message in messages)
+    # Neither value reaches the planner, through an allow path or a deny path.
+    for secret in (LEAK_USER_ID, LEAK_CREDENTIAL):
+        assert secret not in text
+    manifest = json.loads(messages[1].content)["configured_write_policy"]
+    assert manifest["allow"] == [
+        {"path": "/api/inquiries/[masked]/**", "methods": ["POST"], "max_calls": None},
+        {"path": "/api/vault/[masked]/**", "methods": ["POST"], "max_calls": None},
+    ]
+    assert manifest["deny"] == ["/api/inquiries/[masked]/locked/**", "/api/vault/[masked]/admin/**"]
+    # Unrelated declared fields are untouched by the masking.
+    assert manifest["accounts"] == ["test1", "test2"] and manifest["mode"] == "test_account"
+
+    # Enforcement keeps the declared, unmasked paths: the policy the ledger holds and the one
+    # http_send carries are the declared object itself.
+    guard = engine._worker._executor.guard
+    enforced = guard.write_ledger._policy
+    assert enforced == declared
+    assert [rule.path for rule in enforced.allow] == [rule["path"] for rule in LEAK_ALLOW]
+    assert list(enforced.deny) == LEAK_DENY
+    assert planner._catalog.get("http_send").declared_write_policy == declared
+    # ...and it still decides on them: the allow path matches, the deny path refuses.
+    login(guard.auth_store, "ctx-leak", LEAK_USER_ID, run=run_dir.name)
+
+    def send(path: str, call_id: str):
+        arguments: dict[str, Any] = {
+            "method": "POST", "url": ORIGIN + path, "body": '{"title":"t"}',
+            "headers": {"Content-Type": "application/json"}, "auth_context_id": "ctx-leak",
+        }
+        return guard.check(SEND, arguments, worker_run_id=WORKER, call_id=call_id)
+
+    assert allowed_by_policy(send(f"/api/inquiries/{LEAK_USER_ID}/1", "allow-1"))
+    assert not send(f"/api/inquiries/{LEAK_USER_ID}/locked/1", "deny-1").allowed
+    assert guard.write_ledger.usage()["total"] == 1

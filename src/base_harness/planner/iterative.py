@@ -563,14 +563,16 @@ def configured_write_policy(
 
     Read from the tool's host-side `declared_write_policy` (RFC 2.4, Opus audit H-3): only the
     declared mode, account reference IDs, allow/deny paths and limits (`planner_manifest`),
-    never credentials, secrets, user IDs or ledger spend. The worker-facing schema does not
-    carry it, and a run without `$.write_policy` returns None (no payload key)."""
+    never credentials, secrets, user IDs or ledger spend; a run credential or login user ID
+    written into a declared path is masked with the tool's `declared_write_policy_redactions`.
+    The worker-facing schema does not carry it, and a run without `$.write_policy` returns None
+    (no payload key)."""
     tool = catalog.get(HTTP_SEND_TOOL)
     if tool is None or tool.declared_write_policy is None or not any(
         tool.name in names for names in profile_tool_names(capability, catalog).values()
     ):
         return None
-    return tool.declared_write_policy.planner_manifest()
+    return tool.declared_write_policy.planner_manifest(tool.declared_write_policy_redactions)
 
 
 XSS_CHAINS = (

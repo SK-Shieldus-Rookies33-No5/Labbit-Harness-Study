@@ -339,6 +339,11 @@ class ToolSpec:
     declared_write_policy: WritePolicy | None = dc_field(
         default=None, repr=False, compare=False, metadata={"serialize": False}
     )
+    # Run credential values and login user IDs masked out of the planner's view of
+    # `declared_write_policy` paths (`WritePolicy.planner_manifest`). Non-wire and never repr'd.
+    declared_write_policy_redactions: tuple[str, ...] = dc_field(
+        default=(), repr=False, compare=False, metadata={"serialize": False}
+    )
 
     def function_schema(self) -> dict[str, Any]:
         """OpenAI `tools` 배열에 넣는 function schema."""

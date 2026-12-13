@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, nullcontext
 from copy import copy
 from dataclasses import dataclass
@@ -161,11 +161,13 @@ def http_tools(
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
     write_policy: WritePolicy | None = None,
+    write_policy_redactions: Sequence[str] = (),
 ) -> list[ToolSpec]:
     """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다.
 
     `write_policy` is only carried as `http_send`'s non-wire `declared_write_policy` for the
-    planner manifest; enforcement stays with the policy guard and the run's write ledger."""
+    planner manifest (masking `write_policy_redactions` out of its paths); enforcement stays
+    with the policy guard and the run's write ledger."""
     return [
         _request_tool(
             store, limits, transport, proxy,
@@ -179,6 +181,7 @@ def http_tools(
             bola_post_gate=bola_post_gate,
             bola_read_gate=bola_read_gate,
             write_policy=write_policy,
+            write_policy_redactions=write_policy_redactions,
         ),
         _extract_tool(store),
         _compare_tool(store),
@@ -280,6 +283,7 @@ def _send_tool(
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
     write_policy: WritePolicy | None = None,
+    write_policy_redactions: Sequence[str] = (),
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         return _capture(
@@ -323,6 +327,7 @@ def _send_tool(
         url_params=("url",),
         resolve_arguments=_require_ascii_headers,
         declared_write_policy=write_policy,
+        declared_write_policy_redactions=tuple(write_policy_redactions),
     )
 
 
