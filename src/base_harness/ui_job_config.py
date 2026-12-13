@@ -463,7 +463,7 @@ _EXPERIMENT_TOP_FIELDS = frozenset({
     "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
     "auto_criteria", "coverage_checks", "contract_checks", "checklist_pdf", "private_tools",
     "worker_profiles",
-    "scan_profiles", "planner_guidance", "required_work",
+    "scan_profiles", "planner_guidance", "required_work", "requirements",
 })
 _INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
 _UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"

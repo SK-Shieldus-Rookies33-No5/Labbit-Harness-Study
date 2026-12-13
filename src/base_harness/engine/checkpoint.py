@@ -574,6 +574,9 @@ def spec_shape_digest(spec: ObjectiveSpec) -> str:
         "constraints": to_jsonable(spec.constraints),
         "required_work": to_jsonable(spec.required_work),
         "document_hashes": to_jsonable(spec.document_hashes),
+        # Iter49: a run with requirements binds its resume to the same U1..Un catalog; a run
+        # without them keeps its digest.
+        **({"requirements": list(spec.requirements)} if spec.requirements else {}),
         "metadata": {
             key: spec.metadata[key] for key in SPEC_SHAPE_METADATA_KEYS if key in spec.metadata
         },

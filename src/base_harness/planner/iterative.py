@@ -73,6 +73,7 @@ from base_harness.protocols import (
     ModelClient,
     OutputGuard,
     PayloadBuilder,
+    RequirementTracker,
     ToolCatalog,
     ToolExecutor,
     complete_phase,
@@ -80,6 +81,13 @@ from base_harness.protocols import (
     model_supports_tool_choice_none,
 )
 from base_harness.redaction import fence_untrusted
+from base_harness.requirements import (
+    CLOSURE_STATUSES,
+    MAX_CLOSURE_REASON_CHARS,
+    MAX_REQUIREMENTS,
+    REQUIREMENT_ID_PATTERN,
+    requirement_tracker,
+)
 from base_harness.retry_requests import (
     RETRY_REJECTION_HINTS,
     RetryLedger,
@@ -151,6 +159,18 @@ from .ledger_folding import fold_planner_ledger
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+# Iter49 run requirements (schema descriptions; present only when the run declares them).
+_REQUIREMENT_IDS_DESCRIPTION = (
+    "IDs (U1, U2, ...) of the still-open run requirements this intent works toward; see "
+    "requirements and requirement_progress. Required on every intent of a continue decision."
+)
+_REQUIREMENT_CLOSURES_DESCRIPTION = (
+    "Close open run requirements. Each closure cites completed worker reports (intent IDs of "
+    "earlier rounds linked to that requirement through requirement_ids) and a reason. status: "
+    "satisfied (verified), final_review (a verified final REVIEW outcome) or not_applicable "
+    "(the check does not apply to the target). A complete decision is refused while any "
+    "requirement is open; abort may stop with open requirements."
+)
 _NONBLANK_TEXT = {"type": "string", "minLength": 1, "pattern": r"\S"}
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
 _PLANNER_INPUT_TOO_LARGE = "planner input exceeds configured context window even after compaction"
@@ -742,6 +762,53 @@ def _retry_payload_argument(
     return {"retry_requests": ledger} if ledger.entries else {}
 
 
+def run_requirement_tracker(spec: ObjectiveSpec, state: ExplorationState) -> RequirementTracker:
+    """The run's requirement tracker (Iter49), rebuilt from the recorded decisions alone.
+
+    Noop for a run without `spec.requirements`, so such a run builds and validates exactly
+    as before. The state is never cached: every round derives it from `state.decisions`, the
+    same history the checkpoint store persists."""
+    tracker = requirement_tracker(spec.requirements)
+    tracker.restore_from_decisions(state.decisions)
+    return tracker
+
+
+def _requirements_schema_argument(spec: ObjectiveSpec) -> dict[str, Any]:
+    return {"requirements": True} if spec.requirements else {}
+
+
+def requirement_report_links(
+    state: ExplorationState,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """(completed, blocked) intent IDs of the run, each mapped to its linked requirement IDs.
+
+    Completed: a worker report that ended `completed` without a worker error and without
+    blocking incomplete work. Blocked: an intent of the latest round with blocking incomplete
+    work (tool errors, budget, cancellation, ...); the planner must answer that work before
+    it closes the requirement. Earlier blocked work no longer holds a requirement open."""
+    links = {
+        intent.id: intent.requirement_ids
+        for decision in state.decisions for intent in decision.intents
+        if intent.requirement_ids
+    }
+    incomplete = frozenset(_blocking_incomplete(state))
+    completed = {
+        summary.intent_id: links[summary.intent_id]
+        for summary in state.summaries
+        if summary.intent_id in links
+        and summary.stop_reason is StopReason.COMPLETED
+        and not summary.error
+        and summary.intent_id not in incomplete
+    }
+    blocked = {
+        work.intent_id: links[work.intent_id]
+        for work in state.incomplete_work
+        if work.intent_id in links and work.intent_id in incomplete
+        and work.round_index == state.round_index
+    }
+    return completed, blocked
+
+
 def _ledger_pins(spec: ObjectiveSpec, state: ExplorationState) -> frozenset[str]:
     """Intent IDs whose ledger card keeps its detail whatever its age (Iteration 29): the intents
     of every open `required_work` entry, and per account the latest intent that logged in (the
@@ -828,6 +895,7 @@ def decision_schema(
     *,
     context_mode: str = CONTEXT_MODE_LEGACY,
     card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    requirements: bool = False,
 ) -> dict[str, Any]:
     """Return the JSON Schema for an iterative PlannerDecision.
 
@@ -840,6 +908,10 @@ def decision_schema(
     `context_mode="intent_lineage"` adds `prior_intent_refs` and `retry_of` to the intent item and
     applies `card_overrides` (slice B's `lineage_profile_card_overrides()` when None) to the
     matching `x-available_profiles` cards. Legacy mode ignores `card_overrides` and is unchanged.
+
+    `requirements=True` (a run that declares `spec.requirements`, Iter49) adds the intent's
+    `requirement_ids` and the decision's `requirement_closures`; without it the schema is
+    unchanged.
     """
     del max_intents
     profile_snapshot = snapshot or load_snapshot()
@@ -861,6 +933,43 @@ def decision_schema(
             "retry_of": {"type": "string", "pattern": _ID_PATTERN},
         }
         if lineage
+        else {}
+    )
+    requirement_intent_property = (
+        {"requirement_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_REQUIREMENTS,
+            "uniqueItems": True,
+            "items": {"type": "string", "pattern": REQUIREMENT_ID_PATTERN},
+            "description": _REQUIREMENT_IDS_DESCRIPTION,
+        }}
+        if requirements
+        else {}
+    )
+    requirement_decision_property = (
+        {"requirement_closures": {
+            "type": "array",
+            "maxItems": MAX_REQUIREMENTS,
+            "description": _REQUIREMENT_CLOSURES_DESCRIPTION,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "status", "reports", "reason"],
+                "properties": {
+                    "id": {"type": "string", "pattern": REQUIREMENT_ID_PATTERN},
+                    "status": {"enum": list(CLOSURE_STATUSES)},
+                    "reports": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": True,
+                        "items": {"type": "string", "pattern": _ID_PATTERN},
+                    },
+                    "reason": {**_NONBLANK_TEXT, "maxLength": MAX_CLOSURE_REASON_CHARS},
+                },
+            },
+        }}
+        if requirements
         else {}
     )
     # The planner never selects worker tools: each worker gets its profile's tools. Permission
@@ -968,9 +1077,11 @@ def decision_schema(
                         },
                         **xss_chain_property,
                         **lineage_properties,
+                        **requirement_intent_property,
                     },
                 },
             },
+            **requirement_decision_property,
         },
     }
 
@@ -1386,12 +1497,17 @@ def build_decision_messages(
         card_overrides=card_overrides,
     )
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
+    requirements = run_requirement_tracker(spec, state)
     schema = (
-        decision_schema(catalog, loop_limits, max_round_intents, snapshot)
+        decision_schema(
+            catalog, loop_limits, max_round_intents, snapshot,
+            **_requirements_schema_argument(spec),
+        )
         if lineage is None
         else decision_schema(
             catalog, loop_limits, max_round_intents, snapshot,
             context_mode=CONTEXT_MODE_INTENT_LINEAGE, card_overrides=lineage.card_overrides,
+            **_requirements_schema_argument(spec),
         )
     )
     prompt = (lambda name: name) if lineage is None else lineage.prompt
@@ -1656,6 +1772,12 @@ def build_decision_messages(
     user_payload = {
         "objective": spec.objective,
         **({"required_work": to_jsonable(spec.required_work)} if spec.required_work else {}),
+        # Iter49: the run-invariant requirement catalog joins the prefix (legacy mode; the
+        # lineage builder places it itself).
+        **(
+            {"requirements": requirements.static_payload_view()}
+            if requirements.active and lineage is None else {}
+        ),
         "scope": to_jsonable(spec.scope),
         "metadata": _echoed_metadata(spec),
         "document_inputs": dict(spec.document_hashes),
@@ -1802,6 +1924,9 @@ def build_decision_messages(
         user_payload["e2e_guidance"] = load_prompt("planner/e2e_guidance.md")
     if summaries_omitted:
         user_payload["prior_summaries_guidance"] = load_prompt(_PRIOR_SUMMARIES_GUIDANCE)
+    if requirements.active and lineage is None:
+        # Iter49: per-round requirement status, last so it never breaks the shared prefix.
+        user_payload["requirement_progress"] = requirements.progress_payload_view()
     if lineage is not None:
         # The legacy payload is complete; the lineage transform replaces it before the
         # reactive-preflight copy (`payload_out`) and compaction see it (RFC v6 section 6.1).
@@ -1813,6 +1938,7 @@ def build_decision_messages(
             **_retry_payload_argument(spec, state, lineage.round_input),
             **({"final_review_sweep": final_review_sweep}
                if final_review_sweep is not None else {}),
+            **({"requirement_tracker": requirements} if requirements.active else {}),
         )
         if "sqli_input_queue" in user_payload:
             # Only intent IDs the transformed payload still shows may be cited (P-1d).
@@ -2281,6 +2407,10 @@ def build_finalize_messages(
         payload["required_work_status"] = _required_work_status(spec, state)
     if summaries_omitted:
         payload["prior_summaries_guidance"] = load_prompt(_PRIOR_SUMMARIES_GUIDANCE)
+    requirements = run_requirement_tracker(spec, state)
+    if requirements.active and lineage is None:
+        payload["requirements"] = requirements.static_payload_view()
+        payload["requirement_progress"] = requirements.progress_payload_view()
     if lineage is not None:
         payload = lineage.builder.finalize_payload(
             payload, lineage.round_input, lineage.handoff,
@@ -2288,6 +2418,7 @@ def build_finalize_messages(
             expected_policy_id=lineage.policy_id,
             open_required_work=open_required_work(spec, state),
             **_retry_payload_argument(spec, state, lineage.round_input),
+            **({"requirement_tracker": requirements} if requirements.active else {}),
         )
     if input_budget is None:
         serialized = json.dumps(payload, ensure_ascii=False)
@@ -3331,9 +3462,12 @@ def validate_decision_payload(
         decision_schema(
             catalog, loop_limits, None, snapshot,
             context_mode=CONTEXT_MODE_INTENT_LINEAGE, card_overrides={},
+            **_requirements_schema_argument(spec),
         )
         if lineage
-        else decision_schema(catalog, loop_limits, None, snapshot)
+        else decision_schema(
+            catalog, loop_limits, None, snapshot, **_requirements_schema_argument(spec),
+        )
     )
     raw_schema_errors = list(Draft202012Validator(schema).iter_errors(data))
     schema_errors = (
@@ -3486,6 +3620,7 @@ def validate_decision_payload(
             xss_chain=item.get("xss_chain", ""),
             prior_intent_refs=tuple(item.get("prior_intent_refs", ())),
             retry_of=item.get("retry_of"),
+            requirement_ids=tuple(item.get("requirement_ids", ())),
         )
         for item in raw_intents
     )
@@ -3658,10 +3793,7 @@ def validate_decision_payload(
                 f"{item.bola_candidate_id}"
             )
 
-    if errors:
-        raise error_cls(_decision_errors_message(errors))
-
-    return PlannerDecision(
+    decision = PlannerDecision(
         round_index=state.round_index + 1 if round_index is None else round_index,
         action=action,
         summary=data["summary"],
@@ -3672,7 +3804,28 @@ def validate_decision_payload(
         permission_requests=requests,
         permission_intents=permission_intents,
         proposed_outcome=data.get("proposed_outcome"),
+        requirement_closures=tuple(
+            {
+                "id": item["id"],
+                "status": item["status"],
+                "reports": tuple(item["reports"]),
+                "reason": item["reason"],
+            }
+            for item in data.get("requirement_closures", ())
+        ),
     )
+    if spec.requirements:
+        # Iter49: intents link to open U<n>, closures cite completed linked reports, and a
+        # complete decision is refused while any requirement is open.
+        completed, blocked = requirement_report_links(state)
+        errors.extend(run_requirement_tracker(spec, state).validate_decision(
+            decision, completed_intent_ids=completed, blocked_intent_ids=blocked,
+        ))
+
+    if errors:
+        raise error_cls(_decision_errors_message(errors))
+
+    return decision
 
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -3911,6 +4064,7 @@ def decision_to_json(decision: PlannerDecision) -> str:
                     and not (
                         key in (
                             "xss_chain", "bola_candidate_id", "prior_intent_refs", "retry_of",
+                            "requirement_ids",
                         )
                         and not value
                     )
@@ -3922,6 +4076,14 @@ def decision_to_json(decision: PlannerDecision) -> str:
             **(
                 {"proposed_outcome": decision.proposed_outcome}
                 if decision.proposed_outcome is not None
+                else {}
+            ),
+            **(
+                {"requirement_closures": [
+                    {**item, "reports": list(item["reports"])}
+                    for item in decision.requirement_closures
+                ]}
+                if decision.requirement_closures
                 else {}
             ),
         }

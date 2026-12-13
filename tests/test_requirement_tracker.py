@@ -1,0 +1,566 @@
+"""Iter49 Track B: the run requirement catalog `U1..Un` and its closure tracker.
+
+Contract owner: `base_harness.requirements` (catalog, closure validation, replay), wired through
+`planner/iterative.py` (schema, decision validation, payload), `planner/lineage_payload.py`
+(prefix/suffix placement), `run_checkpoint` (stored decisions) and the experiment-1 loader.
+
+What a user observes when it breaks: a planner can declare the run complete while a declared
+requirement is still open, close a requirement with a report that never ran or never touched
+it, or a resumed run forgets which requirements were closed. A run that declares no
+requirements must see none of it: its payloads and stored bytes stay as before.
+
+Expected values are written out from the brief (`U<n>` IDs, statuses, limits, error texts) or
+from hand-built inputs; none is derived from the code under test.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import sqlite3
+from typing import Any
+
+import lineage_fakes as fx
+import pytest
+from test_experiment import BASE, write
+from test_planner_conditional_guidance import _registry
+
+from base_harness import run_checkpoint
+from base_harness.config import LoopLimits
+from base_harness.intent_context import POLICY_1
+from base_harness.model import ScriptedClient
+from base_harness.planner import Planner, PlannerError
+from base_harness.planner.iterative import (
+    build_decision_messages,
+    compute_budgets,
+    decision_schema,
+    decision_to_json,
+)
+from base_harness.planner.lineage_payload import LineagePayloadBuilder
+from base_harness.protocols import (
+    LedgerProjector,
+    LineageBundle,
+    LineageOps,
+    PayloadBuilder,
+    RequirementTracker,
+)
+from base_harness.requirements import (
+    CatalogRequirementTracker,
+    NoopRequirementTracker,
+    Requirement,
+    RequirementError,
+    requirement_tracker,
+)
+from base_harness.run_plan import ExperimentError, load_experiment
+from base_harness.tools import ToolRegistry
+from base_harness.types import (
+    ExplorationState,
+    IncompleteWork,
+    IntentExecutionSummary,
+    IntentTask,
+    ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
+    StopReason,
+)
+
+REQS = ("Test login for SQLi", "Check BOLA on /api/accounts", "Review CSP headers")
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def task(intent_id: str, *requirement_ids: str) -> IntentTask:
+    return IntentTask(
+        id=intent_id, intent="work", task="work", instructions="do", tools=(),
+        max_steps=3, max_tool_calls=2, requirement_ids=tuple(requirement_ids),
+    )
+
+
+def closure(rid: str, *reports: str, status: str = "satisfied",
+            reason: str = "verified by report") -> dict[str, Any]:
+    return {"id": rid, "status": status, "reports": tuple(reports), "reason": reason}
+
+
+def decision(action: str, *intents: IntentTask, closures=(), round_index: int = 1,
+             ) -> PlannerDecision:
+    return PlannerDecision(
+        round_index=round_index, action=PlannerAction(action), summary=f"{action}",
+        intents=tuple(intents), requirement_closures=tuple(closures),
+        proposed_outcome=None if action == "continue" else "achieved",
+    )
+
+
+def tracker() -> CatalogRequirementTracker:
+    return CatalogRequirementTracker(REQS)
+
+
+# --------------------------------------------------------------------------- registration
+
+
+def test_registration_issues_u_ids_in_order_and_once() -> None:
+    t = CatalogRequirementTracker()
+    assert not t.active
+    issued = t.register_requirements([" Test login for SQLi ", "Check BOLA on /api/accounts"])
+    assert issued == (
+        Requirement("U1", "Test login for SQLi"), Requirement("U2", "Check BOLA on /api/accounts"),
+    )
+    assert t.catalog() == issued and t.active
+    with pytest.raises(RequirementError, match="issued once"):
+        t.register_requirements(["another"])
+    assert t.static_payload_view() == [
+        {"id": "U1", "text": "Test login for SQLi"},
+        {"id": "U2", "text": "Check BOLA on /api/accounts"},
+    ]
+    assert t.progress_payload_view() == {
+        "U1": {"status": "open", "closure": None}, "U2": {"status": "open", "closure": None},
+    }
+
+
+@pytest.mark.parametrize("bad", [
+    ["a", "a"],                 # duplicate
+    ["a", " a "],               # duplicate after stripping
+    ["a", ""],                  # empty
+    ["a", "   "],               # blank
+    ["x" * 8001],               # oversized
+    [f"r{i}" for i in range(257)],  # too many
+    ["a", 3],                   # not a string
+    "abc",                      # not a sequence of strings
+])
+def test_registration_rejects_invalid_catalogs(bad: Any) -> None:
+    with pytest.raises(RequirementError):
+        CatalogRequirementTracker().register_requirements(bad)
+    with pytest.raises(ValueError):
+        ObjectiveSpec("o", requirements=bad)
+
+
+def test_registration_limits_are_inclusive() -> None:
+    t = CatalogRequirementTracker(["x" * 8000, *(f"r{i}" for i in range(255))])
+    assert len(t.catalog()) == 256 and t.catalog()[-1].id == "U256"
+
+
+def test_noop_tracker_is_default_and_inert() -> None:
+    noop = requirement_tracker(())
+    assert isinstance(noop, NoopRequirementTracker) and not noop.active
+    assert noop.register_requirements(()) == () and noop.catalog() == () and noop.state() == ()
+    complete = decision("complete")
+    assert noop.validate_decision(complete, completed_intent_ids={}) == []
+    noop.apply_decision(complete)
+    noop.restore_from_decisions([complete])
+    assert noop.static_payload_view() == [] and noop.progress_payload_view() == {}
+    with pytest.raises(RequirementError):
+        noop.register_requirements(["a"])
+    assert isinstance(requirement_tracker(REQS), CatalogRequirementTracker)
+
+
+# --------------------------------------------------------------------------- valid closures
+
+
+@pytest.mark.parametrize("status", ["satisfied", "final_review", "not_applicable"])
+def test_each_terminal_status_closes_with_a_completed_linked_report(status: str) -> None:
+    t = tracker()
+    d = decision("continue", task("i9", "U2"),
+                 closures=[closure("U1", "i1", status=status, reason="  why  ")])
+    assert t.validate_decision(d, completed_intent_ids={"i1": ("U1",)}) == []
+    t.apply_decision(d)
+    assert t.state()[0] == {
+        "id": "U1", "text": REQS[0], "status": status,
+        "closure": {"reports": ["i1"], "reason": "  why  "},
+    }
+    assert [row["status"] for row in t.state()[1:]] == ["open", "open"]
+
+
+def test_complete_is_accepted_once_every_requirement_is_closed() -> None:
+    t = tracker()
+    t.apply_decision(decision("continue", task("i4", "U3"), closures=[closure("U1", "i1")]))
+    final = decision("complete", closures=[
+        closure("U2", "i2", "i3", status="final_review"),
+        closure("U3", "i4", status="not_applicable", reason="no CSP surface"),
+    ])
+    completed = {"i1": ("U1",), "i2": ("U2",), "i3": ("U2", "U3"), "i4": ("U3",)}
+    assert t.validate_decision(final, completed_intent_ids=completed) == []
+
+
+def test_abort_may_stop_with_open_requirements_but_closures_are_still_checked() -> None:
+    t = tracker()
+    assert t.validate_decision(decision("abort"), completed_intent_ids={}) == []
+    bad = decision("abort", closures=[closure("U1", "ghost")])
+    errors = t.validate_decision(bad, completed_intent_ids={})
+    assert errors and "completed intents linked to U1" in errors[0]
+
+
+# --------------------------------------------------------------------------- negative twins
+
+
+def test_premature_complete_names_every_unmet_requirement() -> None:
+    t = tracker()
+    final = decision("complete", closures=[closure("U1", "i1")])
+    errors = t.validate_decision(final, completed_intent_ids={"i1": ("U1",)})
+    assert errors == ["unmet requirements: U2, U3"]
+    # Twin: the same decision closing everything is accepted (not an always-reject).
+    full = decision("complete", closures=[closure("U1", "i1"), closure("U2", "i1"),
+                                          closure("U3", "i1")])
+    assert t.validate_decision(full, completed_intent_ids={"i1": ("U1", "U2", "U3")}) == []
+
+
+@pytest.mark.parametrize(("completed", "blocked", "needle"), [
+    ({"i1": ("U2",)}, {}, "completed intents linked to U1"),      # report not linked to U1
+    ({}, {}, "completed intents linked to U1"),                     # report not completed
+    ({"i1": ("U1",)}, {"i7": ("U1",)}, "U1 has blocked linked work"),  # U1 blocked
+])
+def test_closure_needs_a_completed_linked_unblocked_report(completed, blocked, needle) -> None:
+    d = decision("continue", task("i9", "U2"), closures=[closure("U1", "i1")])
+    errors = tracker().validate_decision(
+        d, completed_intent_ids=completed, blocked_intent_ids=blocked,
+    )
+    assert len(errors) == 1 and needle in errors[0]
+
+
+@pytest.mark.parametrize("item", [
+    {"id": "U1", "status": "done", "reports": ("i1",), "reason": "r"},
+    {"id": "U1", "status": "satisfied", "reports": (), "reason": "r"},
+    {"id": "U1", "status": "satisfied", "reports": ("i1",), "reason": "  "},
+    {"id": "U1", "status": "satisfied", "reports": ("i1",), "reason": "x" * 601},
+    {"id": "U1", "status": "satisfied", "reports": ("i1", "i1"), "reason": "r"},
+    {"id": "U1", "status": "satisfied", "reports": ("i1",)},
+    {"id": "U1", "status": "satisfied", "reports": ("i1",), "reason": "r", "extra": 1},
+    {"id": "U9", "status": "satisfied", "reports": ("i1",), "reason": "r"},
+])
+def test_malformed_closures_are_rejected(item) -> None:
+    d = decision("abort", closures=[item])
+    assert tracker().validate_decision(d, completed_intent_ids={"i1": ("U1",)})
+
+
+def test_duplicate_or_repeated_closure_is_rejected() -> None:
+    t = tracker()
+    completed = {"i1": ("U1",)}
+    twice = decision("abort", closures=[closure("U1", "i1"), closure("U1", "i1")])
+    assert any("closes U1 twice" in e for e in t.validate_decision(
+        twice, completed_intent_ids=completed))
+    t.apply_decision(decision("abort", closures=[closure("U1", "i1")]))
+    again = decision("abort", closures=[closure("U1", "i1")])
+    assert any("U1 is already closed" in e for e in t.validate_decision(
+        again, completed_intent_ids=completed))
+    with pytest.raises(RequirementError):
+        t.apply_decision(again)  # a history that re-closes U1 does not replay
+    assert t.state()[0]["status"] == "satisfied"  # monotonic: still closed, unchanged
+
+
+def test_intents_must_name_known_open_requirements() -> None:
+    t = tracker()
+    t.apply_decision(decision("continue", task("i0", "U3"), closures=[closure("U1", "i1")]))
+    cases = {
+        "missing": (task("a"), "needs requirement_ids"),
+        "unknown": (task("b", "U9"), "names unknown requirements"),
+        "closed": (task("c", "U1"), "names closed requirements: U1"),
+        "duplicate": (task("d", "U2", "U2"), "repeats a requirement ID"),
+    }
+    for name, (item, needle) in cases.items():
+        errors = t.validate_decision(decision("continue", item), completed_intent_ids={})
+        assert any(needle in e for e in errors), name
+    # Closing U2 in the same decision closes it for that decision's intents too.
+    same = decision("continue", task("e", "U2"), closures=[closure("U2", "i2")])
+    errors = t.validate_decision(same, completed_intent_ids={"i2": ("U2",)})
+    assert errors == ["intent e names closed requirements: U2"]
+    # Twin: an intent on the still-open U2 is accepted.
+    assert t.validate_decision(decision("continue", task("f", "U2", "U3")),
+                               completed_intent_ids={}) == []
+
+
+def test_inactive_catalog_refuses_requirement_fields() -> None:
+    t = CatalogRequirementTracker()
+    assert t.validate_decision(decision("continue", task("a")), completed_intent_ids={}) == []
+    assert t.validate_decision(decision("continue", task("a", "U1")),
+                               completed_intent_ids={}) == ["this run declares no requirements"]
+
+
+# --------------------------------------------------------------------------- persistence
+
+
+def _history() -> list[PlannerDecision]:
+    return [
+        decision("continue", task("i1", "U1"), task("i2", "U2", "U3"), round_index=1),
+        decision("continue", task("i3", "U3"), round_index=2,
+                 closures=[closure("U1", "i1"), closure("U2", "i2", status="final_review")]),
+        decision("complete", round_index=3, closures=[
+            closure("U3", "i2", "i3", status="not_applicable", reason="no CSP surface"),
+        ]),
+    ]
+
+
+def test_sqlite_round_trip_restores_identical_state(tmp_path) -> None:
+    history = _history()
+    live = tracker()
+    for item in history:
+        live.apply_decision(item)
+    path = tmp_path / "decisions.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE decisions (seq INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+    for seq, item in enumerate(history):
+        body = run_checkpoint.encode(item, "A", [])
+        db.execute("INSERT INTO decisions VALUES (?, ?)",
+                   (seq, run_checkpoint.canonical(body).decode()))
+    db.commit()
+    db.close()
+
+    reopened = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    rows = reopened.execute("SELECT body FROM decisions ORDER BY seq").fetchall()
+    reopened.close()
+    restored_decisions = [run_checkpoint.decode(json.loads(body)) for (body,) in rows]
+    assert restored_decisions == history
+    restored = tracker()
+    restored.restore_from_decisions(restored_decisions)
+    assert restored.state() == live.state()
+    assert [row["status"] for row in restored.state()] == [
+        "satisfied", "final_review", "not_applicable",
+    ]
+    assert restored.progress_payload_view() == live.progress_payload_view()
+
+
+def test_stored_bytes_of_a_run_without_requirements_are_unchanged() -> None:
+    legacy = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("w1"),))
+    body = run_checkpoint.encode(legacy, "A", [])
+    decision_fields = body["c"][1]
+    task_fields = decision_fields["intents"]["t"][0]["c"][1]
+    assert "requirement_closures" not in decision_fields
+    assert "requirement_ids" not in task_fields
+    # A body written before the fields existed decodes to their defaults.
+    assert run_checkpoint.decode(body) == legacy
+    # Twin: a set field is stored and round-trips.
+    linked = decision("continue", task("w1", "U1"), closures=[closure("U1", "w0")])
+    stored = run_checkpoint.encode(linked, "A", [])
+    assert "requirement_closures" in stored["c"][1]
+    assert run_checkpoint.decode(stored) == linked
+
+
+# --------------------------------------------------------------------------- planner wiring
+
+
+def _summary(intent_id: str, round_index: int = 1,
+             stop: StopReason = StopReason.COMPLETED) -> IntentExecutionSummary:
+    return IntentExecutionSummary(
+        intent_id=intent_id, worker_run_id=f"w-{intent_id}", round_index=round_index,
+        intent="work", target="https://t.test/", stop_reason=stop, final_text="done",
+        steps=1, tool_calls=0,
+    )
+
+
+def _intent_json(intent_id: str, *requirement_ids: str) -> dict[str, Any]:
+    item = {
+        "id": intent_id, "profile_id": "general", "intent": "work", "task": "work",
+        "instructions": "do", "max_steps": 3, "max_tool_calls": 0,
+    }
+    if requirement_ids:
+        item["requirement_ids"] = list(requirement_ids)
+    return item
+
+
+def _parse(spec: ObjectiveSpec, state: ExplorationState, data: dict[str, Any]):
+    planner = Planner(ScriptedClient([]), ToolRegistry())
+    return planner.parse_decision(spec, json.dumps(data), state)
+
+
+def _req_state() -> ExplorationState:
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go",
+                            (task("a1", "U1"), task("a2", "U2")))
+    return ExplorationState(
+        run_id="r1", round_index=1, decisions=(first,),
+        summaries=(_summary("a1"), _summary("a2", stop=StopReason.MAX_STEPS)),
+    )
+
+
+def test_planner_blocks_premature_complete_and_accepts_closed_catalog() -> None:
+    spec = ObjectiveSpec("o", requirements=REQS[:2])
+    state = _req_state()
+    premature = {
+        "action": "complete", "summary": "done", "intents": [], "proposed_outcome": "achieved",
+        "requirement_closures": [
+            {"id": "U1", "status": "satisfied", "reports": ["a1"], "reason": "verified"},
+        ],
+    }
+    with pytest.raises(PlannerError, match="unmet requirements: U2"):
+        _parse(spec, state, premature)
+    # a2 stopped at max_steps: not a completed report, so it cannot close U2.
+    bad = copy.deepcopy(premature)
+    bad["requirement_closures"].append(
+        {"id": "U2", "status": "final_review", "reports": ["a2"], "reason": "r"})
+    with pytest.raises(PlannerError, match="completed intents linked to U2"):
+        _parse(spec, state, bad)
+    good = copy.deepcopy(premature)
+    good["requirement_closures"].append(
+        {"id": "U2", "status": "not_applicable", "reports": ["a1"], "reason": "r"})
+    # a1 is linked to U1 only.
+    with pytest.raises(PlannerError, match="completed intents linked to U2"):
+        _parse(spec, state, good)
+    abort = {**premature, "action": "abort", "proposed_outcome": "incomplete"}
+    parsed = _parse(spec, state, abort)
+    assert parsed.requirement_closures == (
+        {"id": "U1", "status": "satisfied", "reports": ("a1",), "reason": "verified"},
+    )
+    assert json.loads(decision_to_json(parsed))["requirement_closures"] == [
+        {"id": "U1", "status": "satisfied", "reports": ["a1"], "reason": "verified"},
+    ]
+
+
+def test_planner_requires_requirement_ids_on_intents_of_a_requirement_run() -> None:
+    spec = ObjectiveSpec("o", requirements=REQS[:2])
+    state = _req_state()
+    plain = {"action": "continue", "summary": "go", "intents": [_intent_json("b1")]}
+    with pytest.raises(PlannerError, match="needs requirement_ids"):
+        _parse(spec, state, plain)
+    linked = {"action": "continue", "summary": "go", "intents": [_intent_json("b1", "U2")]}
+    assert _parse(spec, state, linked).intents[0].requirement_ids == ("U2",)
+
+
+def test_blocked_latest_round_work_holds_its_requirement_open() -> None:
+    spec = ObjectiveSpec("o", requirements=REQS[:1])
+    first = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("a1", "U1"), task("a3", "U1")))
+    data = {
+        "action": "abort", "summary": "stop", "intents": [], "proposed_outcome": "incomplete",
+        "requirement_closures": [
+            {"id": "U1", "status": "satisfied", "reports": ["a1"], "reason": "r"},
+        ],
+    }
+    blocked = ExplorationState(
+        run_id="r1", round_index=1, decisions=(first,), summaries=(_summary("a1"),),
+        incomplete_work=(IncompleteWork("a3", 1, "tool_errors"),),
+    )
+    with pytest.raises(PlannerError, match="U1 has blocked linked work"):
+        _parse(spec, blocked, data)
+    # Twin: the same blocked work from an earlier round no longer holds U1 open.
+    later = ExplorationState(
+        run_id="r1", round_index=2, decisions=(first,), summaries=(_summary("a1"),),
+        incomplete_work=(IncompleteWork("a3", 1, "tool_errors"),),
+    )
+    assert _parse(spec, later, data).requirement_closures[0]["id"] == "U1"
+
+
+def test_legacy_schema_and_wire_are_unchanged_without_requirements() -> None:
+    registry = _registry()
+    plain = decision_schema(registry, LoopLimits(), None)
+    assert decision_schema(registry, LoopLimits(), None, requirements=False) == plain
+    assert "requirement_closures" not in plain["properties"]
+    assert "requirement_ids" not in plain["properties"]["intents"]["items"]["properties"]
+    active = decision_schema(registry, LoopLimits(), None, requirements=True)
+    assert active["properties"]["requirement_closures"]["items"]["properties"]["status"] == {
+        "enum": ["satisfied", "final_review", "not_applicable"]
+    }
+    legacy = PlannerDecision(1, PlannerAction.CONTINUE, "go", (task("w1"),))
+    wire = json.loads(decision_to_json(legacy))
+    assert "requirement_closures" not in wire and "requirement_ids" not in wire["intents"][0]
+
+
+def _legacy_messages(spec: ObjectiveSpec, state: ExplorationState):
+    return build_decision_messages(
+        spec, state, _registry(), LoopLimits(), 2, compute_budgets(spec, state, None, None, None),
+    )
+
+
+def test_legacy_payload_places_catalog_in_prefix_and_progress_last() -> None:
+    state = _req_state()
+    plain = _legacy_messages(ObjectiveSpec("o"), state)
+    declared = _legacy_messages(ObjectiveSpec("o", requirements=REQS[:2]), state)
+    plain_payload = json.loads(plain[1].content)
+    payload = json.loads(declared[1].content)
+    assert "requirements" not in plain_payload and "requirement_progress" not in plain_payload
+    keys = list(payload)
+    assert keys.index("requirements") < keys.index("prior_summaries")
+    assert keys[-1] == "requirement_progress"
+    assert payload["requirements"] == [{"id": "U1", "text": REQS[0]},
+                                       {"id": "U2", "text": REQS[1]}]
+    assert payload["requirement_progress"] == {
+        "U1": {"status": "open", "closure": None}, "U2": {"status": "open", "closure": None},
+    }
+    # Removing the two keys gives back the run without requirements, byte for byte.
+    stripped = {k: v for k, v in payload.items()
+                if k not in ("requirements", "requirement_progress")}
+    assert json.dumps(stripped, ensure_ascii=False) == plain[1].content
+
+
+# --------------------------------------------------------------------------- lineage payload
+
+
+def _lineage_build(builder, **kwargs):
+    records = tuple(fx.synthetic_record(r, 0) for r in (1, 2))
+    round_input, handoff, *_ = fx.issue(records, for_round=3)
+    legacy = {"objective": "o", "scope": {}, "prior_summaries": [], "executed_intent_ids": [],
+              "round_index": 3, "remaining_budgets": {}, "xss_guidance": "g"}
+    return builder.decide_payload(
+        legacy, round_input, handoff, expected_run_id=fx.RUN_ID, round_index=3,
+        expected_policy_id=POLICY_1.policy_id, open_required_work={}, **kwargs,
+    )
+
+
+def test_lineage_builder_parity_without_an_active_tracker() -> None:
+    builder = LineagePayloadBuilder("@intent_lineage_guidance")
+    base = json.dumps(_lineage_build(builder), ensure_ascii=False)
+    for argument in (None, NoopRequirementTracker(), CatalogRequirementTracker()):
+        out = _lineage_build(builder, requirement_tracker=argument)
+        assert json.dumps(out, ensure_ascii=False) == base
+
+
+def test_lineage_builder_places_static_catalog_before_guidance_and_progress_last() -> None:
+    builder = LineagePayloadBuilder("@intent_lineage_guidance")
+    base = _lineage_build(builder)
+    t = tracker()
+    out = _lineage_build(builder, requirement_tracker=t)
+    keys = list(out)
+    assert keys[keys.index("requirements") + 1] == "xss_guidance"  # hoisted guidance
+    assert keys.index("requirements") < keys.index("intent_lineage_guidance")
+    assert keys[-1] == "requirement_progress"
+    assert out["requirements"] == t.static_payload_view()
+    assert {k: v for k, v in out.items()
+            if k not in ("requirements", "requirement_progress")} == base
+    assert list(base) == [k for k in keys if k not in ("requirements", "requirement_progress")]
+
+
+# --------------------------------------------------------------------------- experiment-1
+
+
+def test_experiment_requirements_are_optional_validated_and_round_trip(tmp_path) -> None:
+    plain = load_experiment(write(tmp_path, BASE, "plain.json"))
+    assert plain.requirements == () and "requirements" not in plain.to_dict()
+    declared = load_experiment(
+        write(tmp_path, {**BASE, "requirements": [" Test login ", "Check BOLA"]}, "req.json")
+    )
+    assert declared.requirements == ("Test login", "Check BOLA")
+    assert declared.to_dict()["requirements"] == ["Test login", "Check BOLA"]
+    # The parity: with requirements removed, the export is the plain run's export.
+    exported = declared.to_dict()
+    exported.pop("requirements")
+    assert exported == plain.to_dict()
+    for bad in (["a", "a"], [""], "abc", [1]):
+        with pytest.raises(ExperimentError, match=r"\$\.requirements"):
+            load_experiment(write(tmp_path, {**BASE, "requirements": bad}, "bad.json"))
+
+
+# --------------------------------------------------------------------------- protocols
+
+
+def test_trackers_and_bundle_satisfy_the_protocol_seams() -> None:
+    assert isinstance(NoopRequirementTracker(), RequirementTracker)
+    assert isinstance(tracker(), RequirementTracker)
+    assert not isinstance(object(), RequirementTracker)
+    builder = LineagePayloadBuilder("@g")
+    assert isinstance(builder, PayloadBuilder)
+
+    class Projector:
+        def project(self, payload, *, current_round, pinned_ids=(), minimal=False,
+                    threshold_bytes=None, system_bytes=0):
+            return dict(payload)
+
+        def recall(self, projected_payload, full_payload, round_index, *, budget_bytes=None,
+                   system_bytes=0):
+            return dict(projected_payload)
+
+    assert isinstance(Projector(), LedgerProjector)
+    ops = fx.FakeLineageOps() if hasattr(fx, "FakeLineageOps") else None
+    bundle = LineageBundle(ops=ops, payload_builder=builder)  # type: ignore[arg-type]
+    assert bundle.projector is None and bundle.requirements is None
+    full = LineageBundle(ops=ops, payload_builder=builder,  # type: ignore[arg-type]
+                         projector=Projector(), requirements=tracker())
+    assert isinstance(full.requirements, RequirementTracker)
+    with pytest.raises(AttributeError):
+        full.requirements = None  # type: ignore[misc]
+    if ops is not None:
+        assert isinstance(ops, LineageOps)

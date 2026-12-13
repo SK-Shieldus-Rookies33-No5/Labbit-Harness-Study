@@ -19,6 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
+from base_harness.requirements import RequirementError, normalize_requirement_texts
 from base_harness.settlement import (
     COVERAGE_PRODUCER,
     XSS_EXECUTION_ARTIFACT,
@@ -1404,6 +1405,9 @@ class ObjectiveSpec:
     required_work: Mapping[str, tuple[str, ...]] = dc_field(default_factory=dict)
     criteria: Criteria = dc_field(default_factory=Criteria)
     document_hashes: Mapping[str, str] = dc_field(default_factory=dict)
+    # Run requirements issued as `U1..Un` (base_harness.requirements): unique, non-blank texts,
+    # stored stripped. Empty (the default) keeps every payload and serialization unchanged.
+    requirements: tuple[str, ...] = dc_field(default=(), metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -1449,6 +1453,11 @@ class ObjectiveSpec:
         ):
             raise ValueError("document_hashes must map document IDs to SHA-256 digests")
         object.__setattr__(self, "document_hashes", freeze_mapping(self.document_hashes))
+        try:
+            requirements = normalize_requirement_texts(self.requirements)
+        except RequirementError as exc:
+            raise ValueError(str(exc)) from None
+        object.__setattr__(self, "requirements", requirements)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1479,6 +1488,10 @@ class IntentTask:
     # check again under a changed precondition. The intent ID itself is always new. Host
     # validated (base_harness.retry_requests); omitted from serialized output at its default.
     retry_of: str | None = dc_field(default=None, metadata={"omit_default": True})
+    # Open run requirements (`U<n>`, base_harness.requirements) this intent works toward;
+    # required on a planner intent only when the run declares requirements. Omitted from
+    # serialized output at its default.
+    requirement_ids: tuple[str, ...] = dc_field(default=(), metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         # A frozen task must not change through a caller-owned list. Mutable sequences are
@@ -1509,6 +1522,12 @@ class PlannerDecision:
     permission_requests: tuple[dict[str, Any], ...] = ()
     permission_intents: Mapping[int, tuple[str, ...]] = dc_field(default_factory=dict)
     proposed_outcome: str | None = None
+    # Validated closures of run requirements (`{"id", "status", "reports", "reason"}`,
+    # base_harness.requirements); the requirement state is derived from these alone. Omitted
+    # from serialized output at its default.
+    requirement_closures: tuple[dict[str, Any], ...] = dc_field(
+        default=(), metadata={"omit_default": True}
+    )
 
 
 @dataclass(frozen=True, slots=True)

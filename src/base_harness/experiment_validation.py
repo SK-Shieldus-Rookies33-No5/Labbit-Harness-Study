@@ -53,6 +53,7 @@ from base_harness.policy.write_policy import (
     parse_write_policy,
 )
 from base_harness.redaction import is_sensitive_name
+from base_harness.requirements import RequirementError, normalize_requirement_texts
 from base_harness.scan_selection import (
     SCAN_PROFILE_IDS,
     validate_scan_profiles,
@@ -276,6 +277,7 @@ def _validate_experiment(
             "xss_browser",
             "write_policy",
             "passive_http_verify",
+            "requirements",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -284,6 +286,12 @@ def _validate_experiment(
         )
     name = r.string(top["name"], "$.name", max_len=64, pattern=_NAME_RE)
     objective = r.string(top["objective"], "$.objective")
+    requirements: tuple[str, ...] = ()
+    if "requirements" in top:
+        try:
+            requirements = normalize_requirement_texts(top["requirements"])
+        except RequirementError as exc:
+            raise r.fail("$.requirements", str(exc)) from None
     if "scan_profiles" in top:
         # Legacy name written by earlier scan-launch jobs: the same list, read as worker_profiles.
         if "worker_profiles" in top:
@@ -633,6 +641,7 @@ def _validate_experiment(
         write_policy=write_policy,
         passive_http_verify=passive_http_verify,
         auth_token_tamper=auth_token_tamper,
+        requirements=requirements,
     )
 
 

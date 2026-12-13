@@ -1807,6 +1807,7 @@ class UiJobService:
                     ),
                 },
                 criteria=cfg.criteria,
+                requirements=cfg.requirements,
             )
 
             record = effective_config(cfg, out_dir=self._out_dir)
