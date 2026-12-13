@@ -261,7 +261,7 @@ def test_intents_must_name_known_open_requirements() -> None:
     # Closing U2 in the same decision closes it for that decision's intents too.
     same = decision("continue", task("e", "U2"), closures=[closure("U2", "i2")])
     errors = t.validate_decision(same, completed_intent_ids={"i2": ("U2",)})
-    assert errors == ["intent e names closed requirements: U2"]
+    assert errors == ["intents[0] names closed requirements: U2"]
     # Twin: an intent on the still-open U2 is accepted.
     assert t.validate_decision(decision("continue", task("f", "U2", "U3")),
                                completed_intent_ids={}) == []
@@ -564,3 +564,180 @@ def test_trackers_and_bundle_satisfy_the_protocol_seams() -> None:
         full.requirements = None  # type: ignore[misc]
     if ops is not None:
         assert isinstance(ops, LineageOps)
+
+
+# --------------------------------------------------------------------------- review fixes (P1)
+# Codex review of 59ccdb6..7528ad8: (1) engine completion backstop, (2) disclosure hygiene,
+# (3) UI save keeps the catalog, (4) catalog size fits the UI recovery record.
+
+
+def _engine(decisions, spec):
+    from test_time_budgets import FakePlanner, FakeWorker
+
+    from base_harness.engine import ExplorationEngine
+
+    return ExplorationEngine(FakePlanner(list(decisions)), FakeWorker()).run(spec)
+
+
+def test_engine_refuses_complete_with_open_requirements_from_any_planner() -> None:
+    from base_harness.types import EngineStopReason, RunLifecycleStatus
+
+    spec = ObjectiveSpec("offline", requirements=REQS[:2])
+    first = PlannerDecision(0, PlannerAction.CONTINUE, "go", (task("w1", "U1", "U2"),))
+    # A planner that never validates (FakePlanner) closes U1 only and declares complete.
+    premature = decision("complete", closures=[closure("U1", "w1")], round_index=2)
+    result = _engine([first, premature], spec)
+    assert result.status is RunLifecycleStatus.FAILED
+    assert result.stop_reason is EngineStopReason.PLANNER_ERROR
+    assert "unmet requirements: U2" in result.error
+    # Twin: the same run closing both requirements completes.
+    full = decision("complete", round_index=2, closures=[
+        closure("U1", "w1"), closure("U2", "w1", status="not_applicable"),
+    ])
+    done = _engine([first, full], spec)
+    assert done.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    # Without requirements the engine gate is inert.
+    plain = _engine([PlannerDecision(0, PlannerAction.CONTINUE, "go", (task("w1"),)),
+                     decision("complete", round_index=2)], ObjectiveSpec("offline"))
+    assert plain.stop_reason is EngineStopReason.PLANNER_COMPLETED
+
+
+def test_engine_refuses_complete_citing_an_unlinked_report() -> None:
+    from base_harness.types import EngineStopReason
+
+    spec = ObjectiveSpec("offline", requirements=REQS[:1])
+    first = PlannerDecision(0, PlannerAction.CONTINUE, "go", (task("w1", "U1"),))
+    forged = decision("complete", closures=[closure("U1", "never-ran")], round_index=2)
+    result = _engine([first, forged], spec)
+    assert result.stop_reason is EngineStopReason.PLANNER_ERROR
+    assert "never-ran" not in result.error  # model text is not echoed
+
+
+def test_validation_errors_never_echo_model_supplied_ids() -> None:
+    secret_intent, secret_report = "sk-live-intent-ID", "AKIA-report-ID"
+    t = tracker()
+    d = decision("continue", task(secret_intent), task(secret_intent + "2", "U9"),
+                 closures=[closure("U1", secret_report)])
+    errors = t.validate_decision(d, completed_intent_ids={})
+    text = "\n".join(errors)
+    assert errors and secret_intent not in text and secret_report not in text
+    assert "intents[0] needs requirement_ids" in text and "reports[0]" in text
+
+
+def test_progress_view_omits_the_closure_reason() -> None:
+    t = tracker()
+    t.apply_decision(decision("abort", closures=[closure("U1", "i1", reason="token=SECRET")]))
+    assert t.progress_payload_view()["U1"] == {
+        "status": "satisfied", "closure": {"reports": ["i1"]},
+    }
+    assert "SECRET" not in json.dumps(t.progress_payload_view())
+    assert t.state()[0]["closure"]["reason"] == "token=SECRET"  # kept, out of prompts
+
+
+def test_lineage_progress_drops_excluded_report_ids() -> None:
+    builder = LineagePayloadBuilder("@intent_lineage_guidance")
+    t = tracker()
+    t.apply_decision(decision("abort", closures=[closure("U1", "leak-RUNSECRET", "visible-1")]))
+    host = fx.FakeLineageHost()
+    host.add_secret("RUNSECRET")  # an ID fingerprinted as a run secret after it was accepted
+    records = tuple(fx.synthetic_record(r, 0) for r in (1, 2))
+    round_input, handoff, *_ = fx.issue(records, for_round=3, host=host)
+    assert round_input.exclusion.excluded_identifier("leak-RUNSECRET")
+    legacy = {"objective": "o", "scope": {}, "prior_summaries": [], "executed_intent_ids": [],
+              "round_index": 3, "remaining_budgets": {}}
+    out = builder.decide_payload(
+        legacy, round_input, handoff, expected_run_id=fx.RUN_ID, round_index=3,
+        expected_policy_id=POLICY_1.policy_id, open_required_work={}, requirement_tracker=t,
+    )
+    assert out["requirement_progress"]["U1"] == {
+        "status": "satisfied", "closure": {"reports": ["visible-1"]},
+    }
+    assert "RUNSECRET" not in json.dumps(out)
+
+
+def test_lineage_progress_filters_with_the_exclusion_state() -> None:
+    """Direct check of the filter against a stub exclusion and a tombstoned record."""
+    from types import SimpleNamespace
+
+    from base_harness.planner.lineage_payload import _visible_progress
+
+    round_input = SimpleNamespace(
+        exclusion=SimpleNamespace(excluded_identifier=lambda value: value == "fingerprinted"),
+        snapshot=SimpleNamespace(records=(SimpleNamespace(intent_id="tomb", redacted=True),
+                                          SimpleNamespace(intent_id="kept", redacted=False))),
+    )
+    progress = {"U1": {"status": "satisfied",
+                       "closure": {"reports": ["fingerprinted", "tomb", "kept"], "reason": "x"}},
+                "U2": {"status": "open", "closure": None}}
+    assert _visible_progress(progress, round_input) == {  # type: ignore[arg-type]
+        "U1": {"status": "satisfied", "closure": {"reports": ["kept"]}},
+        "U2": {"status": "open", "closure": None},
+    }
+
+
+def test_catalog_total_size_is_bounded() -> None:
+    from base_harness.requirements import MAX_REQUIREMENTS_TOTAL_BYTES
+
+    assert MAX_REQUIREMENTS_TOTAL_BYTES == 64 * 1024
+    # 9 entries of 8000 chars: each entry is in bounds, the catalog is not.
+    with pytest.raises(RequirementError, match="bytes"):
+        CatalogRequirementTracker([f"{i}" + "x" * 7999 for i in range(9)])
+    # Control characters are measured as their JSON escapes (6 bytes each).
+    with pytest.raises(RequirementError, match="bytes"):
+        CatalogRequirementTracker([f"{i}a" + "\x01" * 1500 for i in range(10)])
+    # Twin: a catalog just under the bound is accepted.
+    assert len(CatalogRequirementTracker([f"{i}" + "x" * 7999 for i in range(8)]).catalog()) == 8
+
+
+def test_experiment_rejects_an_oversized_catalog(tmp_path) -> None:
+    big = [f"{i}" + "가" * 2999 for i in range(8)]  # 3 UTF-8 bytes per char: ~72 KiB
+    with pytest.raises(ExperimentError, match=r"\$\.requirements"):
+        load_experiment(write(tmp_path, {**BASE, "requirements": big}, "big.json"))
+
+
+def test_ui_unrelated_save_keeps_the_stored_catalog(tmp_path) -> None:
+    from tests.test_ui_job_edit_guards import (
+        _get,
+        _output_fixture,
+        _put,
+        _server,
+        _sheet_edit,
+        _stored,
+    )
+
+    path = _output_fixture(tmp_path, "j", None, requirements=list(REQS))
+    with _server(tmp_path) as (_svc, srv):
+        status, out = _put(srv, "j", _sheet_edit(tmp_path, _get(srv, "j")))
+        assert status == 200, out
+    stored = _stored(tmp_path, "j")
+    assert stored["objective"].endswith("Edited.")
+    assert stored["requirements"] == list(REQS)
+    assert load_experiment(path).requirements == REQS
+
+
+def test_ui_start_and_recovery_rebuild_a_maximal_catalog(tmp_path, monkeypatch) -> None:
+    from tests.test_ui_existing_jobs import _http_json
+    from tests.test_ui_job_edit_guards import _output_fixture
+    from tests.test_ui_jobs_verification_config import OWNER, _recording_service
+
+    # Near the bound with 3-byte characters (the largest accepted catalog shape).
+    catalog = [f"{i}" + "가" * 2600 for i in range(8)]
+    _output_fixture(tmp_path, "j", None, requirements=catalog)
+    service, _built = _recording_service(tmp_path, monkeypatch)
+    try:
+        from base_harness.ui_jobs import UiJobServer
+
+        with UiJobServer(service, port=0) as server:
+            status, out = _http_json(
+                f"{server.url}/jobs/j/start", method="POST",
+                body={"start_request_id": "req-iter49-req-0001"},
+            )
+            assert status == 201, out
+            (run_dir,) = (tmp_path / "runs").glob("j-*")
+            record = service._authorize_run(OWNER, run_dir.name)
+            prepared, binding = service._rebuild_for_recovery(OWNER, record, review=False)
+            assert binding is None and prepared is not None
+            assert prepared.spec.requirements == tuple(catalog)
+            service._close_unregistered_harness(prepared.harness)
+    finally:
+        service.close()

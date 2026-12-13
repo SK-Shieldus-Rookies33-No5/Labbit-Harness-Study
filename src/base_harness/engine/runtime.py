@@ -133,6 +133,7 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.redaction import mask_known_secrets, sanitize_output_text
+from base_harness.requirements import RequirementError, report_links, requirement_tracker
 from base_harness.retry_requests import (
     SWEEP_END_COMPLETED,
     SWEEP_END_REFUSED,
@@ -1387,6 +1388,18 @@ class ExplorationEngine:
                         )
                         notify_state()
                         continue
+                requirement_errors = _requirement_gate_errors(objective_spec, acc, decision)
+                if requirement_errors:
+                    # Iter49 backstop: whatever planner produced it, a COMPLETE with an open or
+                    # invalidly closed run requirement never completes the run. It is not
+                    # recorded, so the closure history stays replayable.
+                    end_sweep(SWEEP_END_STOPPED, round_index)
+                    state.final_status = RunLifecycleStatus.FAILED
+                    state.final_reason = EngineStopReason.PLANNER_ERROR
+                    state.final_error = (
+                        "planner completion refused: " + "; ".join(requirement_errors)
+                    )
+                    break
                 acc.record_decision(decision)
                 end_sweep(SWEEP_END_COMPLETED, round_index)
                 state.final_status = RunLifecycleStatus.COMPLETED
@@ -1394,6 +1407,10 @@ class ExplorationEngine:
                 state.planner_terminal_outcome = decision.proposed_outcome
                 break
             if decision.action is PlannerAction.ABORT:
+                if _requirement_gate_errors(objective_spec, acc, decision):
+                    # Iter49: an abort still stops the run, but closures that do not validate
+                    # are not recorded (the closure history must replay).
+                    decision = replace(decision, requirement_closures=())
                 acc.record_decision(decision)
                 state.final_status = RunLifecycleStatus.FAILED
                 state.final_reason = EngineStopReason.PLANNER_ABORTED
@@ -3691,6 +3708,27 @@ def _selected_bola_assessment_active(
         (selected is not None and "bola_idor" in decode_scan_profiles(selected))
         or "bola" in declared_planner_guidance(spec.metadata)
         or bola_assessment_active(state)
+    )
+
+
+def _requirement_gate_errors(spec: ObjectiveSpec, acc: Any, decision: PlannerDecision) -> list[str]:
+    """Iter49 engine backstop for run requirements: the closures of a terminal `decision` and,
+    for COMPLETE, that no `U<n>` stays open. Independent of the planner that produced it; intent
+    links are the planner's contract and are not checked here. Empty without requirements."""
+    if not spec.requirements:
+        return []
+    tracker = requirement_tracker(spec.requirements)
+    try:
+        tracker.restore_from_decisions(acc.decisions)
+    except RequirementError:
+        return ["the recorded requirement closures do not replay"]
+    state = acc.build_state()
+    completed, blocked = report_links(
+        acc.decisions, acc.summaries, acc.incomplete_work, state.round_index,
+    )
+    return tracker.validate_decision(
+        decision, completed_intent_ids=completed, blocked_intent_ids=blocked,
+        check_intents=False,
     )
 
 

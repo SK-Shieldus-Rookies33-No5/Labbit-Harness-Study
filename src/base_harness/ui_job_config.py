@@ -789,6 +789,9 @@ def _save_job_locked(
         "frontier_coverage_gate",
         "passive_http_verify",
         "write_policy",
+        # Iter49: the run requirement catalog is file-only (not in allowed_top); an unrelated
+        # save keeps it.
+        "requirements",
     ):
         if not create_only and key in stored:
             doc[key] = copy.deepcopy(stored[key])

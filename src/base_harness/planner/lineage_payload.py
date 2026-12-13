@@ -1028,8 +1028,35 @@ REQUIREMENTS_KEY = "requirements"
 REQUIREMENT_PROGRESS_KEY = "requirement_progress"
 
 
+def _visible_progress(
+    progress: Mapping[str, Mapping[str, Any]], round_input: LineageRoundInput,
+) -> dict[str, dict[str, Any]]:
+    """`requirement_progress` without a closure report ID the current exclusion state excludes
+    or whose record is a tombstone (the `_scrub_prior_decisions` rule), and without any closure
+    field but `reports` (a closure reason is unscreened planner text)."""
+    exclusion = round_input.exclusion
+    tombstoned = frozenset(
+        record.intent_id for record in round_input.snapshot.records if record.redacted
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for rid, row in progress.items():
+        closure = row.get("closure")
+        out[rid] = {
+            "status": row.get("status"),
+            "closure": None if not isinstance(closure, Mapping) else {
+                "reports": [
+                    item for item in closure.get("reports", ())
+                    if type(item) is str and item not in tombstoned
+                    and not exclusion.excluded_identifier(item)
+                ],
+            },
+        }
+    return out
+
+
 def _with_requirements(
     payload: dict[str, Any], tracker: RequirementTracker | None,
+    round_input: LineageRoundInput,
 ) -> dict[str, Any]:
     """Iter49: place an active tracker's views; return `payload` itself otherwise.
 
@@ -1049,7 +1076,9 @@ def _with_requirements(
         if key == anchor:
             out[REQUIREMENTS_KEY] = tracker.static_payload_view()
         out[key] = value
-    out[REQUIREMENT_PROGRESS_KEY] = tracker.progress_payload_view()
+    out[REQUIREMENT_PROGRESS_KEY] = _visible_progress(
+        tracker.progress_payload_view(), round_input,
+    )
     return out
 
 
@@ -1093,10 +1122,10 @@ class LineagePayloadBuilder:
         if not decide:
             # The one-shot finalize synthesis gains nothing from a stable prefix and reads the
             # full findings; only the guidance hoist of the splice applies to it.
-            return _with_requirements(payload, requirement_tracker)
+            return _with_requirements(payload, requirement_tracker, verified)
         payload = _fold_prior_decisions(payload)
         return _with_requirements(
-            _fold_findings(payload, legacy_payload, verified), requirement_tracker,
+            _fold_findings(payload, legacy_payload, verified), requirement_tracker, verified,
         )
 
     def decide_payload(

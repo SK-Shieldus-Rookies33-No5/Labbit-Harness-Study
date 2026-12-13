@@ -86,6 +86,7 @@ from base_harness.requirements import (
     MAX_CLOSURE_REASON_CHARS,
     MAX_REQUIREMENTS,
     REQUIREMENT_ID_PATTERN,
+    report_links,
     requirement_tracker,
 )
 from base_harness.retry_requests import (
@@ -780,33 +781,11 @@ def _requirements_schema_argument(spec: ObjectiveSpec) -> dict[str, Any]:
 def requirement_report_links(
     state: ExplorationState,
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
-    """(completed, blocked) intent IDs of the run, each mapped to its linked requirement IDs.
-
-    Completed: a worker report that ended `completed` without a worker error and without
-    blocking incomplete work. Blocked: an intent of the latest round with blocking incomplete
-    work (tool errors, budget, cancellation, ...); the planner must answer that work before
-    it closes the requirement. Earlier blocked work no longer holds a requirement open."""
-    links = {
-        intent.id: intent.requirement_ids
-        for decision in state.decisions for intent in decision.intents
-        if intent.requirement_ids
-    }
-    incomplete = frozenset(_blocking_incomplete(state))
-    completed = {
-        summary.intent_id: links[summary.intent_id]
-        for summary in state.summaries
-        if summary.intent_id in links
-        and summary.stop_reason is StopReason.COMPLETED
-        and not summary.error
-        and summary.intent_id not in incomplete
-    }
-    blocked = {
-        work.intent_id: links[work.intent_id]
-        for work in state.incomplete_work
-        if work.intent_id in links and work.intent_id in incomplete
-        and work.round_index == state.round_index
-    }
-    return completed, blocked
+    """(completed, blocked) intent IDs of the run with their linked requirement IDs
+    (`requirements.report_links`, shared with the engine's completion backstop)."""
+    return report_links(
+        state.decisions, state.summaries, state.incomplete_work, state.round_index,
+    )
 
 
 def _ledger_pins(spec: ObjectiveSpec, state: ExplorationState) -> frozenset[str]:

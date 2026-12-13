@@ -572,6 +572,7 @@ class RequirementTracker(Protocol):
         self, decision: PlannerDecision, *,
         completed_intent_ids: Mapping[str, tuple[str, ...]],
         blocked_intent_ids: Mapping[str, tuple[str, ...]] = ...,
+        check_intents: bool = True,
     ) -> list[str]: ...
 
     def apply_decision(self, decision: PlannerDecision) -> None: ...

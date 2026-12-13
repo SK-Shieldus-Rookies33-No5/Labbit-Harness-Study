@@ -20,6 +20,7 @@ its requirement texts through it).
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -31,6 +32,9 @@ if TYPE_CHECKING:
 MAX_REQUIREMENTS = 256
 MAX_REQUIREMENT_CHARS = 8000
 MAX_CLOSURE_REASON_CHARS = 600
+# Total UTF-8 bytes of one catalog as a JSON list. The effective config of a UI job (which
+# holds the catalog) must stay well inside the 256 KiB record limit of `ui_jobs` recovery.
+MAX_REQUIREMENTS_TOTAL_BYTES = 64 * 1024
 CLOSURE_STATUSES: tuple[str, ...] = ("satisfied", "final_review", "not_applicable")
 OPEN_STATUS = "open"
 # Wire keys of one `requirement_closures` item; exactly these, no more.
@@ -68,6 +72,13 @@ def normalize_requirement_texts(requirements: Any) -> tuple[str, ...]:
         texts.append(text)
     if len(set(texts)) != len(texts):
         raise RequirementError("requirements must be unique")
+    # Measured as the JSON list the effective record writes (escapes included), so control
+    # characters cannot inflate an accepted catalog past the bound.
+    encoded = json.dumps(texts, ensure_ascii=False).encode("utf-8")
+    if len(encoded) > MAX_REQUIREMENTS_TOTAL_BYTES:
+        raise RequirementError(
+            f"requirements exceed {MAX_REQUIREMENTS_TOTAL_BYTES} bytes as UTF-8 JSON in total"
+        )
     return tuple(texts)
 
 
@@ -123,6 +134,7 @@ class NoopRequirementTracker:
         self, decision: PlannerDecision, *,
         completed_intent_ids: Mapping[str, tuple[str, ...]],
         blocked_intent_ids: Mapping[str, tuple[str, ...]] = _EMPTY,
+        check_intents: bool = True,
     ) -> list[str]:
         return []
 
@@ -238,11 +250,12 @@ class CatalogRequirementTracker:
             elif len(set(reports)) != len(reports):
                 problems.append("reports repeat an intent")
             else:
-                unlinked = [r for r in reports if rid not in completed.get(r, ())]
+                # Positions only: a report ID is model text and is never echoed back.
+                unlinked = [n for n, r in enumerate(reports) if rid not in completed.get(r, ())]
                 if unlinked:
                     problems.append(
                         f"reports must be completed intents linked to {rid}: "
-                        + ", ".join(unlinked)
+                        + ", ".join(f"reports[{n}]" for n in unlinked)
                     )
             if problems:
                 errors.append(f"{where}: " + "; ".join(problems))
@@ -254,13 +267,18 @@ class CatalogRequirementTracker:
         self, decision: PlannerDecision, *,
         completed_intent_ids: Mapping[str, tuple[str, ...]],
         blocked_intent_ids: Mapping[str, tuple[str, ...]] = _EMPTY,
+        check_intents: bool = True,
     ) -> list[str]:
         """Every requirement violation of `decision` against the current state.
 
         `completed_intent_ids` maps each completed worker report (intent ID) to the requirement
         IDs its intent was linked to; `blocked_intent_ids` does the same for intents whose work
         is blocked. Only a completed report linked to a requirement may close it, and a
-        requirement with blocked linked work stays open.
+        requirement with blocked linked work stays open. `check_intents=False` (the engine
+        backstop) checks closures and the complete gate only, not intent links.
+
+        Error texts never echo model-supplied IDs: intents and reports are named by position,
+        requirements only by catalog `U<n>` IDs.
         """
         closures = getattr(decision, "requirement_closures", ())
         intents = decision.intents
@@ -278,26 +296,26 @@ class CatalogRequirementTracker:
         )
         remaining = open_ids - closed
         action = _action(decision)
-        if action == _CONTINUE:
-            for item in intents:
+        if action == _CONTINUE and check_intents:
+            # Intents are named by position: an intent ID is model text and is never echoed.
+            for position, item in enumerate(intents):
+                where = f"intents[{position}]"
                 ids = getattr(item, "requirement_ids", ())
                 if not ids:
-                    errors.append(
-                        f"intent {item.id} needs requirement_ids naming open requirements"
-                    )
+                    errors.append(f"{where} needs requirement_ids naming open requirements")
                     continue
                 if len(set(ids)) != len(ids):
-                    errors.append(f"intent {item.id} repeats a requirement ID")
+                    errors.append(f"{where} repeats a requirement ID")
                 unknown = [rid for rid in ids if rid not in known]
                 if unknown:
-                    errors.append(f"intent {item.id} names unknown requirements")
+                    errors.append(f"{where} names unknown requirements")
                 shut = sorted(
                     (rid for rid in set(ids) if rid in known and rid not in remaining),
                     key=_id_order,
                 )
                 if shut:
                     errors.append(
-                        f"intent {item.id} names closed requirements: {', '.join(shut)}"
+                        f"{where} names closed requirements: {', '.join(shut)}"
                     )
         elif action == _COMPLETE and remaining:
             errors.append("unmet requirements: " + ", ".join(sorted(remaining, key=_id_order)))
@@ -334,15 +352,56 @@ class CatalogRequirementTracker:
         return [{"id": item.id, "text": item.text} for item in self._catalog]
 
     def progress_payload_view(self) -> dict[str, dict[str, Any]]:
-        """The per-round status of every requirement (prompt suffix)."""
+        """The per-round status of every requirement (prompt suffix).
+
+        A closure shows its status and report IDs only: the closure reason is unscreened
+        planner text and stays in `state()`, out of every prompt."""
         return {
-            row["id"]: {"status": row["status"], "closure": row["closure"]}
-            for row in self.state()
+            item.id: {
+                "status": OPEN_STATUS if item.id not in self._closures
+                else self._closures[item.id].status,
+                "closure": None if item.id not in self._closures
+                else {"reports": list(self._closures[item.id].reports)},
+            }
+            for item in self._catalog
         }
 
 
 def _id_order(rid: str) -> tuple[int, str]:
     return (int(rid[1:]) if rid[1:].isdigit() else 0, rid)
+
+
+def report_links(
+    decisions: Sequence[Any], summaries: Sequence[Any], incomplete_work: Sequence[Any],
+    round_index: int,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """(completed, blocked) intent IDs of a run, each mapped to its linked requirement IDs.
+
+    Completed: a worker report that ended `completed` without a worker error and without
+    blocking incomplete work (every reason but the settlement-time `required_work_unfinished`).
+    Blocked: an intent of the latest round (`round_index`) with such blocking work; earlier
+    blocked work no longer holds a requirement open. The planner and the engine both use this.
+    """
+    links = {
+        intent.id: tuple(intent.requirement_ids)
+        for decision in decisions for intent in decision.intents
+        if getattr(intent, "requirement_ids", ())
+    }
+    blocking = [w for w in incomplete_work if w.reason != "required_work_unfinished"]
+    incomplete = frozenset(w.intent_id for w in blocking)
+    completed = {
+        s.intent_id: links[s.intent_id]
+        for s in summaries
+        if s.intent_id in links
+        and str(getattr(s.stop_reason, "value", s.stop_reason)) == "completed"
+        and not s.error and s.intent_id not in incomplete
+    }
+    blocked = {
+        w.intent_id: links[w.intent_id]
+        for w in blocking
+        if w.intent_id in links and w.round_index == round_index
+    }
+    return completed, blocked
 
 
 def requirement_tracker(
