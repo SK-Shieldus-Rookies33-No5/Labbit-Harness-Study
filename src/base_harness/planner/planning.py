@@ -30,7 +30,7 @@ from base_harness.context_compaction import (
 )
 from base_harness.coverage import planner_ledger
 from base_harness.deadline import DeadlineExceeded
-from base_harness.discovery_release import planner_release_stamp
+from base_harness.discovery_release import planner_needles, planner_release_stamp
 from base_harness.errors import (
     ModelError,
     PlannerError,
@@ -1545,6 +1545,9 @@ class Planner:
             # Iter43 rule R: a withdrawal or a newly matching decision summary makes the
             # round a snapshot, so no earlier message carries the withheld text.
             release_stamp=planner_release_stamp(normalized_state),
+            # BUG-29: only with the same rule D needles is a round continued; replayed
+            # model text that rule D matches is withheld instead of forcing a snapshot.
+            needles=planner_needles(normalized_state),
         )
         context_recovery = PlannerContextRecovery(
             prompt_cache_key=turn.prompt_cache_key,

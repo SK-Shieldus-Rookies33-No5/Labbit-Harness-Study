@@ -214,6 +214,16 @@ def planner_release_stamp(state: ExplorationState) -> tuple[int, frozenset[int]]
     return withdrawals, scrubbed_rounds(state)
 
 
+def planner_needles(state: ExplorationState) -> frozenset[str]:
+    """Rule D's needles for the planner request built from `state`."""
+    return frozenset(needles(unreleased_records(state)))
+
+
+def rule_d_matches(text: str, terms: Iterable[str]) -> bool:
+    """Rule D's match: `text` or a decoded form of it contains one of `terms`."""
+    return _matches(text, tuple(terms))
+
+
 def withheld_count(state: ExplorationState) -> int:
     """Recorded IDs the planner payload does not show (`discovery_withheld_count`)."""
     return len({r.discovery_id for r in unreleased_records(state)})
