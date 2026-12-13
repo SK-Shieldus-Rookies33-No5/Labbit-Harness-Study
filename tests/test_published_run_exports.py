@@ -7,6 +7,7 @@ import json
 import shutil
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -23,10 +24,12 @@ from base_harness.report.exporter import (
     render_report_json,
 )
 from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION, ReportRevisionResult
+from base_harness.report.revision_export import export_report_revision
 from base_harness.report.revision_view import load_revision_view
 from base_harness.run_db import NAME, RunDB
 from base_harness.settlement import Criteria, SettlementStore
 from base_harness.types import (
+    AssurancePolicy,
     EngineRunResult,
     EngineStopReason,
     EvidenceSnapshot,
@@ -226,6 +229,9 @@ def test_resolver_override_and_memory_exports_use_the_chosen_in_memory_result(
     noop = DefaultRunExporter(result_resolver=lambda result: result)
     _check_payload(noop, wrapper, tmp_path / "same", 1, frozen[1])
 
+    copied = DefaultRunExporter(result_resolver=replace)
+    _check_payload(copied, wrapper, tmp_path / "copied", 1, frozen[1])
+
     def forbidden(*args, **kwargs):
         pytest.fail("in-memory replacement opened the publication database")
 
@@ -237,10 +243,16 @@ def test_resolver_override_and_memory_exports_use_the_chosen_in_memory_result(
         return changed
 
     exporter = DefaultRunExporter(result_resolver=resolve)
-    _check_payload(exporter, wrapper, tmp_path / "resolver", 3)
+    with pytest.raises(ExportError, match="draft"):
+        exporter.export_detailed(wrapper, "json", tmp_path / "resolver")
     explicit = _result(4, database=archive.path)
     exporter = DefaultRunExporter(result_resolver=forbidden)
-    _check_payload(exporter, wrapper, tmp_path / "override", 4, revised_result=explicit)
+    with pytest.raises(ExportError, match="draft"):
+        exporter.export_detailed(
+            wrapper, "markdown", tmp_path / "override", revised_result=explicit
+        )
+    _check_payload(exporter, _result(1), tmp_path / "memory-draft", 4,
+                   revised_result=replace(explicit, reports={}))
     _check_payload(DefaultRunExporter(), _revision(_result(1), 8), tmp_path / "memory", 1)
     with pytest.raises(ExportError, match="does not match"):
         exporter.export_detailed(
@@ -271,7 +283,7 @@ def test_export_failure_preserves_existing_targets_and_does_not_create_new_ones(
     destination = tmp_path / "existing"
     destination.mkdir()
     missing = tmp_path / "absent"
-    exporter = DefaultRunExporter()
+    exporter = DefaultRunExporter(result_resolver=replace)
     for fmt, name in _FILES.items():
         sentinel = f"unchanged {name}".encode()
         target = destination / name
@@ -352,7 +364,7 @@ def test_host_copy_preserves_signed_reference_while_trace_still_needs_the_key(tm
     assert doc["report"]["original_evidence"] == reference
 
 
-def test_approval_publications_keep_document_bytes_and_memory_evidence_contract(tmp_path):
+def test_approval_publications_export_only_the_selected_document(tmp_path):
     root = tmp_path / "approval"
     root.mkdir()
     copies, first, _, _ = _build_public_copies(root)
@@ -363,12 +375,59 @@ def test_approval_publications_keep_document_bytes_and_memory_evidence_contract(
     for fmt, expected in (("json", first.json_blob), ("markdown", first.markdown_blob)):
         op = exporter.export_detailed(wrapper, fmt, out)
         assert Path(op.artifact.path).read_bytes() == expected
-    for fmt in ("csv", "evidence_zip"):
-        op = exporter.export_detailed(wrapper, fmt, out)
-        assert (op.vulnerability_count, op.snapshot_count) == (1, 1)
-        if fmt == "evidence_zip":
-            with ZipFile(op.artifact.path) as zipped:
-                assert json.loads(zipped.read("manifest.json"))["run_id"] == first.run
+        assert (op.vulnerability_count, op.snapshot_count) == (0, 0)
+    for fmt in (ExportFormat.CSV, ExportFormat.EVIDENCE_ZIP):
+        target = out / _FILES[fmt]
+        target.write_bytes(b"previous")
+        with pytest.raises(ExportError, match="approval"):
+            exporter.export_detailed(wrapper, fmt, out)
+        assert target.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("count", [None, 0, 3])
+def test_row_exports_require_published_detail(tmp_path, count):
+    result = _result(3)
+    rows = tuple(replace(result.vulnerabilities[0], vulnerability_id=f"row-{i}")
+                 for i in range(3 if count is None else count))
+    result = replace(result, vulnerabilities=rows,
+                     evidence_snapshots=() if count == 0 else result.evidence_snapshots)
+    source = tmp_path / "source"
+    source.mkdir()
+    archive = RunDB(source / NAME)
+    archive.initialize(_RUN)
+    if count is None:
+        archive.publish_summary(replace(result, assurance_policy=AssurancePolicy()))
+    else:
+        archive.publish(_RUN, 0, _meta(_RUN, 0), *_encoded(result, 0), previous=None)
+    frozen = archive.report(_RUN, "json", 0)
+    archive.backup(tmp_path / NAME)
+    shutil.rmtree(source)
+    result = _revision(_result(1, database=tmp_path / NAME), 0)
+    exporter = DefaultRunExporter()
+    doc = exporter.export_detailed(result, "json", tmp_path)
+    assert Path(doc.artifact.path).read_bytes() == frozen
+    assert (doc.vulnerability_count, doc.snapshot_count) == ((0, 0) if count == 0 else (3, 3))
+    if count is None:
+        with pytest.raises(RevisionReadError) as error:
+            export_report_revision(tmp_path, _RUN, 0, "evidence_zip", 1 << 20, False)
+        assert error.value.code == "finding_detail_unavailable"
+        assert not (tmp_path / "exports").exists()
+    for fmt in (ExportFormat.CSV, ExportFormat.EVIDENCE_ZIP):
+        target = tmp_path / _FILES[fmt]
+        target.write_bytes(b"previous")
+        if count is None:
+            with pytest.raises(ExportError, match="detail"):
+                exporter.export_detailed(result, fmt, tmp_path)
+            assert target.read_bytes() == b"previous"
+            continue
+        op = exporter.export_detailed(result, fmt, tmp_path)
+        assert (op.vulnerability_count, op.snapshot_count) == (count, count)
+        if fmt is ExportFormat.CSV:
+            assert len(list(csv.DictReader(io.StringIO(target.read_text())))) == count
+        else:
+            with ZipFile(target) as zipped:
+                assert json.loads(zipped.read("manifest.json"))["vulnerability_count"] == count
+                assert len(zipped.namelist()) == 3 + 2 * count
 
 
 def test_operator_correction_keeps_selected_bytes_and_changes_latest_zip_verdict(tmp_path):
@@ -477,3 +536,38 @@ def test_published_snapshot_transaction_ownership_shared_by_trace_and_exports(
             with pytest.raises(ExportError, match="cross_run_evidence"):
                 exporter.export_detailed(wrapper, fmt, out)
         assert not out.exists()
+
+
+@pytest.mark.parametrize("fmt", list(ExportFormat))
+def test_host_export_budget_preserves_previous_file(tmp_path, fmt):
+    result = _result(2)
+    op = DefaultRunExporter().export_detailed(result, fmt, tmp_path)
+    path = Path(op.artifact.path)
+    data = path.read_bytes()
+    limit = len(data)
+    if fmt is ExportFormat.EVIDENCE_ZIP:
+        with ZipFile(path) as zipped:
+            limit = max(limit, sum(m.file_size for m in zipped.infolist()))
+    assert DefaultRunExporter(limit=limit).export_detailed(result, fmt, tmp_path) == op
+    path.write_bytes(b"previous")
+    with pytest.raises(ExportError, match="too large"):
+        DefaultRunExporter(limit=limit - 1).export_detailed(result, fmt, tmp_path)
+    assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("fmt", [ExportFormat.CSV, ExportFormat.EVIDENCE_ZIP])
+def test_oversize_record_rejected_before_csv_masking(tmp_path, fmt, monkeypatch):
+    from base_harness.report import exporter
+
+    result = _result(1)
+    row = result.vulnerabilities[0]
+    huge = replace(row, finding=replace(row.finding, title="x" * (2 << 20)))
+    result = replace(result, vulnerabilities=(huge,))
+
+    def unexpected(*args):
+        pytest.fail("oversized input passed to CSV renderer")
+
+    monkeypatch.setattr(exporter, "_csv_row_for_vulnerability", unexpected)
+    with pytest.raises(ExportError, match="too large"):
+        DefaultRunExporter(limit=1024).export_detailed(result, fmt, tmp_path)
+    assert not list(tmp_path.iterdir())
