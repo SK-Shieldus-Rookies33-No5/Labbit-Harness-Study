@@ -653,7 +653,7 @@ export async function postRunControl(runId: string, action: RunControlAction): P
 }
 
 export function remainingRunSeconds(job: HarnessJobSummary, run: HarnessRunSnapshot | undefined, now: number): number | null {
-  const limit = job.timeouts.run_s;
+  const limit = job.timeouts?.run_s;
   // While parked the clock is stopped; the time is credited back once the run resumes.
   if (!run || run.is_terminal || run.read_error || run.status === "cancel_requested" || run.status === "paused" ||
     typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0 || !run.started_at) return null;
@@ -725,15 +725,123 @@ export function isHarnessProviderSummary(value: unknown): value is HarnessProvid
   );
 }
 
+function stringList(value: unknown): boolean {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function recordOf(value: unknown, valid: (entry: unknown) => boolean): boolean {
+  const record = plainRecord(value);
+  return !!record && Object.values(record).every(valid);
+}
+
+function jobProvider(value: unknown): boolean {
+  const provider = plainRecord(value);
+  return (
+    !!provider &&
+    typeof provider.source === "string" &&
+    (provider.file_name === null || typeof provider.file_name === "string") &&
+    (provider.exists === null || typeof provider.exists === "boolean")
+  );
+}
+
+function validEditGuards(value: unknown): boolean {
+  const guards = plainRecord(value);
+  return (
+    !!guards &&
+    typeof guards.output_custom === "boolean" &&
+    typeof guards.private_tools_custom === "boolean" &&
+    Array.isArray(guards.routes) &&
+    guards.routes.every((entry) => {
+      const route = plainRecord(entry);
+      return (
+        !!route &&
+        typeof route.field === "string" &&
+        Object.hasOwn(ROUTE_FIELD_LABEL, route.field) &&
+        typeof route.reason === "string" &&
+        Object.hasOwn(ROUTE_REASON_LABEL, route.reason) &&
+        (route.profile_id === undefined || typeof route.profile_id === "string")
+      );
+    })
+  );
+}
+
+function validBrowser(value: unknown): boolean {
+  const browser = plainRecord(value);
+  return (
+    !!browser &&
+    browser.enabled === true &&
+    browser.repeat_safe_get_confirmed === true &&
+    stringList(browser.target_urls) &&
+    stringList(browser.static_paths) &&
+    stringList(browser.external_static_origins) &&
+    Array.isArray(browser.repeat_safe_query_paths) &&
+    browser.repeat_safe_query_paths.every((entry) => {
+      const query = plainRecord(entry);
+      return !!query && typeof query.path === "string" && stringList(query.parameter_names);
+    })
+  );
+}
+
+function validVerificationOptions(value: unknown): boolean {
+  const options = plainRecord(value);
+  if (!options) return false;
+  const gate = plainRecord(options.frontier_coverage_gate);
+  return (
+    [options.bola_read_attestation, options.archive_coverage_report].every(
+      (flag) => flag === undefined || typeof flag === "boolean",
+    ) &&
+    (options.frontier_coverage_gate == null ||
+      (Number.isFinite(gate?.max_stagnant_rounds) && Number.isFinite(gate?.top_k)))
+  );
+}
+
 export function isHarnessJobSummary(value: unknown): value is HarnessJobSummary {
-  if (!value || typeof value !== "object") return false;
-  const item = value as Record<string, unknown>;
+  const item = plainRecord(value);
+  if (!item) return false;
+  const target = plainRecord(item.target);
+  const auth = plainRecord(item.auth_header);
+  const coverage = plainRecord(item.coverage_checks);
   return (
     isSafeId(item.job_id) &&
     typeof item.name === "string" &&
     item.schema_version === "experiment-1" &&
     typeof item.objective === "string" &&
-    Boolean(item.target && typeof item.target === "object")
+    typeof target?.base_url === "string" &&
+    stringList(target.allowed_hosts) &&
+    recordOf(item.budgets, (v) => Number.isFinite(v) || typeof v === "boolean" || typeof v === "string") &&
+    recordOf(item.loop, Number.isFinite) &&
+    recordOf(item.timeouts, (v) => v === null || Number.isFinite(v)) &&
+    typeof item.has_criteria === "boolean" &&
+    (item.criteria == null || !!plainRecord(item.criteria)) &&
+    (item.auto_criteria === undefined || typeof item.auto_criteria === "boolean") &&
+    (item.coverage_checks == null ||
+      (!!coverage &&
+        (coverage.bola === undefined || stringList(plainRecord(coverage.bola)?.methods)) &&
+        (coverage.sqli === undefined || !!plainRecord(coverage.sqli)))) &&
+    (item.auth_header === null || (typeof auth?.name === "string" && typeof auth.value_env === "string")) &&
+    (item.file_download === null || !!plainRecord(item.file_download)) &&
+    (item.private_tools === null || !!plainRecord(item.private_tools)) &&
+    (item.edit_guards === undefined || validEditGuards(item.edit_guards)) &&
+    (item.xss_browser == null || validBrowser(item.xss_browser)) &&
+    (item.verification_options == null || validVerificationOptions(item.verification_options)) &&
+    [item.worker_profiles, item.worker_profiles_resolved, item.planner_guidance].every(
+      (v) => v === undefined || stringList(v),
+    ) &&
+    [item.revision, item.llm_admission].every((v) => v === undefined || typeof v === "string") &&
+    [
+      item.output_subdir,
+      item.provider_id,
+      item.planner_provider_id,
+      item.worker_provider_id,
+      item.judge_provider_id,
+    ].every((v) => v == null || typeof v === "string") &&
+    jobProvider(item.provider) &&
+    [item.planner_provider, item.worker_provider, item.judge_provider].every(
+      (v) => v === undefined || jobProvider(v),
+    ) &&
+    (item.worker_profile_providers === undefined || recordOf(item.worker_profile_providers, jobProvider)) &&
+    (item.worker_profile_provider_ids === undefined ||
+      recordOf(item.worker_profile_provider_ids, (v) => typeof v === "string"))
   );
 }
 
@@ -1052,7 +1160,10 @@ export type PublicationView =
     };
 
 export function classifyPublication(
-  revisionsResponse: { status: number; data?: { published?: boolean; revisions?: unknown[] } | null },
+  revisionsResponse: {
+    status: number;
+    data?: { run_id?: string; published?: boolean; latest_only?: boolean; revisions?: unknown[] } | null;
+  },
   reportJsonResponse: { status: number; data?: Record<string, unknown> | null } | null,
   reportMdResponse: { status: number; text?: string | null } | null,
   expectedRunId: string,
@@ -1062,13 +1173,33 @@ export function classifyPublication(
     return { state: "read_error", label: "조회 오류" };
   }
   const revData = revisionsResponse.data;
-  if (!revData || !Array.isArray(revData.revisions)) {
+  if (
+    !revData ||
+    !Array.isArray(revData.revisions) ||
+    (revData.run_id !== undefined && revData.run_id !== expectedRunId) ||
+    (revData.published !== undefined && revData.published !== Boolean(revData.revisions.length)) ||
+    (revData.latest_only === true && revData.revisions.length > 1)
+  ) {
     return { state: "read_error", label: "조회 오류" };
   }
-  if (revData.published === false || revData.revisions.length === 0) {
+  if (revData.revisions.length === 0) {
     return { state: "unpublished", label: "아직 게시되지 않음" };
   }
-  if (expectedRevision === null || !reportJsonResponse || !reportMdResponse) {
+  if (
+    expectedRevision === null ||
+    !Number.isSafeInteger(expectedRevision) ||
+    expectedRevision < 0 ||
+    !revData.revisions.some((value) => {
+      const entry = plainRecord(value);
+      return (
+        entry?.revision === expectedRevision &&
+        (entry.registered === undefined || entry.registered === true) &&
+        (entry.run_id === undefined || entry.run_id === expectedRunId)
+      );
+    }) ||
+    !reportJsonResponse ||
+    !reportMdResponse
+  ) {
     return { state: "read_error", label: "조회 오류" };
   }
   if (reportJsonResponse.status !== 200 || reportMdResponse.status !== 200) {
@@ -1076,7 +1207,7 @@ export function classifyPublication(
   }
   const report = reportJsonResponse.data;
   const markdown = reportMdResponse.text;
-  if (!report || typeof markdown !== "string") {
+  if (!report || typeof markdown !== "string" || !markdown.trim()) {
     return { state: "read_error", label: "조회 오류" };
   }
   if (report.run_id !== expectedRunId) {
@@ -1086,28 +1217,28 @@ export function classifyPublication(
   if (revInReport !== expectedRevision) {
     return { state: "read_error", label: "조회 오류" };
   }
-  const settlement = report.settlement as Record<string, unknown> | undefined;
-  if (
-    !settlement ||
-    typeof settlement !== "object" ||
-    settlement.run !== expectedRunId ||
-    typeof settlement.id !== "string" ||
-    !settlement.id ||
-    !["achieved", "incomplete", "failed", "cancelled"].includes(String(settlement.objective_outcome))
-  ) {
-    return { state: "read_error", label: "조회 오류" };
-  }
+  const settlement = plainRecord(report.settlement);
   const outcomeLabels: Record<string, string> = {
     achieved: "목표 달성",
     incomplete: "목표 미달",
     failed: "실패",
     cancelled: "취소됨",
   };
+  if (
+    !settlement ||
+    settlement.run !== expectedRunId ||
+    typeof settlement.id !== "string" ||
+    !settlement.id.trim() ||
+    typeof settlement.objective_outcome !== "string" ||
+    !Object.hasOwn(outcomeLabels, settlement.objective_outcome)
+  ) {
+    return { state: "read_error", label: "조회 오류" };
+  }
   return {
     state: "published",
     revision: expectedRevision,
     settlement,
-    outcomeLabel: outcomeLabels[String(settlement.objective_outcome)] ?? "목표 미달",
+    outcomeLabel: outcomeLabels[settlement.objective_outcome],
     markdown,
     report,
   };

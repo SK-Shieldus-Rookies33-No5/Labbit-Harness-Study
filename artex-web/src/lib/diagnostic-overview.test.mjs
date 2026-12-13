@@ -86,7 +86,13 @@ test("verified empty, partial, and unreadable run lists remain distinguishable",
 test("job names are optional enrichment and partial lists retain valid names", () => {
   assert.equal(overviewJobs(null).partial, true);
   const jobs = overviewJobs({
-    jobs: [{ job_id: "job-A", name: "Fixture", schema_version: "experiment-1", objective: "", target: {} }, null],
+    jobs: [{
+      job_id: "job-A", name: "Fixture", schema_version: "experiment-1", objective: "",
+      target: { base_url: "https://example.test", allowed_hosts: ["example.test"] },
+      budgets: {}, loop: {}, timeouts: {}, has_criteria: false,
+      provider: { source: "env", file_name: null, exists: null },
+      auth_header: null, file_download: null, private_tools: null,
+    }, null],
     total: 2,
   });
   assert.equal(jobs.partial, true);

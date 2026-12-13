@@ -4,6 +4,7 @@ import {
   hasValidProviderApiFields,
   activeRunForJob,
   isCliRun,
+  isHarnessJobSummary,
   isHarnessRunSnapshot,
   isManagedRun,
   isReadOnlyLiveRun,
@@ -58,7 +59,62 @@ test("remaining run time uses the configured limit and a verified start timestam
   assert.equal(remainingRunSeconds(job, { ...run, status: "paused" }, now), null);
   assert.equal(remainingRunSeconds(job, { ...run, started_at: null }, now), null);
   assert.equal(remainingRunSeconds({ timeouts: { run_s: null } }, run, now), null);
+  assert.equal(remainingRunSeconds({}, run, now), null);
+  assert.equal(remainingRunSeconds({}, undefined, now), null);
 });
+
+test("a malformed job is isolated before displaying the remaining time, tools and route issues", () => {
+  const job = {
+    job_id: "job-1",
+    name: "Job",
+    schema_version: "experiment-1",
+    objective: "Test",
+    target: { base_url: "https://example.test", allowed_hosts: ["example.test"] },
+    budgets: { stop_on_worker_failure: false },
+    loop: {},
+    timeouts: { run_s: 120, request_s: null },
+    has_criteria: false,
+    provider: { source: "env", file_name: null, exists: null },
+    auth_header: null,
+    file_download: null,
+    private_tools: { sqlmap_sqli_scan: { methods: ["GET"] } },
+    edit_guards: {
+      routes: [{ field: "provider_file", reason: "missing" }],
+      output_custom: false,
+      private_tools_custom: false,
+    },
+  };
+  const invalid = [
+    { timeouts: undefined },
+    { timeouts: { run_s: "120" } },
+    { target: [] },
+    { target: { ...job.target, allowed_hosts: [null] } },
+    { private_tools: "bad" },
+    { edit_guards: { ...job.edit_guards, routes: [null] } },
+    { edit_guards: { ...job.edit_guards, routes: [{ field: "constructor", reason: "external" }] } },
+    { provider: {} },
+    { worker_profiles: [false] },
+    { planner_guidance: [null] },
+    { worker_profile_providers: { p: null } },
+    { loop: [] },
+    { budgets: { max_steps: [] } },
+    { coverage_checks: { bola: { methods: [null] } } },
+    { auth_header: {} },
+  ].map((fields, i) => ({ ...job, job_id: "invalid-" + i, ...fields }));
+  const valid = [...invalid, job, { ...job, job_id: "job-2", timeouts: {} }].filter(isHarnessJobSummary);
+  assert.deepEqual(
+    valid.map((j) => j.job_id),
+    ["job-1", "job-2"],
+  );
+  assert.deepEqual(verificationOptionLabels(valid[0]), ["sqlmap_sqli_scan (GET)"]);
+  assert.deepEqual(routeIssueLines(valid[0]), ["공통 제공자 (provider_file): 파일 없음"]);
+  const run = { status: "running", started_at: "2026-01-01T00:00:00Z" };
+  assert.deepEqual(
+    valid.map((j) => remainingRunSeconds(j, run, Date.parse(run.started_at))),
+    [120, null],
+  );
+});
+
 
 test("attachment reads preserve UTF-8 bytes, order, duplicate names and prior selections", async () => {
   const original = Buffer.from('\ufeff한글😀\r\n"\\\n');
@@ -111,6 +167,14 @@ test("run API key is optional, validated, and only included in the start request
   assert.deepEqual(withKey, { start_request_id: req, api_key: "test-api-key" });
   for (const invalid of [" ", "line\nbreak", "한글", "x".repeat(4097)]) {
     assert.throws(() => buildStartBody(req, [], invalid), RangeError);
+  }
+});
+
+test("a new start and an idempotent replay retain the same run identity", () => {
+  const submitting = beginStart({ phase: "idle" }, "fixture", "req-00000001");
+  for (const [status, replayed] of [[201, false], [200, true]]) {
+    const started = onStartHttpResponse(submitting, status, { run_id: "run-1" });
+    assert.deepEqual(started, { ...submitting, phase: "started", runId: "run-1", replayed });
   }
 });
 
@@ -175,7 +239,11 @@ test("only paired PDF admission status and code confirm failure", () => {
     assert.equal(lookedUp.phase, "confirmed_not_created");
     assert.equal(lookedUp.reason, matched.reason);
   }
-  assert.equal(onStartHttpResponse(submitting, 400, { error: { code: "pdf_unknown" } }).phase, "uncertain");
+  for (const status of [400, 503]) {
+    const unknown = onStartHttpResponse(submitting, status, { error: { code: "pdf_unknown" } });
+    assert.equal(unknown.phase, "uncertain");
+    assert.equal(canSubmitNewStart(unknown), false);
+  }
 });
 
 test("duplicate clicks and uncertain responses block new starts without auto-retry", () => {
@@ -199,7 +267,9 @@ test("duplicate clicks and uncertain responses block new starts without auto-ret
   assert.deepEqual(onLookupResponse(uncertain, 503, { error: { code: "busy" } }), uncertain);
 
   // Lookup finding the created run recovers the existing run_id.
-  const recovered = onLookupResponse(uncertain, 200, {
+  const pending = onLookupResponse(uncertain, 200, { status: "pending" });
+  assert.equal(beginStart(pending, "local-baseline", "req-00000002"), pending);
+  const recovered = onLookupResponse(pending, 200, {
     status: "created",
     run_id: "local-baseline-abc12345",
   });
@@ -344,6 +414,60 @@ test("publication classifier separates unpublished, corrupt/mismatched read erro
   if (ok.state === "published") {
     assert.equal(ok.revision, 1);
     assert.equal(ok.outcomeLabel, "목표 달성");
+  }
+});
+
+test("publication requires a listed revision, typed settlement and nonblank Markdown", () => {
+  const history = { run_id: "r", published: true, revisions: [{ revision: 2 }, { revision: 0 }] };
+  const settlement = { run: "r", id: "s", objective_outcome: "achieved" };
+  const report = { run_id: "r", settlement, revision: 2 };
+  const read = (options = {}) =>
+    classifyPublication(
+      { status: 200, data: { ...history, ...options.history } },
+      {
+        status: options.jsonStatus ?? 200,
+        data: { ...report, settlement: { ...settlement, ...options.settlement }, ...options.report },
+      },
+      { status: options.mdStatus ?? 200, text: options.text ?? "# body" },
+      "r",
+      options.revision ?? 2,
+    );
+  for (const [objective_outcome, label] of Object.entries({
+    achieved: "목표 달성",
+    incomplete: "목표 미달",
+    failed: "실패",
+    cancelled: "취소됨",
+  })) {
+    assert.equal(read({ settlement: { objective_outcome } }).outcomeLabel, label);
+  }
+  const { revision, ...legacy } = report;
+  assert.equal(
+    classifyPublication(
+      { status: 200, data: history },
+      { status: 200, data: legacy },
+      { status: 200, text: "# legacy" },
+      "r",
+      0,
+    ).state,
+    "published",
+  );
+  for (const options of [
+    ...[["achieved"], undefined, "unknown", "constructor"].map((objective_outcome) => ({
+      settlement: { objective_outcome },
+    })),
+    { settlement: { id: "  " } },
+    { settlement: { run: "other" } },
+    { text: " \t\n" },
+    { history: { run_id: "other" } },
+    { history: { revisions: [{ run_id: "other", revision }] } },
+    { history: { revisions: [{ revision, registered: false }] } },
+    { history: { revisions: [{ revision: 1 }] } },
+    { history: { latest_only: true, revisions: [{ revision: 3 }] } },
+    { history: { revisions: [] } },
+    { jsonStatus: 503 },
+    { mdStatus: 503 },
+  ]) {
+    assert.deepEqual(read(options), { state: "read_error", label: "조회 오류" }, JSON.stringify(options));
   }
 });
 

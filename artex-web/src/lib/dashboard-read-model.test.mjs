@@ -13,7 +13,13 @@ const file = {
   target: "http://127.0.0.1",
   provider: { file: "fixture.json", model: "fixture" },
 };
-const job = { name: "Fixture task", schema_version: "experiment-1", objective: "Fixture objective", target: {} };
+const job = {
+  name: "Fixture task", schema_version: "experiment-1", objective: "Fixture objective",
+  target: { base_url: "https://example.test", allowed_hosts: ["example.test"] },
+  budgets: {}, loop: {}, timeouts: {}, has_criteria: false,
+  provider: { source: "env", file_name: null, exists: null },
+  auth_header: null, file_download: null, private_tools: null,
+};
 const provider = {
   provider_id: "fixture",
   schema_version: "provider-1",
@@ -96,7 +102,7 @@ test("jobs count only the received rows and use the whole job ID for suffix matc
         { ...job, job_id: "bank-web-mapping.example" },
         { ...job, job_id: "fixture.example.json" },
         { ...job, job_id: "fixture.EXAMPLE" },
-        { job_id: "broken.example" },
+        { ...job, job_id: "broken.example", timeouts: undefined },
       ],
       total: 4,
     }),
