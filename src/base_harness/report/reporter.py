@@ -55,11 +55,15 @@ from .exporter import (  # noqa: F401
     render_http_evidence_lines,
 )
 from .revalidation import (
+    RevalidationError,
     RevalidationHistory,
     RevalidationHistoryEntry,
     RunRevalidationReport,
+    _check_history_ids,
+    _check_snapshot,
     _get_path_lock,
     _mask_target_or_text,
+    _report_database,
     _utc_now_iso,
 )
 from .revision_render import (
@@ -804,32 +808,39 @@ class TrafficReporter:
                 )
         bindings_by_vulnerability = normalized_bindings
 
-        effective_out_dir = self._resolve_out_dir(result, out_dir)
-        if effective_out_dir is not None:
-            from base_harness.run_db import NAME, RunDB
-            effective_out_dir.mkdir(parents=True, exist_ok=True)
-            RunDB(effective_out_dir / NAME).initialize(result.run_id)
+        database = _report_database(result, out_dir)
         revalidation_entries = self._collect_revalidation_entries(
             result,
             revalidation=revalidation,
-            out_dir=effective_out_dir,
+            database=database,
             include_persisted=include_persisted_revalidation,
         )
         latest_reval_by_owner = {
             _revalidation_owner(entry): entry for entry in revalidation_entries
         }
 
-        all_snapshots: list[EvidenceSnapshot] = list(result.evidence_snapshots)
-        existing_snaps_by_id: dict[str, EvidenceSnapshot] = {
-            snap.snapshot_id: snap for snap in all_snapshots
-        }
+        all_snapshots: list[EvidenceSnapshot] = []
+        existing_snaps_by_id: dict[str, EvidenceSnapshot] = {}
+
+        def merge_snapshot(snapshot: EvidenceSnapshot) -> None:
+            previous = existing_snaps_by_id.get(snapshot.snapshot_id)
+            try:
+                _check_snapshot(previous, snapshot)
+            except RevalidationError as exc:
+                raise EvidenceBindingError(str(exc)) from exc
+            if previous is None:
+                all_snapshots.append(snapshot)
+                existing_snaps_by_id[snapshot.snapshot_id] = snapshot
+
+        for snapshot in result.evidence_snapshots:
+            merge_snapshot(snapshot)
         explicit_starts: dict[str, int] = {}
-        if effective_out_dir is not None and any(
+        if database is not None and database.exists() and any(
             isinstance(spec, EvidenceBindingSpec) and spec.quote_start is not None
             for group in normalized_bindings.values()
             for spec in group
         ):
-            prior = load_report_history(effective_out_dir, expected_run_id=result.run_id)
+            prior = load_report_history(database, expected_run_id=result.run_id)
             explicit_starts = {
                 sid: span["start"]
                 for meta in prior.revisions
@@ -1187,13 +1198,8 @@ class TrafficReporter:
             )
 
         for rev_entry in revalidation_entries:
-            fresh_snap = rev_entry.fresh_snapshot
-            if (
-                fresh_snap is not None
-                and fresh_snap.snapshot_id not in existing_snaps_by_id
-            ):
-                all_snapshots.append(fresh_snap)
-                existing_snaps_by_id[fresh_snap.snapshot_id] = fresh_snap
+            if rev_entry.fresh_snapshot is not None:
+                merge_snapshot(rev_entry.fresh_snapshot)
 
         updated_result = replace(
             result,
@@ -1215,7 +1221,7 @@ class TrafficReporter:
         history_path_str = ""
         history = ReportHistory(run_id=result.run_id)
 
-        if effective_out_dir is not None:
+        if database is not None:
             (
                 updated_result,
                 revision,
@@ -1227,7 +1233,7 @@ class TrafficReporter:
                 history,
             ) = self._persist_atomic_revision(
                 result=updated_result,
-                out_dir=effective_out_dir,
+                database=database,
                 created_at=created_at,
                 note=note or "Traffic verification and report revision",
                 original_evidence=original_evidence,
@@ -1526,20 +1532,6 @@ class TrafficReporter:
                 return f"reference {part} differs from the original capture"
         return ""
 
-    def _resolve_out_dir(
-        self, result: EngineRunResult, out_dir: Path | None
-    ) -> Path | None:
-        if out_dir is not None:
-            return Path(out_dir)
-        if result.reports.get("run_db"):
-            return Path(result.reports["run_db"]).parent
-        json_report = result.reports.get("json", "")
-        if json_report:
-            return Path(json_report).parent
-        if result.events_path:
-            return Path(result.events_path).parent
-        return None
-
     def _collect_revalidation_entries(
         self,
         result: EngineRunResult,
@@ -1548,10 +1540,11 @@ class TrafficReporter:
         | RevalidationHistory
         | Sequence[RevalidationHistoryEntry]
         | None,
-        out_dir: Path | None,
+        database: Path | None,
         include_persisted: bool,
     ) -> tuple[RevalidationHistoryEntry, ...]:
         by_id: dict[str, RevalidationHistoryEntry] = {}
+        stored: dict[str, int] = {}
         owners = {
             _finding_owner(vuln) for vuln in result.vulnerabilities if vuln.run_id == result.run_id
         }
@@ -1568,15 +1561,18 @@ class TrafficReporter:
                 or fresh.worker_run_id != entry.revalidation_worker_run_id
             ):
                 return
-            by_id[entry.entry_id] = entry
+            by_id.setdefault(entry.entry_id, entry)
 
-        if include_persisted and out_dir is not None:
-            from base_harness.run_db import NAME, RunDB
+        if include_persisted and database is not None and database.exists():
+            from base_harness.run_db import RunDB
 
             from .revalidation import _deserialize_entry
 
-            for raw in RunDB(out_dir / NAME).revalidation(result.run_id):
-                add_owned_entry(_deserialize_entry(raw))
+            for rank, raw in enumerate(RunDB(database).revalidation(result.run_id)):
+                entry = _deserialize_entry(raw)
+                add_owned_entry(entry)
+                if entry.entry_id in by_id:
+                    stored[entry.entry_id] = rank
 
         if isinstance(revalidation, RunRevalidationReport):
             items: Sequence[RevalidationHistoryEntry] = (
@@ -1591,13 +1587,45 @@ class TrafficReporter:
 
         for entry in items:
             add_owned_entry(entry)
-        return tuple(by_id.values())
+        snapshot_owners: dict[str, RevalidationHistoryEntry] = {}
+        try:
+            for entry in items:
+                prior = by_id.get(entry.entry_id)
+                if prior is None or prior is entry:
+                    continue
+                if not _check_history_ids(prior, entry):
+                    raise EvidenceBindingError("conflicting revalidation entry ID")
+            for entry in by_id.values():
+                if fresh := entry.fresh_snapshot:
+                    prior = snapshot_owners.setdefault(fresh.snapshot_id, entry)
+                    if prior is not entry:
+                        _check_history_ids(prior, entry)
+        except RevalidationError as exc:
+            raise EvidenceBindingError(str(exc)) from exc
+
+        # SQLite row order is authoritative even across clock rollback. External
+        # entries precede stored ties, and have a stable ID tie-breaker of their own.
+        earliest = datetime.min.replace(tzinfo=UTC)
+        watermark = earliest
+        keys = {}
+        for key, entry in by_id.items():
+            try:
+                stamp = datetime.fromisoformat(entry.recorded_at)
+                stamp = stamp.astimezone(UTC) if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+            except (ValueError, OverflowError):
+                stamp = earliest
+            if key in stored:
+                watermark = max(watermark, stamp)
+                keys[key] = (watermark, stored[key], key)
+            else:
+                keys[key] = (stamp, -1, key)
+        return tuple(by_id[key] for key in sorted(by_id, key=keys.__getitem__))
 
     def _persist_atomic_revision(
         self,
         *,
         result: EngineRunResult,
-        out_dir: Path,
+        database: Path,
         created_at: str,
         note: str,
         original_evidence: dict,
@@ -1618,14 +1646,13 @@ class TrafficReporter:
         ReportHistory,
     ]:
         """Publish both public renderings and metadata in one revision/head transaction."""
-        from base_harness.run_db import NAME, RunDB
-        if out_dir.is_symlink():
-            raise EvidenceBindingError("unsafe report directory")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        with _get_path_lock(out_dir):
-            archive = RunDB(out_dir / NAME)
+        from base_harness.run_db import RunDB
+
+        database.parent.mkdir(parents=True, exist_ok=True)
+        with _get_path_lock(database.parent):
+            archive = RunDB(database)
             archive.initialize(result.run_id)
-            prior_history = load_report_history(out_dir, expected_run_id=result.run_id)
+            prior_history = load_report_history(database, expected_run_id=result.run_id)
             revisions_list = list(prior_history.revisions)
 
             next_revision = (
