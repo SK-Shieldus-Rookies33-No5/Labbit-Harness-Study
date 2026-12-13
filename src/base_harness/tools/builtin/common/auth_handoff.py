@@ -190,9 +190,34 @@ def _ensure_refusal(refusal: str) -> str:
     return refusal
 
 
-def _no_context(state: str) -> str:
+# BUG-28 (run 8edbb858): after the account contexts expired, later workers guessed the login
+# form for 15 rounds although a browser_login had succeeded on that origin. A refusal that
+# points to browser_login also names that verified recipe, when the run has one. Fixed text
+# around the store's sanitized, allowlisted fields: no account, credential, token, principal or
+# context ID.
+LOGIN_RECIPE_HINT = (
+    ". A browser_login already succeeded on this origin in this run with these non-secret "
+    "form arguments; reuse them exactly, adding only this account's own credentials "
+    "(user_id and password, or credential_id) and a new context_id: "
+)
+
+
+def _no_context(
+    state: str, auth: AuthContextStore | None = None, run_id: str = "", origin: str = "",
+) -> str:
     detail = _NO_CONTEXT_DETAIL.get(state)
-    return f"{NO_CONTEXT_MESSAGE}: {detail}" if detail else NO_CONTEXT_MESSAGE
+    if not detail:
+        return NO_CONTEXT_MESSAGE
+    message = f"{NO_CONTEXT_MESSAGE}: {detail}"
+    recipe = auth.login_recipe(run_id, origin) if auth is not None and run_id else None
+    if recipe:
+        message += LOGIN_RECIPE_HINT + login_recipe_text(recipe)
+    return message
+
+
+def login_recipe_text(recipe: Mapping[str, Any]) -> str:
+    """The recipe as one stable JSON object (sorted keys), as browser_login arguments."""
+    return json.dumps(dict(recipe), sort_keys=True, ensure_ascii=False)
 
 
 def _refusal(exc: Exception) -> str:
@@ -797,7 +822,7 @@ def _ensure_candidate(
         acquired, state = auth.acquire_account_or_state(run_id, origin, account_id)
         if acquired is not None:
             return _ensured(auth, run_id, origin, acquired, "fresh", "")
-    return ToolOutput(_no_context(state), is_error=True)
+    return ToolOutput(_no_context(state, auth, run_id, origin), is_error=True)
 
 
 def _ensured(
@@ -892,7 +917,9 @@ def auth_context_handoff_tool(
                         return ToolOutput(LEASE_EXPIRED_MESSAGE, is_error=True)
                     if state in {"unpublished", "login_in_progress"}:
                         return ToolOutput(AWAITING_PUBLICATION_MESSAGE, is_error=True)
-                    return ToolOutput(_no_context(state), is_error=True)
+                    return ToolOutput(
+                        _no_context(state, auth, run_id, origin), is_error=True
+                    )
             elif args["action"] == "revalidate":
                 candidate, state = auth.revalidation_candidate_or_state(
                     run_id, origin, account_id
@@ -907,7 +934,9 @@ def auth_context_handoff_tool(
                         return ToolOutput(LEASE_FRESH_MESSAGE, is_error=True)
                     if state in {"unpublished", "login_in_progress"}:
                         return ToolOutput(AWAITING_PUBLICATION_MESSAGE, is_error=True)
-                    return ToolOutput(_no_context(state), is_error=True)
+                    return ToolOutput(
+                        _no_context(state, auth, run_id, origin), is_error=True
+                    )
                 context_id = candidate
             elif args["action"] == "publish":
                 context_id = args["auth_context_id"]

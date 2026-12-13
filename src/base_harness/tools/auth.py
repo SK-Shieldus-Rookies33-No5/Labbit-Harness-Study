@@ -12,9 +12,9 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http.cookies import CookieError, SimpleCookie
@@ -499,6 +499,78 @@ class _VariantBuild:
     facts: CredentialVariantFacts
 
 
+# BUG-28: the structural, non-secret `browser_login` arguments a later worker needs to log an
+# account in again on the first try. An allowlist: credentials (`user_id`, `password`,
+# `credential_id`), the caller's `context_id` and anything not named here are never kept.
+LOGIN_RECIPE_STRING_FIELDS = (
+    "method", "url", "page_url", "user_selector", "password_selector", "submit_selector",
+    "storage_key", "token_field",
+)
+LOGIN_RECIPE_ACTIVATION_FIELD = "form_activation_selectors"
+_LOGIN_RECIPE_MAX_CHARS = 2048
+
+
+def _contains_forbidden(value: str, forbidden: tuple[str, ...]) -> bool:
+    """Whether `value` holds one of `forbidden` (case-insensitively): as a substring for a value
+    of three or more characters, as a whole alphanumeric token for a shorter one."""
+    folded = value.casefold()
+    for secret in forbidden:
+        needle = secret.casefold()
+        if not needle:
+            continue
+        if len(needle) >= 3:
+            if needle in folded:
+                return True
+        elif re.search(
+            rf"(?<![0-9a-z]){re.escape(needle)}(?![0-9a-z])", folded
+        ) is not None:
+            return True
+    return False
+
+
+def sanitize_login_recipe(
+    recipe: Mapping[str, object], *, origin: str, forbidden: tuple[str, ...] = (),
+) -> dict[str, object]:
+    """The allowlisted, non-secret part of a `browser_login` call, or {} when nothing usable
+    remains.
+
+    Only `LOGIN_RECIPE_STRING_FIELDS` and the activation selector list are kept; a field whose
+    value is not a bounded string (list of at most three strings), holds any `forbidden` value
+    (the login's credentials and token, every configured credential) or, for `url` and
+    `page_url`, is not on `origin`, is dropped. Without both URLs and the three form selectors
+    the recipe could not log in, so none is returned."""
+    kept: dict[str, object] = {}
+    for name in LOGIN_RECIPE_STRING_FIELDS:
+        value = recipe.get(name)
+        if (
+            isinstance(value, str) and value.strip() and len(value) <= _LOGIN_RECIPE_MAX_CHARS
+            and not _contains_forbidden(value, forbidden)
+        ):
+            kept[name] = value
+    activations = recipe.get(LOGIN_RECIPE_ACTIVATION_FIELD)
+    if (
+        isinstance(activations, (list, tuple)) and 0 < len(activations) <= 3
+        and all(
+            isinstance(item, str) and item.strip() and len(item) <= _LOGIN_RECIPE_MAX_CHARS
+            and not _contains_forbidden(item, forbidden)
+            for item in activations
+        )
+    ):
+        kept[LOGIN_RECIPE_ACTIVATION_FIELD] = list(activations)
+    for name in ("url", "page_url"):
+        value = kept.get(name)
+        try:
+            same_origin = isinstance(value, str) and _origin(value) == origin
+        except (AuthContextError, ValueError):
+            same_origin = False
+        if not same_origin:
+            kept.pop(name, None)
+    required = ("url", "page_url", "user_selector", "password_selector", "submit_selector")
+    if not all(name in kept for name in required):
+        return {}
+    return kept
+
+
 class AuthContextStore:
     """Harness 인스턴스가 소유하는 메모리 전용 인증 컨텍스트 저장소."""
 
@@ -539,6 +611,42 @@ class AuthContextStore:
         # (`allow_credential_variants`). Empty until a tamper verifier is configured, so every
         # variant is refused (fail closed).
         self._variant_accounts: frozenset[str] = frozenset()
+        # BUG-28: (run, origin) -> the non-secret recipe of the latest successful
+        # browser_login there (`sanitize_login_recipe`). No account, context or credential.
+        self._login_recipes: dict[tuple[str, str], dict[str, object]] = {}
+
+    def record_login_recipe(
+        self, run_id: str, origin: str, recipe: Mapping[str, object], *,
+        forbidden: tuple[str, ...] = (),
+    ) -> bool:
+        """Keep the non-secret recipe of a successful `browser_login` for (run, origin).
+
+        `forbidden` names every secret the recipe must not contain (the login's user ID,
+        password and token; the configured credentials). The latest success replaces an older
+        recipe; one that sanitizes to nothing leaves it unchanged. Returns whether one was
+        stored."""
+        if not run_id:
+            return False
+        try:
+            canonical = _origin(origin)
+        except (AuthContextError, ValueError):
+            return False
+        kept = sanitize_login_recipe(recipe, origin=canonical, forbidden=forbidden)
+        if not kept:
+            return False
+        with self._lock:
+            self._login_recipes[(run_id, canonical)] = kept
+        return True
+
+    def login_recipe(self, run_id: str, origin: str) -> dict[str, object] | None:
+        """A copy of the verified login recipe of (run, origin), or None."""
+        try:
+            canonical = _origin(origin)
+        except (AuthContextError, ValueError):
+            return None
+        with self._lock:
+            recipe = self._login_recipes.get((run_id, canonical))
+            return deepcopy(recipe) if recipe is not None else None
 
     def begin_xss_cookie_login(self, run_id: str, origin: str, credential_id: str) -> None:
         """Reserve a bounded XSS cookie login without changing bearer account state."""

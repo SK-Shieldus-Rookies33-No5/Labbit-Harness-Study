@@ -16,11 +16,21 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from base_harness.config import CredentialReference, PolicyConfig
-from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.auth import (
+    LOGIN_RECIPE_ACTIVATION_FIELD,
+    LOGIN_RECIPE_STRING_FIELDS,
+    AuthContextError,
+    AuthContextStore,
+)
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
-from .auth_handoff import IDENTITY_INVALIDATED, IDENTITY_UNVERIFIED, EnsureOutcome
+from .auth_handoff import (
+    IDENTITY_INVALIDATED,
+    IDENTITY_UNVERIFIED,
+    EnsureOutcome,
+    login_recipe_text,
+)
 from .browser_permissions import _is_loopback, grant_scoped_loopback_access
 from .credential_refs import (
     PASSWORD_INPUT_ONLY_ERROR,
@@ -1028,6 +1038,9 @@ def _browser_login(
                 raise BrowserLoginError(
                     "session_token", "session storage token candidate is absent or ambiguous"
                 )
+            # Private (never projected by `_safe_login_diagnostic`): the key the login recipe
+            # records, so a recovered key is what a later login is told to use (BUG-28).
+            diagnostic["_selected_storage_key"] = selected_key
             token = timed("session_token_read", lambda: _at_stage(
                 "session_token", lambda: page.evaluate(
                     "([key, field]) => JSON.parse(sessionStorage.getItem(key))[field]",
@@ -1085,6 +1098,48 @@ LOGIN_CONTEXT_EXISTS_ENSURE = (
     "GET and publishes it"
 )
 _STORE_CONTEXT_EXISTS = "account context already exists;"
+# BUG-28: appended to a failed login when another login of this origin already succeeded in
+# this run with other form arguments. Fixed text around the store's sanitized recipe.
+LOGIN_RECIPE_FAILURE_HINT = (
+    "; a browser_login already succeeded on this origin in this run with these non-secret "
+    "form arguments, so retry with them exactly (only the credentials and context_id are "
+    "yours): "
+)
+
+
+def _login_recipe_candidate(args: Mapping[str, Any], storage_key: str = "") -> dict[str, Any]:
+    """The structural arguments of one browser_login call, before the store's sanitization.
+
+    Credentials, `credential_id` and `context_id` are never read. The activation controls are
+    normalized to `form_activation_selectors` (the one form a later call can always use)."""
+    recipe: dict[str, Any] = {
+        name: args.get(name) for name in LOGIN_RECIPE_STRING_FIELDS if name in args
+    }
+    if storage_key:
+        recipe["storage_key"] = storage_key
+    with contextlib.suppress(ValueError):
+        activations = activation_selectors(dict(args))
+        if activations:
+            recipe[LOGIN_RECIPE_ACTIVATION_FIELD] = list(activations)
+    return recipe
+
+
+def _recipe_hint(
+    auth_store: AuthContextStore, run_id: str, origin: str, args: Mapping[str, Any],
+) -> str:
+    """LOGIN_RECIPE_FAILURE_HINT and the verified recipe of (run, origin) when this call's own
+    structural arguments differ from it; "" otherwise."""
+    if not origin:
+        return ""
+    recipe = auth_store.login_recipe(run_id, origin)
+    if not recipe:
+        return ""
+    attempted = _login_recipe_candidate(args)
+    if all(attempted.get(name) == value for name, value in recipe.items()):
+        return ""  # this call already used the recipe: its failure lies elsewhere
+    return LOGIN_RECIPE_FAILURE_HINT + login_recipe_text(recipe)
+
+
 LOGIN_PUBLISH_DESCRIPTION = (
     " After a successful login the host also publishes the context for this account itself "
     "(published=true, identity_transaction_id). published=false leaves the login valid: call "
@@ -1142,6 +1197,13 @@ def browser_login_tool(
     worker can still call `auth_context_handoff` `ensure`. None keeps the legacy result."""
 
     cred_map, cred_ids = snapshot_login_credentials(login_credentials)
+    # Never part of a login recipe (BUG-28): every configured credential and its reference ID.
+    configured_secrets = tuple(
+        value
+        for reference in cred_map.values()
+        for value in (reference.credential_id, reference.user_id, reference.password)
+        if isinstance(value, str) and value
+    )
     failed_attempts: set[tuple[Any, ...]] = set()
     failed_lock = RLock()
 
@@ -1183,13 +1245,19 @@ def browser_login_tool(
         )
         key = attempt_key(args, run_id, user_id=resolved.user_id)
         with failed_lock:
-            if key in failed_attempts:
-                return ToolOutput(
-                    "Browser login was already rejected with the same endpoint and selectors; "
-                    "inspect the observed transport request or select one unique form control "
-                    "before retrying; no authentication context was registered",
-                    is_error=True,
-                )
+            rejected = key in failed_attempts
+        if rejected:
+            try:
+                rejected_origin = _origin(args["url"])
+            except (AuthContextError, ValueError, KeyError, TypeError):
+                rejected_origin = ""
+            return ToolOutput(
+                "Browser login was already rejected with the same endpoint and selectors; "
+                "inspect the observed transport request or select one unique form control "
+                "before retrying; no authentication context was registered"
+                + _recipe_hint(auth_store, run_id, rejected_origin, args),
+                is_error=True,
+            )
         context_id = f"{context.run_id}-{args['context_id']}"
         if auth_store.exists(context_id):
             return ToolOutput("Authentication context already exists", is_error=True)
@@ -1244,6 +1312,7 @@ def browser_login_tool(
             )
             if transaction_store is not None:
                 transaction_store.register_run_secrets(context.run_id, token)
+            selected_storage_key = diagnostic.pop("_selected_storage_key", "")
             spa_metadata = diagnostic.pop("_spa_browser_metadata", ())
             if not (
                 isinstance(spa_metadata, tuple)
@@ -1283,7 +1352,8 @@ def browser_login_tool(
             return ToolOutput(
                 f"Browser login failed at {exc.stage}: {exc}; "
                 "no authentication context was registered; diagnostic: "
-                + json.dumps(_safe_login_diagnostic(diagnostic, exc), sort_keys=True),
+                + json.dumps(_safe_login_diagnostic(diagnostic, exc), sort_keys=True)
+                + _recipe_hint(auth_store, run_id, origin, args),
                 is_error=True,
             )
         except Exception as exc:
@@ -1337,6 +1407,19 @@ def browser_login_tool(
                 result_payload["authenticated"] = False
                 result_payload.pop("auth_context_id", None)
                 return ToolOutput(json.dumps(result_payload), is_error=True)
+        if origin and auth_store.usable_for(context_id, run_id=run_id, origin=origin):
+            # BUG-28: the form arguments that just logged in, for a later re-login of any
+            # account on this origin. Sanitized by the store; never a credential or token.
+            auth_store.record_login_recipe(
+                run_id, origin,
+                _login_recipe_candidate(
+                    args,
+                    selected_storage_key if isinstance(selected_storage_key, str) else "",
+                ),
+                forbidden=(
+                    resolved.user_id, resolved.password, token, context_id, *configured_secrets,
+                ),
+            )
         return ToolOutput(json.dumps(result_payload))
 
     base_description = (
