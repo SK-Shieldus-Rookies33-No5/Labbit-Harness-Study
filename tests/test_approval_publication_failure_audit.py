@@ -4,11 +4,12 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from threading import Barrier, local
 
 import pytest
 from test_approval_candidate import _entries, _fixture
-from test_approval_publication import _layout, _write
+from test_approval_publication import _assert_publication, _layout, _write
 from test_approval_publication_completion import _complete, _recover
 from test_approval_publication_confirmation import _publish, _put_report
 from test_approval_publication_finalization import _attempt_audit, _protected_rows
@@ -17,7 +18,10 @@ from test_approval_publication_reservation import _take_over
 from base_harness import approval_publication as publication
 from base_harness.approval_candidate import ApprovalCandidateError
 from base_harness.approval_publication import _publish_initial_approval_with_failure_audit
-from base_harness.approval_publication_reservation import restore_initial_publication_reservation
+from base_harness.approval_publication_reservation import (
+    reserve_initial_approval_publication,
+    restore_initial_publication_reservation,
+)
 from base_harness.errors import TrafficStoreBusy
 
 _META = "publication_metadata_invalid"
@@ -71,6 +75,79 @@ def test_dml_failure_rolls_back_and_reuses_audit_then_recovers_unpublished(tmp_p
     assert _entries(public) == before
 
 
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_audited_rollback_needs_fresh_owner_or_fenced_recovery(tmp_path, monkeypatch, delta):
+    store, request, lease, candidate, _, public = _layout(tmp_path)
+    before = _entries(public)
+    stage = publication._stage_initial_publication
+
+    def fail_batch(db, candidate):
+        stage(db, candidate)
+        raise ApprovalCandidateError(_PROJECTION)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publication, "_stage_initial_publication", fail_batch)
+        with pytest.raises(ApprovalCandidateError, match=f"^{_PROJECTION}$"):
+            _attempt(store, lease)
+    assert _entries(public) == before
+    now = lease.expires_ns + delta
+    new = replace(request, request_key="next")
+    with store._transaction() as db:
+        assert _attempt_audit(db) == [_expected_audit(lease, _PROJECTION)]
+        retry = reserve_initial_approval_publication(db, request, clock_ns=lambda: now)
+        assert retry.reservation == lease
+        assert retry.status == ("confirmation_required" if delta < 0 else "recovery_required")
+        other = reserve_initial_approval_publication(db, new, clock_ns=lambda: now)
+        assert other.reservation == lease
+        for process in (lease.process_id, "process-2"):
+            blocked = _take_over(db, lease, process=process, now=now, confirm=lambda _: False)
+            assert blocked.status == ("pending" if delta < 0 else "owner_unconfirmed")
+            assert blocked.reservation == lease
+        assert restore_initial_publication_reservation(db, lease.run, lease.request_key) == lease
+    if delta < 0:
+        result = _complete(store, lease, lambda: now)
+        assert _complete(store, lease, lambda: lease.expires_ns) == result
+    else:
+        with pytest.raises(TrafficStoreBusy, match="lease expired"):
+            _complete(store, lease, lambda: now)
+        with store._transaction() as db:
+            taken = _take_over(db, lease, now=now)
+            assert taken.status == "confirmation_required"
+        result = _recover(store, taken.reservation)
+    assert result.reservation.state == "resolved"
+    assert result.reservation.resolution == "unpublished"
+    assert _entries(public) == before
+    with store._transaction() as db:
+        assert _attempt_audit(db) == [_expected_audit(lease, _PROJECTION)]
+        assert reserve_initial_approval_publication(
+            db, request, clock_ns=lambda: now,
+        ).status == "unpublished"
+        fresh = reserve_initial_approval_publication(db, new, clock_ns=lambda: now)
+        assert fresh.status == "recorded"
+        assert fresh.reservation.generation == result.reservation.generation + 1
+    assert not _attempt(store, fresh.reservation).replayed
+    _assert_publication(public / "run.sqlite3", candidate)
+
+
+def test_rollback_audit_alone_does_not_clear_changed_public_state(tmp_path, monkeypatch):
+    store, request, lease, candidate, _, public = _layout(tmp_path)
+
+    def fail_batch(db, candidate):
+        raise ApprovalCandidateError(_PROJECTION)
+
+    monkeypatch.setattr(publication, "_stage_initial_publication", fail_batch)
+    with pytest.raises(ApprovalCandidateError, match=f"^{_PROJECTION}$"):
+        _attempt(store, lease)
+    _orphan(public, candidate)
+    result = _complete(store, lease)
+    assert result.state == "rejected" and result.reservation == lease
+    with store._transaction() as db:
+        assert _attempt_audit(db) == [_expected_audit(lease, _PROJECTION)]
+        assert reserve_initial_approval_publication(
+            db, replace(request, request_key="next"), clock_ns=lambda: lease.reserved_ns,
+        ).reservation == lease
+
+
 @pytest.mark.parametrize("code", [_META, "publication_conflict"])
 def test_concurrent_stable_failure_and_recovery_share_one_audit(tmp_path, monkeypatch, code):
     store, _, lease, candidate, _, public = _layout(tmp_path)
@@ -109,7 +186,10 @@ def test_concurrent_stable_failure_and_recovery_share_one_audit(tmp_path, monkey
     assert _entries(public) == before
 
 
-def test_ambiguous_public_commit_and_historical_success_do_not_audit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recover", [False, True])
+def test_ambiguous_public_commit_and_historical_success_do_not_audit(
+    tmp_path, monkeypatch, recover,
+):
     store, _, lease, candidate, _, public = _layout(tmp_path)
     connect = sqlite3.connect
 
@@ -130,12 +210,21 @@ def test_ambiguous_public_commit_and_historical_success_do_not_audit(tmp_path, m
         with pytest.raises(OSError, match="public commit response lost"):
             _attempt(store, lease)
     before = _entries(public)
+    with store._transaction() as db:
+        assert restore_initial_publication_reservation(db, lease.run, lease.request_key) == lease
+        assert _attempt_audit(db) == []
     assert _attempt(store, lease).replayed
-    assert _complete(store, lease).state == "published"
-    assert _attempt(store, lease).metadata == candidate.metadata
+    if recover:
+        with store._transaction() as db:
+            taken = _take_over(db, lease).reservation
+        assert _recover(store, taken).state == "published"
+    else:
+        assert _complete(store, lease).state == "published"
+        assert _attempt(store, lease).metadata == candidate.metadata
     with store._transaction() as db:
         assert _attempt_audit(db) == []
     assert _entries(public) == before
+    _assert_publication(public / "run.sqlite3", candidate)
 
 
 def test_unconfirmed_rollback_and_caller_failure_do_not_authorize_an_audit(tmp_path, monkeypatch):

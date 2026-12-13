@@ -39,7 +39,8 @@ _SELECT = (
     "EXISTS(SELECT 1 FROM main.approval_publication_recoveries AS h "
     "WHERE h.run=r.run AND h.generation=r.generation AND h.request_key=r.request_key),"
     "(SELECT a.code FROM main.approval_audit AS a "
-    "WHERE a.run=r.run AND a.event_id=r.audit_event_id AND a.attempt_id=r.attempt_id) "
+    "WHERE a.run=r.run AND a.event_id=r.audit_event_id AND a.attempt_id=r.attempt_id "
+    "AND a.correction=0) "
     "FROM main.approval_publication_reservations AS r WHERE run=?"
 )
 
@@ -128,7 +129,8 @@ def _decode_reservation(row, binding):
         or (value.published and value.state != "resolved")
         or (resolution is not None and (
             resolution not in ("unpublished", "rejected")
-            or value.state != "resolved" or value.published or not recovered
+            or value.state != "resolved" or value.published
+            or (not recovered and (resolution != "unpublished" or audit_code not in _FAILURE_CODES))
         ))
         or (resolution == "rejected" and audit_code not in _FAILURE_CODES)
     ):
@@ -150,7 +152,7 @@ def _clock_value(clock_ns):
     return now
 
 
-def _existing_result(existing, request, clock_ns):
+def _existing_result(db, existing, request, clock_ns):
     if existing.published:
         return InitialPublicationReservationResult(existing, "published")
     if existing.state == "resolved":
@@ -159,6 +161,8 @@ def _existing_result(existing, request, clock_ns):
         existing, request.process_id, request.boot_id, clock_ns,
         same_request=existing.request_key == request.request_key,
     )
+    if status == "replayed" and _publication_audit_code(db, existing) is not None:
+        status = "confirmation_required"
     return InitialPublicationReservationResult(existing, status)
 
 
@@ -206,6 +210,9 @@ def reserve_initial_approval_publication(
     Request keys remain stable across retries. The clock is shared on the
     recorded host boot. A returned record carries neither a public write
     capability nor a verdict about whether publication completed.
+    For confirmation_required, the original owner finalizes its audited
+    attempt with _finalize_current_initial_approval. A takeover owner uses
+    finalize_initial_approval_publication. Expiry still requires fenced takeover.
     """
     _require_private_transaction(db)
     if not _has_text(
@@ -222,7 +229,7 @@ def reserve_initial_approval_publication(
             raise ApprovalCandidateError("publication_conflict")
         row = db.execute(f"{_SELECT} AND state='pending'", (request.run,)).fetchone()
     if row is not None:
-        return _existing_result(_decode_reservation(row, binding), request, clock_ns)
+        return _existing_result(db, _decode_reservation(row, binding), request, clock_ns)
 
     if db.execute(
         "SELECT 1 FROM main.approval_correction_reservations WHERE run=? AND resolution IS NULL",
@@ -288,7 +295,7 @@ def take_over_initial_publication_reservation(
         if prior != (expected.request_key, expected.generation, process_id, boot_id,
                      current.generation):
             raise ApprovalCandidateError("publication_conflict")
-        return _existing_result(current, request, clock_ns)
+        return _existing_result(db, current, request, clock_ns)
     if current != expected:
         raise ApprovalCandidateError("publication_conflict")
 
@@ -385,7 +392,7 @@ def _confirmation_inputs(db, expected, process_id, boot_id):
 
 def _confirm_under_lock(
     store, db, current, candidate, clock_ns,
-    *, mode: Literal["observe", "success", "recovery"] = "observe",
+    *, mode: Literal["observe", "audit", "owner", "recovery"] = "observe",
     rolled_back: tuple[str, bool] | None = None,
 ):
     started = _clock_value(clock_ns)
@@ -403,10 +410,16 @@ def _confirm_under_lock(
             if state == "matching_publication" and mode != "observe":
                 _record_publication_success(db, current)
                 updated = replace(current, published=True)
-            elif state != "matching_publication" and mode == "recovery":
+            elif mode == "recovery" or (
+                mode == "owner" and state == "unpublished"
+                and _publication_audit_code(db, current) is not None
+            ):
                 _record_publication_resolution(db, current, state, code)
                 updated = replace(current, resolution=state, failure_code=code)
-            elif rolled_back is not None and _matches_rolled_back_state(state, code, rolled_back):
+            elif (
+                mode == "audit" and rolled_back is not None
+                and _matches_rolled_back_state(state, code, rolled_back)
+            ):
                 _record_publication_audit(db, current, rolled_back[0])
                 staged = True
             if updated is not current:
@@ -459,7 +472,7 @@ def _finalize_initial_under_lock(store, db, expected, process_id, boot_id, clock
     if current != expected or current.state != "pending":
         raise ApprovalCandidateError("publication_conflict")
     observed = _confirm_under_lock(
-        store, db, current, candidate, clock_ns, mode="recovery" if recovery else "success",
+        store, db, current, candidate, clock_ns, mode="recovery" if recovery else "owner",
     )
     state = "published" if observed.state == "matching_publication" else observed.state
     return InitialPublicationFinalization(observed.reservation, state, observed.error_code)

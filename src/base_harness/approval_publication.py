@@ -137,7 +137,11 @@ def _publish_initial_approval_with_failure_audit(
     *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
     check_settlement: Callable[[sqlite3.Connection], None],
 ) -> _ApprovalPublication:
-    """Join the verified write path and audit only a confirmed public rollback."""
+    """Audit a confirmed rollback and leave its reservation pending.
+
+    Before lease expiry the original owner can request a fresh observation
+    with _finalize_current_initial_approval instead of replaying a failed write.
+    """
     with _initial_publication_transaction(store) as db:
         check_settlement(db)
         try:
@@ -157,7 +161,7 @@ def _publish_initial_approval_with_failure_audit(
             if current != expected or current.state != "pending":
                 raise ApprovalCandidateError("publication_conflict")
             observed = _confirm_under_lock(
-                store, db, current, candidate, clock_ns, mode="success",
+                store, db, current, candidate, clock_ns, mode="audit",
                 rolled_back=(failure.code, failure.during_staging),
             )
             if observed.state == "matching_publication":
@@ -177,11 +181,12 @@ def _finalize_current_initial_approval(
     store: ApprovalInitializationStore, expected: InitialPublicationReservation,
     *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
 ) -> InitialPublicationFinalization:
-    """Confirm the original owner's public commit after leaving the publication scope.
+    """Finalize the original owner's attempt after leaving the publication scope.
 
     Call after publication or replay, including when its response was lost.
-    Only a fresh match can resolve a pending reservation. A non-match leaves
-    it pending for recovery. A completed replay returns the historical result.
+    A fresh match confirms success. Only a durable rollback audit followed by
+    a fresh unpublished snapshot permits a new request. Other non-matches stay
+    pending for recovery. A completed replay returns the historical result.
     """
     with _initial_publication_transaction(store) as db:
         return _finalize_initial_under_lock(
