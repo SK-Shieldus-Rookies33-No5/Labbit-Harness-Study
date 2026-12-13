@@ -1,0 +1,165 @@
+"""BUG-29: a replayed planner conversation survives a decision summary that rule D withholds.
+
+Contract owners: `planner/round_session.py` (`RoundTurn._withheld_transcript`, the narrow path
+of Iter43 rule R for a transcript-replay client) and its inputs from `Planner.decide`
+(`planner/planning.py`: `release_stamp`, `withheld`). Observed in the live run
+`bank-full-checklist-basalt-qwen4-c1-coverage-8edbb858`: from round 9 on the run was suspended
+with the same 20 (later 21) records withheld, and almost every planner summary quoted one of
+their routes. Each new decision then entered rule D's `scrubbed` set, the stamp of every round
+differed from its base by exactly that one round, and 45 of the 58 planner requests in rounds
+9 to 42 were snapshots: no prefix-cache reuse for 34 rounds.
+
+What a user would observe if it broke: either every round is a snapshot again (cost, latency),
+or the withheld text of a summary reaches the provider again inside the planner's own earlier
+reply (a rule D leak). Every assertion reads the messages the scripted client was given.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+import pytest
+from discovery_release_support import record
+from test_discovery_planner_request import Releasing, _contents, _decision, _summary
+from test_engine import _decision_json, _intent_dict
+from test_planner_replay_session import Events, ReplayModel
+from test_planner_round_session import _spec, _text
+
+from base_harness.planner import Planner, iterative
+from base_harness.planner.round_session import SHAPE_DELTA, SHAPE_SNAPSHOT
+from base_harness.tools import ToolRegistry
+from base_harness.types import DiscoveryReleaseState, ExplorationState
+
+MARKER = "https://t.test/api/MRK-bug29"
+UPDATE = '{"planner_state_update"'
+SUSPENDED = DiscoveryReleaseState(suspended=True)
+ROUNDS = 8  # the provider file's cross_round_delta_rounds in 8edbb858
+
+
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch) -> None:
+    monkeypatch.setattr(iterative, "_in_round_retry_sleep", lambda _delay: None)
+
+
+def _drive(model, states, events=None):
+    """Decide one round per state; each state carries the decisions recorded so far."""
+    planner = Planner(model, ToolRegistry())
+    decisions = []
+    for index, state in enumerate(states):
+        state = replace(state, round_index=index, decisions=tuple(decisions))
+        decisions.append(planner.decide(
+            _spec(), state, run_id="run-bug29",
+            **({"event_sink": events} if events is not None else {}),
+        ))
+    return decisions
+
+
+def _suspended(rounds: int, *records):
+    """The 8edbb858 shape: every round withholds the same records (coverage unverified)."""
+    summaries = (_summary(*(records or (record(MARKER),))),)
+    return [ExplorationState("run-bug29", summaries=summaries, discovery_release=SUSPENDED)
+            for _ in range(rounds)]
+
+
+def _quoting(n: int):
+    """Round `n`'s decision; its summary quotes the withheld route, as in 8edbb858."""
+    return _decision(n, f"round {n}: follow up {MARKER} with the next worker")
+
+
+def _common_chars(earlier, later) -> int:
+    """Characters of the messages `later` repeats unchanged, position by position."""
+    total = 0
+    for old, new in zip(earlier.messages, later.messages, strict=False):
+        if old != new:
+            break
+        total += len(new.content)
+    return total
+
+
+def _assistant_summaries(call) -> list[str]:
+    return [json.loads(m.content)["summary"] for m in call.messages if m.role == "assistant"]
+
+
+def test_replay_stays_delta_while_each_summary_quotes_an_already_withheld_route():
+    model = ReplayModel([_quoting(n) for n in range(1, ROUNDS + 1)], rounds=ROUNDS)
+    events = Events()
+    _drive(model, _suspended(ROUNDS), events)
+
+    shapes = events.shapes()
+    # Before the fix: ["snapshot"] * 8. Now one snapshot, then the rounds it may extend.
+    assert [s["mode"] for s in shapes] == [SHAPE_SNAPSHOT] + [SHAPE_DELTA] * (ROUNDS - 1)
+    assert [s["delta_rounds"] for s in shapes] == list(range(ROUNDS))
+    for call in model.calls:
+        # Rule D: the quoted route never reaches the provider, in a state or in a reply.
+        assert MARKER not in _contents(call)
+    assert len(model.calls) == len(shapes) == ROUNDS
+    pairs = zip(model.calls[:-1], model.calls[1:], shapes[1:], strict=True)
+    for earlier, later, shape in pairs:
+        assert later.messages[-1].content.startswith(UPDATE)
+        assert set(_assistant_summaries(later)) == {"[withheld]"}
+        # The logged prefix is what the request really repeats of the previous one: all of
+        # it except the previous reply, which is replayed with its summary withheld.
+        assert shape["prefix_chars"] == _common_chars(earlier, later)
+        assert shape["prefix_chars"] == sum(len(m.content) for m in earlier.messages)
+        assert shape["total_chars"] == sum(len(m.content) for m in later.messages)
+    last = model.calls[-1]
+    changes = json.loads(last.messages[-1].content)["planner_state_update"]["changes"]
+    assert "[withheld]" in json.dumps(changes)  # the state lists the decision withheld too
+
+
+def test_a_resuming_client_keeps_rule_r_snapshots_for_the_same_rounds():
+    """A session keeps the reply as the model wrote it: it cannot be replayed withheld."""
+    model = Releasing([_quoting(n) for n in range(1, 5)])
+    _drive(model, _suspended(4))
+    for call in model.calls:
+        assert [m.role for m in call.messages] == ["system", "user"]
+        assert MARKER not in _contents(call)
+    assert model.released
+
+
+def test_a_newly_withheld_record_still_resets_the_conversation():
+    """Twin: the same rounds, but a record is newly withheld before round 2 (rule R as is)."""
+    other = record("https://t.test/unrelated-bug29")
+    states = _suspended(2) + _suspended(2, record(MARKER), other)
+    model = ReplayModel([_quoting(n) for n in range(1, 5)], rounds=ROUNDS)
+    events = Events()
+    _drive(model, states, events)
+    assert [s["mode"] for s in events.shapes()] == [
+        SHAPE_SNAPSHOT, SHAPE_DELTA, SHAPE_SNAPSHOT, SHAPE_DELTA,
+    ]
+    assert all(MARKER not in _contents(call) for call in model.calls)
+
+
+def test_a_reply_that_repeats_its_summary_elsewhere_is_a_snapshot():
+    """The withheld text would survive in another field of the reply: no replay."""
+    summary = f"follow up {MARKER}"
+    echoing = _decision_json("continue", summary, [_intent_dict("i1", task=summary)])
+    model = ReplayModel([echoing, _quoting(2)], rounds=ROUNDS)
+    events = Events()
+    _drive(model, _suspended(2), events)
+    assert [s["mode"] for s in events.shapes()] == [SHAPE_SNAPSHOT, SHAPE_SNAPSHOT]
+    assert summary not in _contents(model.calls[1])
+
+
+def test_a_summary_that_does_not_match_keeps_the_reply_as_written():
+    """Twin: no new rule D match, so the stamp is equal and the reply is replayed verbatim."""
+    model = ReplayModel([_decision(1, "nothing withheld here"), _decision(2, "two")],
+                        rounds=ROUNDS)
+    events = Events()
+    _drive(model, _suspended(2), events)
+    assert [s["mode"] for s in events.shapes()] == [SHAPE_SNAPSHOT, SHAPE_DELTA]
+    assert _assistant_summaries(model.calls[1]) == ["nothing withheld here"]
+
+
+def test_rejected_attempts_of_the_withheld_round_are_not_replayed():
+    """The base round's own exchange is replaced by its withheld reply, corrections and all."""
+    rejected = _text(json.dumps({"action": "bogus", "summary": f"draft {MARKER}"}))
+    model = ReplayModel([rejected, _quoting(1), _quoting(2)], rounds=ROUNDS)
+    events = Events()
+    _drive(model, _suspended(2), events)
+    second = model.calls[-1]
+    assert [s["mode"] for s in events.shapes()] == [SHAPE_SNAPSHOT, SHAPE_SNAPSHOT, SHAPE_DELTA]
+    assert MARKER not in _contents(second)
+    assert [m.role for m in second.messages] == ["system", "user", "assistant", "user"]
+    assert _assistant_summaries(second) == ["[withheld]"]

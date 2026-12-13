@@ -30,6 +30,16 @@ makes the next round a snapshot again:
   treated as revoked guidance (a brief added this round is sent after the update);
 * too many or too large updates, a conversation near the input budget.
 
+Rule R (`release_stamp`) has one narrower path for a transcript-replay client (BUG-29): when
+the stamps differ only because the decision of the round being extended now matches rule D,
+with the same withdrawals and the same records withheld (`withheld`) as its base, that
+decision is the one message of the conversation that carries the text. It was never part of
+a state message (a state lists earlier rounds' decisions only), so the round is continued
+with the base round's own exchange (rejected attempts, corrections, reply) replaced by its
+accepted reply with `summary` and `stop_reason` reading `[withheld]`, as the state shows it.
+A reply that is not a JSON object, or that repeats either text elsewhere, is a snapshot.
+A resuming client keeps the reply as written in its session, so it always takes a snapshot.
+
 Each run has its own conversation and its own `prompt_cache_key`, so two runs that share a
 planner never share a client session. When a run starts again from a snapshot, the sessions
 of its superseded conversation are released (`protocols.release_model_sessions`).
@@ -55,11 +65,12 @@ replays the transcript it returns the snapshot messages untouched and does nothi
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from threading import Lock
 from uuid import uuid4
 
+from base_harness.discovery_release import WITHHELD_TEXT
 from base_harness.planner.round_delta import (
     Change,
     DeltaError,
@@ -106,6 +117,8 @@ SHAPE_DELTA = "delta"
 # Runs one planner keeps a conversation for. An older run starts again from a snapshot.
 MAX_RUNS = 8
 _UPDATE_PROMPT = "planner/round_update.md"
+# Decision texts rule D replaces; a replayed reply carries them withheld (BUG-29).
+_WITHHELD_KEYS = ("summary", "stop_reason")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +133,10 @@ class _Base:
     instructions: tuple[Message, ...] = ()  # the round's briefs after its state (`start`)
     # Iter43 rule R: `(withdrawals, scrubbed)` of the request this base was built from.
     release_stamp: tuple[int, frozenset[int]] = (0, frozenset())
+    # Messages of `transcript` sent before the round's own replies and correction turns.
+    opening: int = 0
+    # IDs of the records rule D withheld from the request this base was built from.
+    withheld: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)
@@ -211,6 +228,9 @@ class RoundTurn:
         self._accepted: _Base | None = None
         self._instructions: tuple[Message, ...] = ()
         self._release_stamp: tuple[int, frozenset[int]] = (0, frozenset())
+        self._withheld: frozenset[str] = frozenset()
+        self._opening = 0  # messages sent before this round's replies and corrections
+        self._carried = 0  # messages of a continued round carried over unchanged
 
     @property
     def continued(self) -> bool:
@@ -228,7 +248,7 @@ class RoundTurn:
         """
         if not self._session.replays:
             return None
-        carried = self._prefix - 1 if self.continued else 0
+        carried = self._carried if self.continued else 0
         return {
             "mode": SHAPE_DELTA if self.continued else SHAPE_SNAPSHOT,
             "delta_rounds": self._delta_rounds,
@@ -247,6 +267,7 @@ class RoundTurn:
         recorded: object = None,
         instructions: Sequence[Message] = (),
         release_stamp: tuple[int, frozenset[int]] = (0, frozenset()),
+        withheld: Iterable[str] = (),
     ) -> list[Message]:
         """The messages this round sends first: `snapshot` itself, or a continued list.
 
@@ -262,12 +283,17 @@ class RoundTurn:
         round is continued only when it equals what `accept` was given for that round.
         `release_stamp` is Iter43's `(withdrawals, scrubbed)` (rule R): the round is continued
         only when it equals the stamp of the base, so no earlier message that showed a
-        withdrawn record or a summary rule D now withholds is sent again.
+        withdrawn record or a summary rule D now withholds is sent again. `withheld` are the
+        IDs of the records rule D withholds from this request; with the same IDs as the
+        base, a replay client may continue a round whose stamp differs only by the base
+        round's own decision (module docstring, BUG-29).
         """
         self._instructions = tuple(instructions)
         self._release_stamp = (int(release_stamp[0]), frozenset(release_stamp[1]))
+        self._withheld = frozenset(withheld)
         whole = [*snapshot, *self._instructions] if self._instructions else snapshot
         self.messages = whole
+        self._opening = len(whole)
         run = self._run
         if run is None:
             return whole
@@ -286,6 +312,7 @@ class RoundTurn:
             self._session._release(run)
             return whole
         self.messages = continued
+        self._opening = len(continued)
         return continued
 
     def _continued(
@@ -311,9 +338,14 @@ class RoundTurn:
             or base.delta_rounds >= self._session.max_delta_rounds
             or not model_holds_session(self._session._model, run.cache_key)
             or _brief_keys(base.instructions) - _brief_keys(self._instructions)
-            or base.release_stamp != self._release_stamp
         ):
             return None
+        transcript, carried = base.transcript, len(base.transcript)
+        if base.release_stamp != self._release_stamp:
+            transcript = self._withheld_transcript(base)
+            if transcript is None:
+                return None  # rule R: the earlier conversation is not sent again
+            carried = base.opening
         changes = _state_changes(base, state)
         if changes is None or len(_json(changes)) > MAX_DELTA_SHARE * len(state):
             return None
@@ -325,15 +357,39 @@ class RoundTurn:
                 "changes": changes,
             }
         }
-        head = [*base.transcript, Message("user", _json(update))]
+        head = [*transcript, Message("user", _json(update))]
         continued = [*head, *self._instructions]
         if self._session.replays and _chars(continued) > MAX_REPLAY_GROWTH * _chars(whole):
             return None  # every replayed character is sent again: bounded growth
         if not fits(continued, SESSION_BUDGET_SHARE):
             return None
-        self._snapshot, self._prefix = tuple(snapshot), len(head)
+        self._snapshot, self._prefix, self._carried = tuple(snapshot), len(head), carried
         self._delta_rounds = base.delta_rounds + 1
         return continued
+
+    def _withheld_transcript(self, base: _Base) -> tuple[Message, ...] | None:
+        """`base.transcript` with its own round's decision text withheld, or None (snapshot).
+
+        Only for a replay client, and only when the stamps differ by nothing but the base
+        round's decision starting to match rule D while the same records stay withheld:
+        every other message of the transcript was sent under the same release state.
+        """
+        withdrawals, scrubbed = self._release_stamp
+        base_withdrawals, base_scrubbed = base.release_stamp
+        if (
+            not self._session.replays
+            or withdrawals != base_withdrawals
+            or base.withheld != self._withheld
+            or base.round_index in base_scrubbed
+            or scrubbed != base_scrubbed | {base.round_index}
+            or not 0 < base.opening < len(base.transcript)
+            or base.transcript[-1].role != "assistant"
+        ):
+            return None
+        reply = _withheld_reply(base.transcript[-1].content)
+        if reply is None:
+            return None
+        return (*base.transcript[:base.opening], Message("assistant", reply))
 
     def rebase(self) -> bool:
         """Replace a continued round's earlier rounds by its snapshot, in place.
@@ -344,6 +400,7 @@ class RoundTurn:
         if self._snapshot is None or self._run is None:
             return False
         self.messages[:] = [*self._snapshot, *self.messages[self._prefix:]]
+        self._opening += len(self._snapshot) - self._prefix
         self._snapshot, self._delta_rounds = None, 0
         self._session._release(self._run)
         return True
@@ -365,7 +422,7 @@ class RoundTurn:
             self._accepted = _Base(
                 self._round_index, (*self.messages, Message("assistant", content)),
                 self._state, self._delta_rounds, decision, self._instructions,
-                self._release_stamp,
+                self._release_stamp, self._opening, self._withheld,
             )
 
     def close(self) -> None:
@@ -380,6 +437,43 @@ def _json(value: object) -> str:
 
 def _chars(messages: Sequence[Message]) -> int:
     return sum(len(message.content) for message in messages)
+
+
+def _withheld_reply(content: str) -> str | None:
+    """A decision reply with its `summary` and `stop_reason` withheld, or None.
+
+    None when the reply is not a JSON object with a string `summary`, or when another string
+    of it still contains either withheld text (a quote rule D would not see).
+    """
+    try:
+        decision = json.loads(content)
+    except ValueError:
+        return None
+    if not isinstance(decision, dict) or not isinstance(decision.get("summary"), str):
+        return None
+    texts = [
+        decision[key] for key in _WITHHELD_KEYS
+        if isinstance(decision.get(key), str) and decision[key]
+    ]
+    for key in _WITHHELD_KEYS:
+        if isinstance(decision.get(key), str) and decision[key]:
+            decision[key] = WITHHELD_TEXT
+    if any(text in value for value in _strings(decision) for text in texts):
+        return None
+    return _json(decision)
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Every string of a JSON value, keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
 
 
 def _brief_keys(messages: Sequence[Message]) -> set[tuple[str, str]]:

@@ -214,9 +214,14 @@ def planner_release_stamp(state: ExplorationState) -> tuple[int, frozenset[int]]
     return withdrawals, scrubbed_rounds(state)
 
 
+def withheld_ids(state: ExplorationState) -> frozenset[str]:
+    """Recorded IDs the planner payload does not show: the records rule D takes needles from."""
+    return frozenset(r.discovery_id for r in unreleased_records(state))
+
+
 def withheld_count(state: ExplorationState) -> int:
     """Recorded IDs the planner payload does not show (`discovery_withheld_count`)."""
-    return len({r.discovery_id for r in unreleased_records(state)})
+    return len(withheld_ids(state))
 
 
 # --------------------------------------------------------------------------- projections
