@@ -75,7 +75,7 @@ intent-lineage 실행에서만 하네스가 `browser_e2e_session_discover`·`bro
 
 `HostVerifierBinding.serves(profile_id)`가 `Coverage Unlock` 검증기를 받을 프로필을 정한다(`app_worker._task_tooling`). 프로필 목록과 결속이 양쪽 모두 허용해야 워커가 도구를 받는다. 다른 프로필이 목록에 이 이름을 적어도 받지 못한다. 판정 등급(`specialist_verifier`)은 프로필이 아니라 검증기 호출의 증명으로 정해지므로 `general`이 부른 결과도 같은 검사를 거친다. 이 도구들은 공용 레지스트리 도구라 `text_tools/` 매니페스트의 `eligible_profiles`나 프로필의 `private_tools`(전용 텍스트 도구)와는 관계가 없다.
 
-`general`이 `file_download_verify_flow`를 목록에 두므로 `general`이 포함된 모든 프로필 선택 실행에서 `file_download` 계열의 검증기 요구가 켜진다(`verifier_requirements`). `report_finding`은 파일 다운로드 `PASS`/`FAIL`을 받지 않고 `REVIEW`만 받으며, 고정되는 `assurance_policy.reserved_families`에도 `file_download`가 들어간다.
+`general`이 `file_download_verify_flow`를 목록에 두더라도 `file_download` 계열의 검증기 요구는 실행이 그 도구를 실제로 등록했을 때만 켜진다(`verifier_requirements(profiles, registered)`). 반복 엔진의 레지스트리는 호스트 GET 바인딩을 항상 연결하므로 이 도구를 등록하고, `general`이 포함된 프로필 선택 실행에서 `report_finding`은 파일 다운로드 `PASS`/`FAIL`을 받지 않고 `REVIEW`만 받으며 고정되는 `assurance_policy.reserved_families`에도 `file_download`가 들어간다. 호스트 GET 바인딩이 없는 직접·프록시 실행과 단발 계획은 이 도구를 등록하지 않으므로 이 목록만으로는 요구가 켜지지 않는다.
 
 여러 단계의 증명 사슬은 전문 프로필에 남는다: `sqlmap_sqli_scan`·`blind_sqli_verify`(`sqli_proof`), `bola_verify_case`(`bola_idor`), `xss_verify_*`(`xss_proof`), `pentest_oracle`(`pentest_oracle`). 검증은 [`tests/test_general_profile_verifiers.py`](../../tests/test_general_profile_verifiers.py)의 스크립트 시험만 했다. 실제 제공자 플래너가 새 카드로 이 작업을 `general`에 배정하는지는 확인하지 않았다.
 

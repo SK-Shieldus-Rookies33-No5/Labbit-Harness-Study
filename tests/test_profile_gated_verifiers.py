@@ -5,9 +5,11 @@ deterministic verifier profile is not active, and must not advertise specialist 
 rules in the report_finding description. An unrestricted run (no worker_profiles) keeps every
 legacy gate, so frozen full-run fixtures stay byte-identical.
 
-Iter52 Track B: general lists the one-call file-download verifier (file_download_verify_flow),
-so every selection that includes general gates the file_download family: report_finding defers
-to that verifier instead of accepting a self-graded download verdict.
+Iter52 Track B: general lists the one-call file-download verifier (file_download_verify_flow).
+A run that registers it (the iterative engine always does) gates the file_download family for
+every selection that includes general: report_finding defers to that verifier instead of
+accepting a self-graded download verdict. A run that does not register it (direct and proxy
+runs have no host GET binding) gates nothing for that listing.
 """
 
 from __future__ import annotations
@@ -189,8 +191,13 @@ SELECTIONS = [
     (("general",), GENERAL),
     (("general", "xss_proof"), VerifierRequirements(False, False, True, True)),
 ]
-# Verifiers of the families general does not gate: never in a general-only catalog.
-SPECIALIST_ONLY = VERIFIERS["sqli"] | VERIFIERS["bola"] | VERIFIERS["xss"]
+# A direct or proxy run registers no host GET binding, so no file_download_verify_flow: the
+# general listing alone gates nothing there (the gate follows the registered tools).
+DIRECT_SELECTIONS = [
+    (None, ALL_ON),
+    (("general",), ALL_OFF),
+    (("general", "xss_proof"), VerifierRequirements(False, False, True, False)),
+]
 
 
 def _harness(tmp_path, profile_ids=None, **kwargs) -> Harness:
@@ -240,7 +247,7 @@ class _StubProxy:
         pass
 
 
-@pytest.mark.parametrize("profile_ids, expected", SELECTIONS)
+@pytest.mark.parametrize("profile_ids, expected", DIRECT_SELECTIONS)
 def test_direct_run_catalog_and_reporting_policy_agree(
     tmp_path, monkeypatch, profile_ids, expected
 ):
@@ -250,13 +257,13 @@ def test_direct_run_catalog_and_reporting_policy_agree(
     catalog, executor = captured[0]["catalog"], captured[0]["executor"]
     _assert_policy_agrees(catalog, executor, expected)
     if profile_ids == ("general",):
-        assert not SPECIALIST_ONLY & set(catalog.names())
+        assert not set().union(*VERIFIERS.values()) & set(catalog.names())
         assert set(catalog.names()) <= set(load_snapshot().profiles["general"].allowed_tools)
     if profile_ids is None:
         assert catalog is harness._registry  # legacy unrestricted run is untouched
 
 
-@pytest.mark.parametrize("profile_ids, expected", SELECTIONS)
+@pytest.mark.parametrize("profile_ids, expected", DIRECT_SELECTIONS)
 def test_proxy_run_catalog_and_reporting_policy_agree(tmp_path, monkeypatch, profile_ids, expected):
     monkeypatch.setattr(app_module, "HttpForwardProxy", _StubProxy)
     harness = _harness(tmp_path, profile_ids, use_http_proxy=True)
@@ -266,7 +273,7 @@ def test_proxy_run_catalog_and_reporting_policy_agree(tmp_path, monkeypatch, pro
     _assert_policy_agrees(catalog, executor, expected)
     assert captured[0]["store"] is not harness._store
     if profile_ids == ("general",):
-        assert not SPECIALIST_ONLY & set(catalog.names())
+        assert not set().union(*VERIFIERS.values()) & set(catalog.names())
 
 
 @pytest.mark.parametrize("profile_ids, expected", SELECTIONS)

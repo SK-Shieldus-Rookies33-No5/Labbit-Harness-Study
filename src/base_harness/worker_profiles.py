@@ -521,19 +521,26 @@ class VerifierRequirements:
 
 def verifier_requirements(
     profiles: Mapping[str, WorkerProfileDefinition] | None,
+    registered: Iterable[str] | None = None,
 ) -> VerifierRequirements:
     """Require a deterministic verifier only when this run can dispatch one.
 
     `profiles` is the run's effective profile set; None (no selection) keeps every flag
     True. A family is gated when its specialist profile is active, or when any active profile
-    is unrestricted or lists one of the family's verifier tools.
+    is unrestricted or lists one of the family's verifier tools. `registered` is the run's
+    tool registry: when given, a listed verifier tool counts only if the run registered it, so
+    a profile that merely declares a verifier the run lacks (general's
+    file_download_verify_flow without the host GET binding) gates nothing. None counts every
+    listed tool (a caller whose registry registers every verifier its profiles list).
     """
     if profiles is None:
         return VerifierRequirements()
+    available = None if registered is None else frozenset(registered)
 
     def active(profile_id: str, tools: frozenset[str]) -> bool:
+        exposed = tools if available is None else tools & available
         return profile_id in profiles or any(
-            p.allowed_tools is None or tools.intersection(p.allowed_tools)
+            p.allowed_tools is None or exposed.intersection(p.allowed_tools)
             for p in profiles.values()
         )
 

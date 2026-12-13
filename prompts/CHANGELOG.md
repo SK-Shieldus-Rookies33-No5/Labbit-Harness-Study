@@ -16,7 +16,7 @@
 | `profiles/workers/general.json` `allowed_tools` | `file_download_find_candidates`, `file_download_verify_flow`, `auth_token_tamper_verify` 추가(32→35). 도구는 실행이 등록할 때만 워커와 카드 `tools`에 보인다 | 판정을 호스트가 내리는 한 번 호출 검증기를 `general`이 직접 쓴다. 후보 탐색은 다운로드 증명의 전제 조건이다 |
 | `profiles/workers/general.json` 선택 카드 | 목적·산출물·전제 조건에 한 번 호출 검증(관찰된 다운로드, 변조한 테스트 자격 증명)과 각 입력을 적고, `not_for`를 "전문 프로필이 있는 BOLA/IDOR·XSS·SQLi·호스트 오라클의 다단계 증명"으로 바꿨다. 카드에는 프로필 ID와 도구 이름을 쓰지 않는다(선택하지 않은 프로필 이름이 플래너에 새지 않게) | 카드가 파일 다운로드 판정을 금지해 재시도를 부르던 문장을 없앤다 |
 | 시험 고정값 | `tests/test_worker_profiles.py`의 general 도구 수(32→35), `tests/test_intent_lineage_integration.py`의 조립 압축 시험 창 19,860→20,060(19,920은 `planner_error`, 19,925~20,040·20,100·20,150은 요청 동일성 실패) | 카드와 도구 목록이 플래너 시스템 프롬프트를 늘렸다 |
-| `report_finding` 설명(코드, 프로필 선택 실행) | `general`이 다운로드 검증기를 가지므로 `general` 포함 실행에 " For file download, this tool accepts REVIEW only."가 붙는다 | 모델에 보이는 검증기가 있으면 `report_finding`은 그 계열 판정을 검증기에 맡긴다 |
+| `report_finding` 설명(코드, 프로필 선택 실행) | `general`이 다운로드 검증기를 가지므로 그 검증기를 등록한 `general` 포함 실행(반복 엔진)에 " For file download, this tool accepts REVIEW only."가 붙는다. 검토 반영(`gpt-6.2-astra` P1): 등록하지 않은 직접·프록시 실행에는 붙지 않는다 | 모델에 보이는 검증기가 있으면 `report_finding`은 그 계열 판정을 검증기에 맡긴다 |
 
 ## 2026-12-13 (Iter48 BUG-32) 저장형 POST 체인의 쓰기 도구와 `xss_send_planned_post` 구분
 

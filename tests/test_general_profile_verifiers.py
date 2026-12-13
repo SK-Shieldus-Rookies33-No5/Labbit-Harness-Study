@@ -8,7 +8,10 @@ Contracts (owner: `profiles/workers/general.json`, `worker_profiles.HOST_VERIFIE
   host binding that decides who may be served each host verifier.
 - The multi-step proof chains (sqlmap, blind SQLi, BOLA, XSS, the pentest oracle) stay on their
   specialist profiles: a `general` worker never sees them, even when a task lists them.
-- A tool `general.json` lists but the run did not register is never sent to the worker model.
+- A tool `general.json` lists but the run did not register is never sent to the worker model,
+  and never turns a reporting gate on: report_finding defers file-download PASS/FAIL to a
+  verifier only when the run registered one (and the engine freezes `file_download` into
+  `reserved_families` only then).
 
 If this breaks, a planner that routes a one-call verification to `general` gets a worker without
 the verifier (back to `wrong_profile` retries), or a `general` worker gains a specialist chain.
@@ -20,15 +23,16 @@ from dataclasses import replace
 
 import pytest
 
-from base_harness.app import _task_tooling
-from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.app import Harness, _selection_tooling, _task_tooling
+from base_harness.config import HarnessConfig, PolicyConfig, ToolLimits
+from base_harness.model import ScriptedClient
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import AuthTokenTamperSettings, default_tools
 from base_harness.tools.executor import DefaultToolExecutor
 from base_harness.tools.registry import ToolRegistry
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolOutput, ToolSpec
+from base_harness.types import ObjectiveSpec, ToolContext, ToolOutput, ToolSpec
 from base_harness.worker_profiles import (
     AUTH_TAMPER_PROFILE_ID,
     AUTH_TOKEN_TAMPER_TOOL,
@@ -39,7 +43,10 @@ from base_harness.worker_profiles import (
     PENTEST_ORACLE_TOOL,
     SQLMAP_SCAN_TOOL,
     VERIFIER_GATES,
+    VerifierRequirements,
     load_snapshot,
+    restrict_snapshot,
+    verifier_requirements,
 )
 
 ONE_CALL_VERIFIERS = (PASSIVE_HTTP_VERIFY_TOOL, FILE_DOWNLOAD_FLOW_TOOL, AUTH_TOKEN_TAMPER_TOOL)
@@ -191,3 +198,71 @@ def test_unregistered_general_tools_are_not_exposed_to_the_worker(tmp_path):
     assert not set(absent) & set(schema_names)
     assert sorted(names) == sorted(schema_names)
     assert set(names) == {name for name in general.allowed_tools if name in registry.names()}
+
+
+# --------------------------------------------------------------------------- reporting gate
+
+
+def _download_fail() -> dict:
+    return {
+        "check": "file-download-path-traversal", "verdict": "FAIL", "title": "t",
+        "target": "http://t.test/download", "rationale": "r",
+        "evidence": [{"call_id": "http1", "note": "observed"}],
+    }
+
+
+GENERAL_GATE = VerifierRequirements(sqli=False, bola=False, xss=False, file_download=True)
+NO_GATE = VerifierRequirements(sqli=False, bola=False, xss=False, file_download=False)
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
+def test_file_download_gate_follows_the_registered_verifier(tmp_path, registered):
+    """Twin: the same general-only selection, with and without file_download_verify_flow."""
+    registry = _registry(tmp_path, verifiers=registered)
+    assert (FILE_DOWNLOAD_FLOW_TOOL in registry.names()) is registered
+    profiles = restrict_snapshot(load_snapshot(), ("general",)).profiles
+    expected = GENERAL_GATE if registered else NO_GATE
+    assert verifier_requirements(profiles, registry.names()) == expected
+    # Without a registry every listed tool counts (the default engine registers the flow).
+    assert verifier_requirements(profiles) == GENERAL_GATE
+
+    executor = DefaultToolExecutor(
+        registry, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("t.test",))), ToolLimits()
+    )
+    catalog, _ = _selection_tooling(
+        registry, executor, TransactionStore(), profiles, scope_to_profiles=True,
+    )
+    assert (FILE_DOWNLOAD_FLOW_TOOL in catalog.names()) is registered
+    output = catalog.get("report_finding").handler(
+        _download_fail(), ToolContext("run", "call", frozenset({"http1"}), timeout_s=1.5)
+    )
+    # Refused exactly when the worker can reach the verifier; otherwise the evidence-backed
+    # verdict is kept (paired allow case).
+    assert output.is_error is registered
+    assert bool(output.findings) is not registered
+    if registered:
+        assert "file_download_verify_flow" in output.content
+
+
+def _engine(tmp_path, **kwargs):
+    harness = Harness(
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path / "logs"),
+        model=ScriptedClient([]), worker_profile_ids=("general",), **kwargs,
+    )
+    return harness._build_engine(
+        ObjectiveSpec("Assess the target"), tmp_path / "run", planner_model=None,
+        revalidator=None, exporter=None,
+    )
+
+
+def test_engine_reservations_equal_the_gates_of_its_registered_tools(tmp_path):
+    engine = _engine(tmp_path)
+    names = engine._worker._registry.names()
+    # The engine computes its gates before building the registry; they must be the gates of
+    # what it then registered, so file_download is reserved because the flow is registered.
+    assert FILE_DOWNLOAD_FLOW_TOOL in names
+    profiles = restrict_snapshot(load_snapshot(), ("general",)).profiles
+    gates = verifier_requirements(profiles, names)
+    assert gates == GENERAL_GATE
+    reserved = tuple(family for family in VERIFIER_GATES if getattr(gates, family))
+    assert engine.assurance_policy.reserved_families == reserved
