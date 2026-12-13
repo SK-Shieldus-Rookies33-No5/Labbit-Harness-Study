@@ -779,6 +779,16 @@ def _writer_sized(body):
     )
 
 
+def _invalid_body_metadata(section):
+    """Check present fields before dict equality can equate False, 0 and 0.0."""
+    body = section.get("body") if isinstance(section, dict) else None
+    if not isinstance(body, dict):
+        return False
+    if "bytes" in body and (type(body["bytes"]) is not int or body["bytes"] < 0):
+        return True
+    return "truncated" in body and type(body["truncated"]) is not bool
+
+
 def _section_conflicts(witness, captured, stored):
     """Whether one section (request or response) of a snapshot disagrees with its capture.
 
@@ -787,7 +797,14 @@ def _section_conflicts(witness, captured, stored):
     a bound (mask_record), keeps the captured size while the traffic row keeps the stored
     text's size, so the two honest copies of one capture differ in that number alone.
     The snapshot's value must still be a non-negative integer of an uncut body;
-    status, headers, body state, truncation flags and body text are compared as before."""
+    status, headers, body state, truncation flags and body text are compared as before.
+
+    A legacy snapshot archived before Iter58b may have no body.bytes key at all where the
+    capture recorded none (the tool client's request body) and only the bounded traffic
+    writer added one. That absence is tolerated under the same writer-sized condition;
+    a present but non-integer or negative value is still a conflict."""
+    if _invalid_body_metadata(witness) or _invalid_body_metadata(captured):
+        return True
     if witness == captured:
         return False
     if not all(isinstance(part, dict) for part in (witness, captured, stored)):
@@ -797,13 +814,12 @@ def _section_conflicts(witness, captured, stored):
         isinstance(seen, dict)
         and isinstance(held, dict)
         and _writer_sized(stored.get("body"))
-        and type(seen.get("bytes")) is int
-        and seen["bytes"] >= 0
+        and "bytes" in held
         and seen.get("truncated") is False
         and held.get("truncated") is False
     ):
         return True
-    return {**witness, "body": {**seen, "bytes": held.get("bytes")}} != captured
+    return {**witness, "body": {**seen, "bytes": held["bytes"]}} != captured
 
 
 def _snapshot_conflicts(snap, traffic, raw, run_id, worker, call):
@@ -1052,11 +1068,12 @@ def _packets(source, projection, limit):
 
 # Recorded verbatim in every assessment document (additive key of judge-assessment-2).
 SELECTION_POLICY = (
-    "judge-selection-6. Each cited reference must retain all its archived anchor IDs under "
+    "judge-selection-7. Each cited reference must retain all its archived anchor IDs under "
     "the same subject in the public projection. "
     "Complete zero-byte HTTP captures admit status and header evidence. "
     "An uncited finding has a missing anchor. A snapshot and its capture may differ in "
-    "body.bytes alone when the stored capture's value is the size of its stored text. "
+    "body.bytes alone when the stored capture's value is the size of its stored text, "
+    "including a snapshot archived with no body.bytes key. "
     "Finding targets bind under judge-binding-3 (URL authority ports are not headers, "
     "route templates with a "
     "literal segment, and a bare \"[METHOD] /path\" target bound to its owner's one captured "
