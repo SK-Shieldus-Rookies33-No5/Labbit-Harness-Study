@@ -27,7 +27,7 @@ def archive(tmp_path):
     writer.append_events(
         [
             {"seq": seq, "event": "step", "round_index": rnd, "run_id": "sample"}
-            for seq, rnd in ((9, 1), (2, 0), (5, 1), (6, 2))
+            for seq, rnd in ((2, 0), (5, 1), (6, 2), (9, 1))
         ]
     )
     for n in range(2):

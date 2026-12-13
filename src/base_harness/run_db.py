@@ -241,6 +241,7 @@ def verified_revision_decision(
     report_doc: dict,
     *,
     embedded_required: bool = False,
+    allow_id_only: bool = False,
 ) -> dict | None:
     """Read the unprojected v2 decision from the caller's publication snapshot.
 
@@ -305,12 +306,73 @@ def verified_revision_decision(
         status = RunLifecycleStatus(decision["status"])
         EngineStopReason(decision["stop_reason"])
         ObjectiveOutcome(decision["objective_outcome"])
-        matches = embedded is None or _json_equal(embedded, sanitize_output(decision))
+        matches = (
+            embedded is None
+            or (allow_id_only and embedded == {"id": key})
+            or _json_equal(embedded, sanitize_output(decision))
+        )
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise RevisionReadError(422, "revision_unreadable") from exc
     if not status.is_terminal or not matches:
         raise RevisionReadError(422, "revision_unreadable")
     return decision
+
+
+def _empty_ledger(db, run):
+    return (
+        db.execute("SELECT current,cutoff FROM runs WHERE run=?", (run,)).fetchone()
+        == (None, None)
+        and not db.execute("SELECT 1 FROM decisions LIMIT 1").fetchone()
+    )
+
+
+def _check_publication(db, run, revision, head, doc, markdown, *, publishing=False):
+    """Validate both public formats before projecting any fields from the v2 ledger."""
+    if not db.execute(
+        "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name IN ('runs','decisions')"
+    ).fetchone():
+        return None  # Reporter-only archives have no settlement authority.
+    try:
+        ruleset = sqlite_revision_ruleset(db)
+        if ruleset not in (None, V2_RULESET):
+            return None
+        if not isinstance(doc, dict) or not isinstance(markdown, bytes):
+            raise ValueError("invalid public report")
+        if ruleset == V2_RULESET and doc.get("settlement") is None and _empty_ledger(db, run):
+            return None  # A ruleset may be registered after a report-only publication.
+        decision = verified_revision_decision(
+            db, run, revision, head, ruleset, doc, embedded_required=publishing, allow_id_only=True,
+        )
+        for field in ("status", "stop_reason"):
+            if field in doc and doc[field] != decision[field]:
+                raise ValueError(f"publication {field} does not match the settlement")
+        from base_harness.types import ObjectiveOutcome
+
+        if doc.get("settlement") == {"id": decision["id"]}:
+            # An older writer supplied only the reference. Its ID was checked above.
+            doc = {**doc, "settlement": decision}
+        _validate_json_verdict(doc, decision, ObjectiveOutcome(decision["objective_outcome"]))
+        validate_published_verdict("markdown", markdown, decision)
+        return decision
+    except (RevisionReadError, KeyError, TypeError) as exc:
+        raise ValueError("published decision missing or inconsistent") from exc
+
+
+def _publication_row(db, revision, *, fmt="json", limit=MAX_REPORT):
+    row = db.execute(
+        "SELECT CASE WHEN length(json)<=? THEN json END, "
+        "CASE WHEN length(markdown)<=? THEN markdown END, revision, head "
+        "FROM public_reports, archive WHERE revision=coalesce(?,head)",
+        (limit if fmt == "json" else MAX_REPORT, limit if fmt == "markdown" else MAX_REPORT,
+         revision),
+    ).fetchone()
+    if row is None:
+        if revision is None and db.execute("SELECT head FROM archive").fetchone() == (None,):
+            raise RunReportNotPublished("report revision not published")
+        raise KeyError("report revision not published")
+    if row[0] is None or row[1] is None:
+        raise ValueError("report exceeds read limit")
+    return row
 
 
 # Retrospective review is deliberately independent of RunDB.connect and the
@@ -851,9 +913,20 @@ def publication(path):
         yield
         return
     with RunDB(path)._v2_write() as db:
-        token = _PUBLICATION.set((Path(path).resolve(), db))
+        previews = set()
+        token = _PUBLICATION.set((Path(path).resolve(), db, previews))
         try:
             yield
+            # prepare_finalization renders inside a savepoint and rolls it back.
+            # Any preview that survives must have a real decision before COMMIT.
+            for run, revision in previews:
+                if db.execute(
+                    "SELECT 1 FROM public_reports WHERE revision=?", (revision,),
+                ).fetchone():
+                    raw, md, _, head = _publication_row(db, revision)
+                    _check_publication(
+                        db, run, revision, head, json.loads(raw), md, publishing=True,
+                    )
         finally:
             _PUBLICATION.reset(token)
 
@@ -1476,34 +1549,47 @@ class RunDB:
     def append_events(self, events):
         with self._v2_write() as db:
             run = self.identity(db)
-            for event in events:
-                if event["run_id"] != run:
-                    raise ValueError("wrong event run")
-                if event["event"] == "worker_event":
-                    worker = event.get("data", {}).get("worker_event", {})
-                    event = {
-                        **event,
-                        "data": {
-                            "worker_event": {
-                                k: worker[k]
-                                for k in ("seq", "event", "ts", "run_id")
-                                if k in worker
-                            }
-                        },
-                    }
-                data = _bounded(json.dumps(event, ensure_ascii=False).encode(), MAX_EVENT)
-                db.execute(
-                    "INSERT INTO public_events VALUES(?,?,?,?)",
-                    (
-                        event["seq"],
-                        event.get("intent_id", ""),
-                        event["event"],
-                        data.decode(),
-                    ),
-                )
-                if event["event"] in ("engine_run_started", "engine_run_finished"):
-                    column = "ended_at" if event["event"] == "engine_run_finished" else "started_at"
-                    db.execute(f"UPDATE archive SET {column}=?", (event["ts"],))
+            db.execute("SAVEPOINT append_events")
+            try:
+                (last,) = db.execute("SELECT coalesce(max(seq),0) FROM public_events").fetchone()
+                for event in events:
+                    seq = event.get("seq")
+                    if type(seq) is not int or not 0 < seq <= 2**63 - 1 or seq <= last:
+                        raise ValueError("event seq must be a strictly increasing positive integer")
+                    last = seq
+                    if event["run_id"] != run:
+                        raise ValueError("wrong event run")
+                    if event["event"] == "worker_event":
+                        worker = event.get("data", {}).get("worker_event", {})
+                        event = {
+                            **event,
+                            "data": {
+                                "worker_event": {
+                                    k: worker[k]
+                                    for k in ("seq", "event", "ts", "run_id")
+                                    if k in worker
+                                }
+                            },
+                        }
+                    data = _bounded(json.dumps(event, ensure_ascii=False).encode(), MAX_EVENT)
+                    db.execute(
+                        "INSERT INTO public_events VALUES(?,?,?,?)",
+                        (
+                            event["seq"],
+                            event.get("intent_id", ""),
+                            event["event"],
+                            data.decode(),
+                        ),
+                    )
+                    if event["event"] in ("engine_run_started", "engine_run_finished"):
+                        finished = event["event"] == "engine_run_finished"
+                        column = "ended_at" if finished else "started_at"
+                        db.execute(f"UPDATE archive SET {column}=?", (event["ts"],))
+            except BaseException:
+                db.execute("ROLLBACK TO append_events")
+                raise
+            finally:
+                db.execute("RELEASE append_events")
 
     def events(self, run, after=0, limit=None, intent=None, round_index=None):
         with self.connect() as db:
@@ -1539,14 +1625,17 @@ class RunDB:
             (head,) = db.execute("SELECT head FROM archive").fetchone()
             if head != previous or (head is not None and revision != head + 1):
                 raise ValueError("report head changed; revision not published")
-            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
-                current = db.execute("SELECT current FROM runs WHERE run=?", (run,)).fetchone()
-                if (
-                    current
-                    and current[0]
-                    and (json.loads(json_bytes).get("settlement") or {}).get("id") != current[0]
-                ):
-                    raise ValueError("settlement changed; report not published")
+            if (
+                active_connection(self.path) is db
+                and sqlite_revision_ruleset(db) == V2_RULESET
+                and _empty_ledger(db, run)
+                and doc.get("settlement") is not None
+            ):
+                _PUBLICATION.get()[2].add((run, revision))
+            else:
+                _check_publication(
+                    db, run, revision, revision, doc, markdown_bytes, publishing=True,
+                )
             db.execute(
                 "INSERT INTO public_reports VALUES(?,?,?,?)",
                 (revision, record.decode(), json_bytes, markdown_bytes),
@@ -1708,8 +1797,9 @@ class RunDB:
             ).fetchone()
         if head is not None:
             report = db.execute(
-                "SELECT CASE WHEN length(json)<=? THEN json END FROM main.public_reports "
-                "WHERE revision=?", (MAX_REPORT, head),
+                "SELECT CASE WHEN length(json)<=? THEN json END, "
+                "CASE WHEN length(markdown)<=? THEN markdown END FROM main.public_reports "
+                "WHERE revision=?", (MAX_REPORT, MAX_REPORT, head),
             ).fetchone()
             if report is None or report[0] is None:
                 raise ValueError("published report missing or exceeds read limit")
@@ -1749,7 +1839,7 @@ class RunDB:
         ):
             raise ValueError("invalid archived settlement decision")
         if head is not None and version == V2_RULESET:
-            validate_published_verdict("json", report[0], decision)
+            _check_publication(db, run, head, head, json.loads(report[0]), report[1])
         return decision
 
     def outcome(self, run):
@@ -1912,21 +2002,14 @@ class RunDB:
         if fmt not in ("json", "markdown"):
             raise ValueError("unknown public report format")
         with self.connect() as db:
-            if validate_traffic and not db.in_transaction:
+            if not db.in_transaction:
                 db.execute("BEGIN")
             self.identity(db, run)
-            row = db.execute(
-                f"SELECT length({fmt}), CASE WHEN length({fmt})<=? THEN {fmt} END "
-                "FROM public_reports WHERE revision=coalesce(?,(SELECT head FROM archive))",
-                (limit, revision),
-            ).fetchone()
-            if row is None:
-                raise KeyError("report revision not published")
-            if row[1] is None:
-                raise ValueError("report exceeds read limit")
+            raw, markdown, number, head = _publication_row(db, revision, fmt=fmt, limit=limit)
             if validate_traffic:
                 validate_revision_traffic_schema(db)
-            return row[1]
+            _check_publication(db, run, number, head, json.loads(raw), markdown)
+            return raw if fmt == "json" else markdown
 
     def result(self, run, *, revision=None, _db=None):
         """Rehydrate only public value objects; never restore executable workers or file handles."""
@@ -1936,32 +2019,23 @@ class RunDB:
             if not db.in_transaction:
                 db.execute("BEGIN")
             self.identity(db, run)
-            row = db.execute(
-                "SELECT CASE WHEN length(json)<=? THEN json END, revision=head, revision "
-                "FROM public_reports, archive WHERE revision=coalesce(?,head)",
-                (MAX_REPORT, revision),
-            ).fetchone()
-            if row is None:
-                if revision is None and db.execute("SELECT head FROM archive").fetchone() == (
-                    None,
-                ):
-                    raise RunReportNotPublished("report revision not published")
-                raise KeyError("report revision not published")
-            if row[0] is None:
-                raise ValueError("report exceeds read limit")
+            raw, markdown, number, head = _publication_row(db, revision)
             validate_revision_traffic_schema(db)
-            doc = json.loads(row[0])
-            _validate_json_assurance(doc, revision=row[2])
-            _validate_run_policy(db, doc, row[2])
-            ref = (doc.get("settlement") or {}).get("id")
-            decision = db.execute(
-                "SELECT body FROM decisions WHERE run=? AND id=CASE WHEN ? THEN "
-                "(SELECT current FROM runs WHERE run=?) ELSE ? END",
-                (run, row[1], run, ref),
-            ).fetchone()
+            doc = json.loads(raw)
+            _validate_json_assurance(doc, revision=number)
+            _validate_run_policy(db, doc, number)
+            decision = _check_publication(db, run, number, head, doc, markdown)
             if decision is None:
-                raise ValueError("published decision missing")
-            doc["settlement"] = json.loads(decision[0])
+                ref = (doc.get("settlement") or {}).get("id")
+                row = db.execute(
+                    "SELECT body FROM decisions WHERE run=? AND id=CASE WHEN ? THEN "
+                    "(SELECT current FROM runs WHERE run=?) ELSE ? END",
+                    (run, number == head, run, ref),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("published decision missing")
+                decision = json.loads(row[0])
+            doc["settlement"] = decision
             doc["status"] = doc["settlement"]["status"]
             doc["stop_reason"] = doc["settlement"]["stop_reason"]
         return _decode_public_run_result(doc, run, self.path)
