@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-13 23:40 KST (UTC+09:00)
+수정 일시: 2026-12-13 23:45 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2605,6 +2605,12 @@ Linux, Python 3.12.14, pytest 9.2.0에서 신규 편집 테스트는 수정 전 
 실행 `35442604`(R17)·`ac1ed2ac`(R7)에서는 교차 계정 GET 200을 본 일반 `bola_idor` 워커가 `bola_seed_inquiry_list`·`bola_pin_account_list` 등을 호출해 `stage_not_open`·`candidate_not_selected`로 끝났다. 원인: 플래너는 도구를 고르지 않으므로(`tools: []`) 워커 도구가 프로필 전체에서 파생되었다. 플래너가 연 단계에서 후보 intent에 찍어 줄 때만 성공하는 핀·시드 도구 6개도 함께 노출되었다. 이제 `WorkerProfileDefinition.resolve_tools`는 파생 집합에서 `STAGE_STAMPED_TOOLS`를 뺀다. 하네스가 찍은 단계 집합(`_DISCOVERY_STAGE_TOOLS`, `_LIST_COLLECTION_TOOLS`)에는 그대로 남는다. 일반 워커는 `bola_verify_case`를 그대로 받으므로 시드 영수증 없이 읽기 사례를 검증할 수 있다. 단계 검토·후보 선택·이중 주체 검사 자체는 바꾸지 않았다.
 
 Linux, Python 3.12.14, pytest 9.2.0에서 신규 `tests/test_bola_post_gate_write_policy.py`(9건)와 `tests/test_bola_stage_tool_scope.py`(4건)가 통과했다. 신규 기호에 의존하므로 수정 전 트리에서는 수집 단계에서 실패하며, 같은 시나리오를 수정 전 코드에서 스크립트로 재현했다. BOLA·쓰기 정책·프로필·플래너·앱 관련 36개 파일, 1077건 중 2건이 실패했다(`test_bola_route_ownership.py::test_completed_stage_without_receipt_does_not_reissue_or_widen_access`, `test_intent_lineage_live_host.py::test_worker_acquires_reference_login_by_planner_alias_without_username`). 두 건은 수정 전 트리에서도 같은 이유로 실패한다. 변경 파일은 Ruff 0.17.5 검사를 통과했다. 스크립트 모델과 모의 전송으로만 확인했으며, 실제 프록시를 거친 `bank.ctype.cloud` 실행과 실제 제공자 호출은 검증하지 않았다.
+
+**Iter57a 권한 경계 재검토 (기준 `bc049b8`).** 인수 기준은 원장 조회 중 워커 바인딩이 해제·교체되거나 경로가 정확 승인 사례로 승격되면 해당 요청의 전송이 0건이어야 한다는 것이다. 새 바인딩은 이전 바인딩의 미사용 프록시 통과권을 사용할 수 없다. 같은 사례 경로의 동등한 URL 표기도 정확 승인이 필요하며, 원장 티켓은 사용자 정보가 포함된 URL에 사용할 수 없다.
+
+조회 후 가드가 바인딩과 사례 경로를 다시 대조하지 않아 전송을 허용했고, 바인딩 교체 뒤에도 이전 프록시 통과권이 유효했다(P1). 바인딩마다 통과권을 보관하고 조회 결과를 적용하는 잠금 안에서 바인딩과 경로를 다시 검사하도록 수정했다. 경로 키가 원문 표기를 사용해 동등한 관찰 경로에 일반 쓰기를 허용한 문제(P1)도 수정했다. 경로 분류에는 HTTPX 전송 표기와 퍼센트 인코딩 정규화를 적용한다. 정확 승인은 계속 원래 URL과 준비 요청 다이제스트를 대조한다. 티켓 조회에서 URL 사용자 정보가 정규화 과정에 빠져 다른 URL과 일치하던 문제도 차단했다.
+
+Linux, Python 3.12.14, pytest 9.2.0에서 바인딩·승격 4건과 경로 표기 3건, 티켓의 사용자 정보 거부 단언은 각 수정 전 실패했다. 수정 후 `.venv/bin/python -m pytest -o addopts='' -q tests/test_bola_post_gate_write_policy.py tests/test_bola_stage_tool_scope.py tests/test_worker_profiles.py` 80건이 통과했다. 같은 명령으로 `tests/test_bola_post_gate.py`, `tests/test_proxy_default_port.py`, `tests/test_proxy.py`, `tests/test_write_policy.py`, `tests/test_write_policy_multipart.py`, `tests/test_bola_post_review_book.py` 276건이 통과했다. Ruff 0.17.5는 검토 대상 Python 파일에서 통과했고 저장소 전체 검사에서는 해당 파일 밖에 209건이 남았다. 검증 범위는 로컬 테스트까지다. 실제 제공자·외부 대상 실행과 Claude의 독립 설계·구현 검토는 수행하지 않았다.
 
 ## 나중에 고칠 항목
 

@@ -10,12 +10,15 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import re
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from threading import Lock
 from urllib.parse import urlsplit
+
+import httpx
 
 _TRANSPORT_HEADERS = frozenset({
     "host", "content-length", "transfer-encoding", "connection",
@@ -45,9 +48,22 @@ def prepared_request_digest(
     return hashlib.sha256(serialized).hexdigest()
 
 
+_PERCENT_ESCAPE = re.compile(r"%([0-9a-fA-F]{2})")
+
+
+def _normalize_escape(match: re.Match[str]) -> str:
+    char = chr(int(match[1], 16))
+    if char.isascii() and (char.isalnum() or char in "-._~"):
+        return char
+    return match[0].upper()
+
+
 def _route_key(url: str) -> tuple[str, str, str]:
-    """Identify a protected HTTP route across default-port/host-case spellings."""
-    parts = urlsplit(url)
+    """Use the HTTP sender's spelling and normalize equivalent path escapes for guarding."""
+    try:
+        parts = urlsplit(str(httpx.URL(url)))
+    except httpx.InvalidURL as exc:
+        raise ValueError("invalid POST URL") from exc
     raw = (parts.scheme, parts.netloc, parts.path)
     if parts.scheme not in {"http", "https"}:
         return raw
@@ -56,7 +72,7 @@ def _route_key(url: str) -> tuple[str, str, str]:
         port = parts.port
     except ValueError:
         return raw
-    if not host or parts.username is not None or parts.password is not None:
+    if not host:
         return raw
     with suppress(ValueError):
         host = ipaddress.ip_address(host).compressed
@@ -64,7 +80,7 @@ def _route_key(url: str) -> tuple[str, str, str]:
     authority = f"[{host}]" if ":" in host else host
     if port is not None and port != default_port:
         authority += f":{port}"
-    return (parts.scheme, authority, parts.path or "/")
+    return (parts.scheme, authority, _PERCENT_ESCAPE.sub(_normalize_escape, parts.path or "/"))
 
 
 def _connection_hides_application_header(headers: tuple[tuple[str, str], ...]) -> bool:
@@ -149,6 +165,12 @@ class SourcePostPreview:
     body: bytes = field(repr=False)
 
 
+@dataclass(eq=False, slots=True)
+class _PolicyWriter:
+    admitted: Callable[[str, str, str], bool]
+    proxy_passes: dict[str, str] = field(default_factory=dict)
+
+
 class BolaPostGate:
     """Case-scoped deny-by-default gate shared by HTTP sender and proxy."""
 
@@ -170,8 +192,7 @@ class BolaPostGate:
         # guarded because a worker's ordinary POST was observed (`guard_observed_url`) also
         # admits a non-BOLA worker's call that the run's write policy already charged.
         self._strict_routes = self._routes
-        self._policy_writers: dict[str, Callable[[str, str, str], bool]] = {}
-        self._policy_passes: dict[tuple[str, str], str] = {}
+        self._policy_writers: dict[str, _PolicyWriter] = {}
         self._lock = Lock()
         self._grants: dict[tuple[str, str], ExactPostGrant] = {}
         self._issued_at: dict[tuple[str, str], str] = {}
@@ -228,10 +249,11 @@ class BolaPostGate:
         parts = urlsplit(url)
         if parts.scheme not in {"http", "https"} or not parts.netloc:
             raise ValueError("invalid observed POST URL")
+        route = _route_key(url)
         with self._lock:
             self._urls = self._urls | {url}
-            self._routes = self._routes | {_route_key(url)}
-            self._strict_routes = self._strict_routes | {_route_key(url)}
+            self._routes = self._routes | {route}
+            self._strict_routes = self._strict_routes | {route}
 
     def guard_observed_url(self, url: str) -> None:
         """Guard a route seen in a worker's ordinary successful POST (an observed_post lead).
@@ -242,9 +264,10 @@ class BolaPostGate:
         parts = urlsplit(url)
         if parts.scheme not in {"http", "https"} or not parts.netloc:
             raise ValueError("invalid observed POST URL")
+        route = _route_key(url)
         with self._lock:
             self._urls = self._urls | {url}
-            self._routes = self._routes | {_route_key(url)}
+            self._routes = self._routes | {route}
 
     def bind_policy_writer(
         self, worker_run_id: str, admitted: Callable[[str, str, str], bool],
@@ -256,47 +279,48 @@ class BolaPostGate:
         if not worker_run_id or not callable(admitted):
             raise ValueError("policy writer needs a worker and an admission callback")
         with self._lock:
-            self._policy_writers[worker_run_id] = admitted
+            self._policy_writers[worker_run_id] = _PolicyWriter(admitted)
 
     def release_policy_writer(self, worker_run_id: str) -> None:
         with self._lock:
             self._policy_writers.pop(worker_run_id, None)
-            for key in [key for key in self._policy_passes if key[0] == worker_run_id]:
-                del self._policy_passes[key]
 
     def _policy_write_pass(
         self, channel: str, key: tuple[str, str], method: str, url: str, digest: str,
+        route: tuple[str, str, str],
     ) -> bool:
         """An observed-only route admits a write-policy-charged call of a bound worker.
 
         The tool channel asks the worker's admission callback and remembers the prepared
         digest; the proxy channel then admits only that same request, once. A call that
         already holds or used an exact grant never takes this path."""
-        route = _route_key(url)
+        worker_id, call_id = key
         with self._lock:
-            if route in self._strict_routes or key in self._grants:
+            writer = self._policy_writers.get(worker_id)
+            if writer is None or route in self._strict_routes or key in self._grants:
                 return False
             if channel == "proxy":
-                if self._policy_passes.get(key) != digest:
+                if writer.proxy_passes.get(call_id) != digest:
                     return False
-                del self._policy_passes[key]
+                del writer.proxy_passes[call_id]
                 return True
             if key in self._used:
                 return False
-            admitted = self._policy_writers.get(key[0])
-        if admitted is None:
-            return False
         try:
-            allowed = admitted(key[1], method.upper(), url) is True
+            allowed = writer.admitted(call_id, method.upper(), url) is True
         except Exception:
             allowed = False
         if not allowed:
             return False
         with self._lock:
-            if key in self._grants or key in self._used:
+            # Release, rebind, or promotion to an exact case can race the ledger lookup.
+            if (
+                self._policy_writers.get(worker_id) is not writer
+                or route in self._strict_routes or key in self._grants or key in self._used
+            ):
                 return False
             self._used.add(key)
-            self._policy_passes[key] = digest
+            writer.proxy_passes[call_id] = digest
         return True
 
     def grant_cross_pair(
@@ -330,7 +354,10 @@ class BolaPostGate:
         principal_id: str = "",
         reserve_proxy: bool = False,
     ) -> bool:
-        if method.upper() != "POST" or _route_key(url) not in self._routes:
+        if method.upper() != "POST":
+            return True
+        route = _route_key(url)
+        if route not in self._routes:
             return True
         if channel not in {"tool", "proxy"}:
             raise ValueError("unknown POST gate channel")
@@ -340,7 +367,7 @@ class BolaPostGate:
             return False
         digest = prepared_request_digest(method, url, header_pairs, body)
         audit: tuple[ExactPostGrant, tuple[str, str, str], tuple[str, str]] | None = None
-        if self._policy_write_pass(channel, key, method, url, digest):
+        if self._policy_write_pass(channel, key, method, url, digest, route):
             return True
         with self._lock:
             missing = key not in self._grants

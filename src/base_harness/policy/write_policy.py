@@ -880,6 +880,8 @@ def canonical_write_url(url: str) -> str:
 
     Default ports are omitted and empty paths become '/', as in the proxy binding contract.
     Raises ValueError for invalid write URLs."""
+    if urlsplit(url).username is not None:
+        raise ValueError("write URL must not contain userinfo")
     try:
         parts = urlsplit(str(httpx.URL(url)))
     except (httpx.InvalidURL, UnicodeError) as exc:

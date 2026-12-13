@@ -18,7 +18,9 @@ Protected here:
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 from typing import Any
 
 import httpx
@@ -161,6 +163,29 @@ def test_write_policy_denials_stay_blocked_for_a_bound_writer():
     assert len(harness.sent) == 1
 
 
+@pytest.mark.parametrize(("case_path", "observed_path"), [
+    ("new", "n%65w"),
+    ("n%65w", "new"),
+    ("café", "caf%c3%a9"),
+])
+def test_observation_of_an_equivalent_case_path_still_requires_an_exact_grant(
+    case_path, observed_path,
+):
+    collection = ORIGIN + "/api/inquiries/"
+    gate = BolaPostGate([collection + case_path])
+    gate.guard_observed_url(collection + observed_path)
+    harness = Harness(gate)
+    harness.bind_writer()
+
+    harness.post("same-case", url=collection + observed_path)
+
+    assert harness.error("same-case") == "BOLA_POST_EXACT_GRANT_REQUIRED"
+    assert harness.sent == []
+    gate.guard_observed_url(collection + "different")
+    assert harness.post("different-case", url=collection + "different").status == ToolStatus.OK
+    assert len(harness.sent) == 1
+
+
 def test_gate_admits_only_a_call_the_ledger_holds_and_the_proxy_only_that_request_once():
     gate = _observed_gate()
     run = Run()
@@ -193,11 +218,60 @@ def test_gate_admits_only_a_call_the_ledger_holds_and_the_proxy_only_that_reques
     assert run.ledger.holds_ticket(WORKER, "c-1", "POST", ROUTE)  # read-only, not redeemed
     assert not run.ledger.holds_ticket(WORKER, "c-1", "PUT", ROUTE)
     assert not run.ledger.holds_ticket(WORKER, "c-1", "POST", ROUTE + "x")
+    default_port = ROUTE.replace("bank.test", "BANK.TEST:443")
+    assert run.ledger.holds_ticket(WORKER, "c-1", "post", default_port)
+    assert not run.ledger.holds_ticket(WORKER, "c-1", "POST", ROUTE + "?view=other")
+    assert not run.ledger.holds_ticket(WORKER, "c-1", "POST", ROUTE.replace("bank", "user@bank"))
     assert run.ledger.usage()["total"] == 1
 
     assert run.ledger.reserve(WORKER, "c-2", "POST", ROUTE, 0)
     gate.release_policy_writer(WORKER)
     assert not tool("c-2")  # a released (finished) worker is no longer a policy writer
+
+
+@pytest.mark.parametrize("change", ["release", "release_and_rebind", "promote_route"])
+def test_in_flight_admission_cannot_outlive_its_writer_or_observed_route(change):
+    gate = _observed_gate()
+    harness = Harness(gate)
+    checked, resume = Event(), Event()
+
+    def admitted(call_id: str, method: str, url: str) -> bool:
+        live = harness.run.ledger.holds_ticket(WORKER, call_id, method, url)
+        checked.set()
+        return resume.wait(5) and live
+
+    gate.bind_policy_writer(WORKER, admitted)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(harness.post, "in-flight")
+        try:
+            assert checked.wait(5)
+            if change == "promote_route":
+                gate.guard_url(ROUTE)
+            else:
+                gate.release_policy_writer(WORKER)
+                if change == "release_and_rebind":
+                    gate.bind_policy_writer(WORKER, admitted)
+        finally:
+            resume.set()
+        pending.result(timeout=5)
+
+    assert harness.error("in-flight") == "BOLA_POST_EXACT_GRANT_REQUIRED"
+    assert harness.sent == []
+    assert harness.run.ledger.usage()["total"] == 1
+    assert harness.run.ledger.usage()["pending_tickets"] == 0
+
+
+def test_rebinding_a_worker_discards_its_unspent_proxy_pass():
+    gate = _observed_gate()
+    harness = Harness(gate)
+    harness.bind_writer()
+    assert harness.run.ledger.reserve(WORKER, "old", "POST", ROUTE, 0)
+    request = dict(run_id=WORKER, call_id="old", method="POST", url=ROUTE, headers=(), body=b"")
+    assert gate.check(channel="tool", **request)
+    harness.bind_writer()
+    assert not gate.check(channel="proxy", **request)
+    assert harness.post("fresh").status == ToolStatus.OK
+    assert len(harness.sent) == 1
 
 
 def test_only_non_bola_intents_become_policy_writers():
