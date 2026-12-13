@@ -158,7 +158,8 @@ def test_a_written_note_records_its_full_provenance() -> None:
 @pytest.mark.parametrize("change", [
     {"topic": "verdict"}, {"topic": None}, {"fact": ""}, {"fact": "   "},
     {"fact": "x" * 281}, {"fact": "two\nlines"}, {"limitations": "y" * 161},
-    {"limitations": "a\rb"}, {"origin": 7}, {"fact": 5},
+    {"limitations": "a\rb"}, {"origin": 7}, {"fact": 5}, {"fact": "\udc00"},
+    {"origin": "https://\udc00.example"}, {"limitations": "\ud800"},
 ])
 def test_an_invalid_argument_is_refused_and_stores_nothing(change) -> None:
     store = _store()
@@ -325,6 +326,26 @@ def test_the_run_secret_index_refuses_a_match_and_an_unanswered_probe() -> None:
     assert len(store.notes()) == 1
 
 
+def test_notes_require_coverage_of_the_runs_durable_captures() -> None:
+    class Traffic:
+        captures = 0
+
+        def count(self, *, run_id, source=None):
+            return self.captures if source is None else 0
+
+    traffic = Traffic()
+    transactions = TransactionStore(durable_sink=traffic)
+    store = _run_notes_store(ObjectiveSpec("o", run_notes=True), transactions, "r",
+                             known_secrets=tuple)
+    assert store is not None and _write(store).written
+    assert not transactions.run_secret_index_present("r")
+    snapshot = store.to_dict()
+    traffic.captures = 1
+    assert _write(store, "another field").reason is RunNoteRejection.SECRET_INDEX_INCOMPLETE
+    assert store.deliverable() == ((), 1)
+    assert store.restore(snapshot) == 1 and store.notes() == ()
+
+
 def test_run_auth_context_ids_and_host_handles_are_refused() -> None:
     store = _run_notes_store(
         ObjectiveSpec("o", scope=ScopeSpec(target_urls=(ORIGIN + "/",)), run_notes=True),
@@ -365,7 +386,7 @@ def test_duplicates_are_refused_by_topic_origin_and_normalized_fact() -> None:
 
 
 def test_the_entry_cap_refuses_the_33rd_note_without_truncating() -> None:
-    store = _store()
+    store = _store(max_notes=MAX_NOTES + 1)
     for index in range(MAX_NOTES):
         assert _write(store, f"r{index}", topic="spa_route").written
     before = store.notes()
@@ -388,6 +409,35 @@ def test_the_byte_cap_refuses_a_note_that_does_not_fit() -> None:
     # A smaller note may still fit; the store stays bounded either way.
     _write(store, "tiny")
     assert rendered_size(store.notes()) <= MAX_RENDERED_BYTES
+
+
+def test_rendered_byte_cap_includes_escaped_text_and_both_fences() -> None:
+    store = _store(max_rendered_bytes=MAX_RENDERED_BYTES * 2)
+    for index in range(MAX_NOTES):
+        result = _write(store, f"field {index} " + "<<<>>>" * 42)
+        if not result.written:
+            assert result.reason is RunNoteRejection.BYTE_CAP
+            break
+        block = render_worker_notes_block(store.notes(), boundary="0123456789abcdef")
+        assert len(block.encode("utf-8")) <= MAX_RENDERED_BYTES
+    else:
+        pytest.fail("Oversized notes were accepted")
+    assert store.notes()
+
+
+def test_screened_checkpoint_ids_remain_reserved_after_another_restore() -> None:
+    source = _store()
+    for fact in ("first field", "second field", "third field"):
+        assert _write(source, fact).written
+    filtered = _store(secret_values=lambda: ("first field", "third field"))
+    # The pre-fix participant did not store a last-issued number.
+    assert filtered.restore({"version": 1, "notes": source.to_dict()["notes"]}) == 2
+    exported = checkpoint.export_run_notes(filtered.to_dict())
+    restored = _store()
+    state = checkpoint.RestoredParticipant(exported.version, exported.scalars, exported.collections)
+    assert restored.restore(checkpoint.run_notes_data(state)) == 0
+    assert _write(restored, "fourth field").written
+    assert [note.note_id for note in restored.notes()] == ["N2", "N4"]
 
 
 def test_concurrent_writes_are_serialized() -> None:
@@ -444,6 +494,36 @@ def _two_workers(tmp_path: Path, store: RunNotesStore | None, first_calls: list[
     worker._model = second
     art_b = worker.execute_intent(_intent("b"), run_id="run", round_index=2)
     return first, second, art_a, art_b
+
+
+@pytest.mark.parametrize(("profile_id", "chain", "status"), [
+    ("xss_proof", "stored_get", "unknown_tool"),
+    ("document_summary", "", "blocked"),
+])
+def test_restricted_worker_cannot_advertise_or_write_a_run_note(
+    tmp_path, profile_id, chain, status,
+) -> None:
+    store = _store()
+    worker = _worker(tmp_path, run_notes_store=store)
+    model = ScriptedClient([_calls(_note_call()), _text("done")])
+    worker._model = model
+    intent = _intent("restricted", profile_id=profile_id, xss_chain=chain)
+    artifact = worker.execute_intent(intent, run_id="run", round_index=1)
+    assert RECORD_RUN_NOTE_TOOL not in [tool["function"]["name"] for tool in model.calls[0][1]]
+    assert store.notes() == ()
+    results = [e["data"] for e in _events(artifact.log_path) if e["event"] == "tool_result"]
+    assert [(r["name"], r["status"]) for r in results] == [(RECORD_RUN_NOTE_TOOL, status)]
+
+
+def test_disabled_note_name_keeps_the_existing_public_event_projection(tmp_path) -> None:
+    worker = _worker(tmp_path)
+    worker._model = ScriptedClient([_calls(_note_call()), _text("done")])
+    events = []
+    worker.execute_intent(
+        _intent("plain"), run_id="run", round_index=1, event_callback=events.append,
+    )
+    call, = (ev["data"] for ev in events if ev["event"] == "tool_call")
+    assert call["arguments"] == {"fact": BENIGN, "topic": "auth_ui"}
 
 
 def test_a_worker_writes_a_note_and_the_next_worker_receives_it_in_its_user_message(
@@ -506,15 +586,53 @@ def test_the_system_prompt_is_identical_with_and_without_delivered_notes(tmp_pat
 def test_public_note_call_hides_arguments_even_if_tool_name_is_masked(tmp_path, known) -> None:
     forwarded = []
     with closing(JsonlEventLog(tmp_path / "private.jsonl", "run")) as log:
-        sink = _ForwardingEventSink(log, "run", forwarded.append, known_secrets=lambda: known)
+        sink = _ForwardingEventSink(
+            log, "run", forwarded.append, known_secrets=lambda: known, run_notes=True,
+        )
         for topic in ("other", SECRET):
             sink.emit(
                 EventType.TOOL_CALL, name=RECORD_RUN_NOTE_TOOL,
                 arguments={"topic": topic, "fact": SECRET, "limitations": SECRET, "origin": ORIGIN},
             )
+        sink.emit(EventType.MODEL_RESPONSE, tool_calls=[
+            {"id": "c1", "name": RECORD_RUN_NOTE_TOOL, "arguments": {"fact": SECRET}},
+        ])
     assert forwarded == sink.records
-    assert [event["data"]["arguments"] for event in forwarded] == [{"topic": "other"}, {}]
+    assert [event["data"]["arguments"] for event in forwarded[:2]] == [{"topic": "other"}, {}]
     assert SECRET not in json.dumps(forwarded)
+    assert SECRET not in (tmp_path / "private.jsonl").read_text()
+
+
+@pytest.mark.parametrize(("captured", "logged_name"), [
+    (False, RECORD_RUN_NOTE_TOOL), (True, "[masked]_run_note"), (True, "another_tool"),
+])
+def test_node_trace_withholds_rejected_note_arguments_from_both_sources(
+    tmp_path, captured, logged_name,
+) -> None:
+    from test_ui_node_trace import _CALL, _INTENT, _RUN, _WORKER, _normalized, _write_exchanges
+
+    from base_harness.ui_node_trace import read_node_trace
+
+    canary = "fixture-private-context"
+    call = {"id": _CALL, "name": RECORD_RUN_NOTE_TOOL, "arguments": {"fact": canary}}
+    worker_dir = tmp_path / "workers" / _INTENT
+    worker_dir.mkdir(parents=True)
+    log = worker_dir / f"{_WORKER}.events.jsonl"
+    with closing(JsonlEventLog(log, _WORKER)) as sink:
+        sink.emit(EventType.RUN_NOTE_DELIVERED, count=0)
+        sink.emit(EventType.MODEL_RESPONSE, tool_calls=[{**call, "name": logged_name}])
+        sink.emit(EventType.RUN_NOTE_REJECTED, reason="secret_screen")
+    if captured:
+        _write_exchanges(tmp_path)
+        with closing(sqlite3.connect(tmp_path / "private" / "model_exchanges.sqlite3")) as db, db:
+            db.execute("UPDATE attempts SET normalized_response=? WHERE seq=2",
+                       (_normalized("", "", [call]),))
+    trace = read_node_trace(tmp_path, _RUN, [{"intent_id": _INTENT, "worker_run_id": _WORKER}],
+                            intent_id=_INTENT, public_state=None)
+    turn, = trace["workers"][0]["turns"]
+    assert turn["source"] == ("model_exchanges" if captured else "worker_log")
+    assert turn["tool_calls"][0]["id"] == _CALL
+    assert canary not in json.dumps(trace)
 
 
 def test_a_refused_note_is_reported_without_echoing_it(tmp_path) -> None:
@@ -758,8 +876,10 @@ def test_a_real_checkpoint_keeps_the_notes_and_a_resume_restores_them_rescreened
         f"route /#/r{i} renders a list" for i in (1, 2, 3)]
     assert generations[-1].round_index == 2
     data = checkpoint.run_notes_data(states[checkpoint.RUN_NOTES])
-    assert data == {"version": 1, "notes": [
-        n.to_dict() for n in live.run_notes_store.notes()[:2]]}
+    assert data == {"version": 1, "last_note_number": 2, "notes": [
+        {"note_id": f"N{i}", "round_index": i, "producer_intent_id": f"i{i}",
+         "topic": "spa_route", "origin": "", "fact": f"route /#/r{i} renders a list"}
+        for i in (1, 2)]}
 
     # Tamper the restored copy: a note carrying a JWT must not come back.
     states[checkpoint.RUN_NOTES].collections["notes"].append(RunNote(

@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-13 14:27 KST (UTC+09:00)
+수정 일시: 2026-12-13 20:16 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -565,6 +565,17 @@ Linux, Python 3.12.14, pytest 9.2.0에서 `0acb0156`의 두 본문을 실제 `ht
 - **R5 검토 반영(R6, Orca `task_7123d44d6a3c`):** 중단에 실패한 라우트가 있으면 `close_page`가 페이지를 닫지 않고 `RouteUnresolved`를 던진다. 묶인 출처 필드(`session_ref` 등)가 빠진 행은 거절한다. `uv run pytest tests/test_browser_session.py tests/test_browser_e2e_discover.py tests/test_browser_e2e_flow.py`에서 107개가 통과했다. 실제 Chromium·세션·lineage 묶음(`test_browser_e2e_session_live.py`, `test_browser_e2e_session.py`, `test_lineage_capabilities.py`, `test_intent_lineage_w2a.py`, `test_e2e_body_tool.py`)에서도 180개가 통과했다. `uv run ruff check`와 `git diff --check`도 통과했고, 수정을 되돌린 사본에서는 새 시험 2개가 실패했다.
 - **R6 검토 반영(R7, Orca `task_e0a618f2f8fb`):** 처리 중 라우트는 해결이 확인된 뒤에만 등록에서 지운다. 그래서 `fulfill`과 `abort`가 모두 실패한 라우트가 있으면, 핸들러가 돌아간 뒤에도 `close_page`가 페이지를 닫지 않는다. `uv run pytest tests/test_browser_session.py tests/test_browser_e2e_discover.py tests/test_browser_e2e_flow.py`에서 107개가 통과했다. 실제 Chromium·세션·lineage 묶음에서도 180개가 통과했다. `uv run ruff check`와 `git diff --check`도 통과했고, 수정을 되돌린 사본에서는 확장한 `test_r6_1`이 실패했다.
 - **미검증:** 실제 제공자 모델, 실제 대상 앱, 전체 저장소 테스트, R2~R7 반영의 독립 재검토.
+
+### 12월 13일 — Iter54 공유 메모의 권한·출처와 노드 트레이스
+
+`b64f362..7184e6f`를 단독 검토했다. 인수 기준은 도구 목록이 닫힌 워커의 메모 쓰기 거부, 두 번 복원해도 같은 ID가 다른 사실을 가리키지 않을 것, 신뢰 경계를 포함한 전달 블록의 4096바이트·32개 상한, 거부된 인자의 공개 차단, 기본 실행의 바이트 호환이다.
+
+- **권한과 저장.** 수정 전에는 닫힌 체인에 메모 도구가 추가됐고, 두 메모를 제외하고 `N2`만 복원한 뒤 새 기록도 `N2`가 됐다. 워커가 제한 목록과 도구 없는 프로필을 존중하도록 하고 마지막 발급 번호를 체크포인트에 보관했다. 이전 체크포인트는 원래 기록들의 번호에서 시작한다.
+- **크기와 입력.** 구분자를 이스케이프한 전달 블록이 4558바이트여도 저장되던 사례를 재현했다. 저장·복원에서 실제 전달 형식의 UTF-8 크기를 검사한다. 단독 서로게이트는 잘못된 입력으로 거부한다.
+- **공개 경계.** 영구 캡처 수가 비밀 색인의 캡처 수를 넘으면 쓰기·전달·복원에서 메모를 보류한다. 노드 트레이스가 워커 로그와 비공개 모델 응답에서 거부된 메모 인자를 각각 다시 공개하던 사례를 재현했다. 워커 로그의 호출을 기록할 때 인자를 축소하고, UI는 호출 ID로 가려야 할 인자를 대조한다.
+- **검증.** Python 3.12.14에서 `.venv/bin/python -m pytest -q tests/test_run_notes.py tests/test_worker_profiles.py tests/test_iter52_compact_schema.py tests/test_pi_compaction.py` 241개, `tests/test_ui_node_trace.py tests/test_enh06_checkpoint_contract.py` 43개가 통과했다. 변경 Python 파일의 `ruff check`와 `git diff --check`는 통과했다. 저장소 전체 `ruff check`에는 변경 파일 밖의 진단 209개가 남았다.
+- **기본값 대조.** 동일한 스크립트 모델·UUID·시각으로 세 문맥 모드의 두 라운드를 실행했다. 선언하지 않은 도구 이름으로 호출하는 사례도 포함했다. 기준 리비전, 새 리비전의 기본값, 명시적 `false` 사이에서 설정·호환 문서, 모델 요청, 워커 로그, 노드 트레이스, 결과·보고서를 포함한 SQLite 논리 덤프 등 32개 산출물의 바이트를 대조했다.
+- **범위.** 운영 재개 시 비밀 색인이 불완전하다고 표시되므로 해당 메모는 복원에서 제외된다. 정상 자료의 왕복은 별도 SQLite 사본과 판정 가능한 비밀 색인으로 검증했다. 실제 제공자와 별도의 Claude 설계·구현 검토는 이번 작업 범위에서 수행하지 않았다.
 
 ## 5. 감사 저장소와 내보내기: 읽지 못한 자료를 ‘없음’으로 보고하지 않는다
 

@@ -36,6 +36,7 @@ from base_harness.redaction import fence_untrusted, harvest_record_secrets, mask
 from base_harness.report.reporter import url_in_scope
 from base_harness.retry_requests import masked_retry_hint
 from base_harness.run_notes import (
+    WORKER_BOUNDARY_LENGTH,
     RunNoteCatalog,
     RunNoteExecutor,
     RunNotesStore,
@@ -84,6 +85,7 @@ from base_harness.worker_profiles import (
     CapabilitySnapshot,
     WorkerProfileDefinition,
     effective_tools,
+    tool_free,
 )
 from base_harness.xss_workflow import chain_worker_tools
 
@@ -724,7 +726,7 @@ class _LoopIntentWorker:
         prerequisite_outputs: tuple[tuple[str, str], ...] = (),
     ) -> WorkerExecutionArtifact:
         worker_run_id = uuid4().hex
-        worker_boundary = uuid4().hex[:16]
+        worker_boundary = uuid4().hex[:WORKER_BOUNDARY_LENGTH]
         worker_dir = self._run_dir / "workers" / intent.id
         worker_dir.mkdir(parents=True, exist_ok=True, mode=0o700 if intent.inputs else 0o777)
         if intent.inputs:
@@ -839,10 +841,13 @@ class _LoopIntentWorker:
                     known_secrets,
                     public_task=intent.task if user_task != intent.task else None,
                     login_account_ref=self._login_account_ref,
+                    run_notes=self._run_notes_store is not None,
                 )
                 if notes_store is not None and notes_delivery is not None:
                     sink.emit(EventType.RUN_NOTE_DELIVERED, **notes_delivery)
-                    if intent.max_tool_calls > 0:
+                    # A stamped task allowlist is closed at dispatch (BUG-32).
+                    if (intent.max_tool_calls > 0 and not profile.allowed_tool_names
+                            and not tool_free(definition)):
                         catalog = RunNoteCatalog(catalog, record_run_note_spec())
                         executor = RunNoteExecutor(
                             executor,

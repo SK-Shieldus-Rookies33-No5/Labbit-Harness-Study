@@ -46,7 +46,8 @@ from base_harness.model.exchanges import (
     ExchangeSchemaError,
     open_closed_exchange_db,
 )
-from base_harness.redaction import sanitize_output, sanitize_output_text
+from base_harness.redaction import MASK, sanitize_output, sanitize_output_text
+from base_harness.run_notes import RECORD_RUN_NOTE_TOOL
 
 TRACE_SCHEMA = "node-trace-1"
 JUDGE_SUMMARY_SCHEMA = "judge-summary-1"
@@ -157,12 +158,17 @@ def _read_regular(base: Path, parts: Iterable[str], limit: int) -> tuple[bytes, 
 # --------------------------------------------------------------------------- node trace
 
 
-def _tool_call(raw: object, results: Mapping[str, dict[str, Any]], budget: _Budget) -> dict | None:
+def _tool_call(
+    raw: object, results: Mapping[str, dict[str, Any]], budget: _Budget,
+    withheld_call_ids: frozenset[str],
+) -> dict | None:
     if not isinstance(raw, Mapping):
         return None
     call_id = raw.get("id") if isinstance(raw.get("id"), str) else ""
     arguments = raw.get("arguments")
-    if not isinstance(arguments, (Mapping, list)):
+    if call_id in withheld_call_ids:
+        arguments = {}
+    elif not isinstance(arguments, (Mapping, list)):
         arguments = raw.get("raw_arguments") if isinstance(raw.get("raw_arguments"), str) else ""
     if isinstance(arguments, (Mapping, list)):
         # sanitize_output masks credential-named keys and HTTP transaction records first.
@@ -195,6 +201,7 @@ def _turn(
     results: Mapping[str, dict[str, Any]],
     budget: _Budget,
     extra: Mapping[str, Any],
+    withheld_call_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     message = _message(response)
     raw_calls = message.get("tool_calls")
@@ -204,7 +211,7 @@ def _turn(
     calls = [
         call
         for raw in calls_in[:MAX_TOOL_CALLS_PER_TURN]
-        if (call := _tool_call(raw, results, budget)) is not None
+        if (call := _tool_call(raw, results, budget, withheld_call_ids)) is not None
     ]
     turn: dict[str, Any] = {
         **extra,
@@ -234,6 +241,21 @@ def _call_ids(response: Mapping[str, Any]) -> frozenset[str]:
 def _content(response: Mapping[str, Any]) -> str:
     content = _message(response).get("content")
     return content if isinstance(content, str) else ""
+
+
+def _withheld_note_call_ids(response: Mapping[str, Any], notes_enabled: bool) -> frozenset[str]:
+    calls = response.get("tool_calls")
+    hidden = set()
+    for call in calls if isinstance(calls, list) else ():
+        if not isinstance(call, Mapping) or not isinstance(call.get("id"), str):
+            continue
+        name = call.get("name")
+        legacy_note = notes_enabled and isinstance(name, str) and (
+            name == RECORD_RUN_NOTE_TOOL or MASK in name
+        )
+        if legacy_note or call.get("note_arguments_withheld") is True:
+            hidden.add(call["id"])
+    return frozenset(hidden)
 
 
 def _worker_log(
@@ -386,26 +408,34 @@ def _worker_trace(
     trace["worker_log"] = "truncated" if cut else "read"
     results = _tool_results(events)
     responses = [event["data"] for event in events if event.get("event") == "model_response"]
+    # Earlier opt-in logs kept raw calls. A masked tool name in those logs cannot rule
+    # out a note. Carry the decision by call ID to the matched private exchange as well.
+    notes_enabled = any(event.get("event") == "run_note_delivered" for event in events)
     for event in events:
         if event.get("event") == "run_end":
             trace["stop_reason"] = _token(event["data"].get("stop_reason"))
     trace["omitted_turns"] = max(len(responses) - turns_left, 0)
     for data in responses[:turns_left]:
         extra: dict[str, Any] = {"step": _count(data.get("step")) or None}
+        withheld = _withheld_note_call_ids(data, notes_enabled)
         exchange = _match_exchange(data, exchanges, used)
         if exchange is None:
             trace["turns"].append(
-                _turn(data, source="worker_log", results=results, budget=budget, extra=extra)
+                _turn(data, source="worker_log", results=results, budget=budget, extra=extra,
+                      withheld_call_ids=withheld)
             )
             continue
         used.add(exchange["seq"])
+        # An exchange is matched by call ID. Check its tool name too when a provider
+        # reused an ID for a different call.
+        withheld |= _withheld_note_call_ids(_message(exchange["response"]), notes_enabled)
         extra.update(
             phase=exchange["phase"], attempt=exchange["attempt"],
             disposition=exchange["disposition"],
         )
         trace["turns"].append(_turn(
             exchange["response"], source="model_exchanges", results=results, budget=budget,
-            extra=extra,
+            extra=extra, withheld_call_ids=withheld,
         ))
     return trace
 

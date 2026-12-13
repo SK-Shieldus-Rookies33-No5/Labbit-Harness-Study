@@ -25,6 +25,11 @@ from base_harness.types import (
 )
 
 
+def _note_arguments(arguments: Any) -> dict[str, str]:
+    topic = arguments.get("topic") if isinstance(arguments, dict) else None
+    return {"topic": topic} if topic in NOTE_TOPICS else {}
+
+
 class _ForwardingEventSink:
     _MAX_API_INVENTORIES = 10
     _MAX_API_INVENTORY_CHARS = 2_000_000
@@ -37,7 +42,10 @@ class _ForwardingEventSink:
         known_secrets: Callable[[], Sequence[str]] | None = None,
         public_task: str | None = None,
         login_account_ref: Callable[[Mapping[str, Any]], str | None] | None = None,
+        *,
+        run_notes: bool = False,
     ) -> None:
+        self._run_notes = run_notes
         self._login_account_ref = login_account_ref
         self.login_results: list[LoginResult] = []
         self._jsonl = jsonl_sink
@@ -145,6 +153,11 @@ class _ForwardingEventSink:
 
     def emit(self, event: EventType, **data: Any) -> None:
         raw_data = to_jsonable(data)
+        if self._run_notes and event is EventType.MODEL_RESPONSE and isinstance(raw_data, dict):
+            for call in raw_data.get("tool_calls") or ():
+                if isinstance(call, dict) and call.get("name") == RECORD_RUN_NOTE_TOOL:
+                    call["arguments"] = _note_arguments(call.get("arguments"))
+                    call["note_arguments_withheld"] = True
         if (
             event is EventType.RUN_START
             and self._public_task is not None
@@ -153,6 +166,10 @@ class _ForwardingEventSink:
             raw_data["task"] = self._public_task
         if self._known_secrets is not None:
             raw_data = mask_known_secrets(raw_data, self._known_secrets())
+        # Identify the call by its original name. Its display name may already be masked.
+        if (self._run_notes and event is EventType.TOOL_CALL and isinstance(raw_data, dict)
+                and data.get("name") == RECORD_RUN_NOTE_TOOL):
+            raw_data["arguments"] = _note_arguments(raw_data.get("arguments"))
         if event is EventType.TOOL_RESULT and isinstance(raw_data, dict):
             content = raw_data.get("content")
             if (
@@ -216,22 +233,6 @@ class _ForwardingEventSink:
             # itself and shows nothing else (Iter43 3.3, display records).
             raw_data = redact_event_data(
                 {**raw_data, "arguments": display_discovery_arguments(raw_data.get("arguments"))},
-                max_str_chars=240,
-            )
-        elif (
-            event is EventType.TOOL_CALL and isinstance(raw_data, dict)
-            # The display name may already have been partially masked as a known secret.
-            and data.get("name") == RECORD_RUN_NOTE_TOOL
-        ):
-            # Iter54: emitted before the note is screened, so the public record names the topic
-            # (a closed enum, else nothing) and never the fact, origin or limitations.
-            arguments = raw_data.get("arguments")
-            topic = arguments.get("topic") if isinstance(arguments, dict) else None
-            raw_data = redact_event_data(
-                {
-                    **raw_data,
-                    "arguments": {"topic": topic} if topic in NOTE_TOPICS else {},
-                },
                 max_str_chars=240,
             )
         else:

@@ -48,6 +48,7 @@ MAX_LIMITATIONS_CHARS = 160
 MAX_ORIGIN_CHARS = 2048
 MAX_NOTES = 32
 MAX_RENDERED_BYTES = 4096
+WORKER_BOUNDARY_LENGTH = 16
 RUN_NOTES_HEADING = "## Shared Run Notes (Advisory Only — Not Evidence or Permission)"
 RUN_NOTES_FENCE_LABEL = "RUN_NOTES"
 STORE_VERSION = 1
@@ -117,7 +118,8 @@ _PROSE_CREDENTIAL_RE = re.compile(
 _AUTH_CONTEXT_RE = re.compile(r"(?i)auth_context(?:_id)?|\bctx-[0-9]+\b|\bcr1-[0-9a-f]{8,}")
 _INLINE_URL_RE = re.compile(r"(?i)https?://[^\s\"'<>]+")
 _OPAQUE_RUN_RE = re.compile(r"[A-Za-z0-9_\-+=]{32,}")
-_CONTROL_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
+# Single-line Unicode scalar text only. JSON can decode an isolated UTF-16 surrogate.
+_INVALID_TEXT_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029\ud800-\udfff]")
 
 
 def _looks_like_token(scheme: str, value: str) -> bool:
@@ -251,12 +253,12 @@ class RunNote:
             not isinstance(self.producer_intent_id, str)
             or not self.producer_intent_id
             or len(self.producer_intent_id) > 128
-            or _CONTROL_RE.search(self.producer_intent_id)
+            or _INVALID_TEXT_RE.search(self.producer_intent_id)
         ):
             raise ValueError("producer_intent_id must be a non-empty single-line string")
         if self.topic not in NOTE_TOPICS:
             raise ValueError("topic must be one of " + ", ".join(NOTE_TOPICS))
-        if not isinstance(self.origin, str) or (
+        if not isinstance(self.origin, str) or _INVALID_TEXT_RE.search(self.origin) or (
             self.origin and normalize_origin_from_url(
                 self.origin, require_origin_only=True
             ) != self.origin
@@ -311,7 +313,7 @@ def _check_text(value: Any, name: str, limit: int, *, required: bool) -> None:
         raise ValueError(f"{name} must not be blank")
     if len(value) > limit:
         raise ValueError(f"{name} must be at most {limit} characters")
-    if value != value.strip() or _CONTROL_RE.search(value):
+    if value != value.strip() or _INVALID_TEXT_RE.search(value):
         raise ValueError(f"{name} must be one trimmed line")
 
 
@@ -342,8 +344,7 @@ def render_worker_notes_block(notes: Sequence[RunNote], *, boundary: str | None 
     """The advisory Markdown block a worker receives, or "" for no notes.
 
     With `boundary` (the worker's trust boundary, declared in its system prompt) the note lines
-    are fenced as untrusted data. `MAX_RENDERED_BYTES` applies to the unfenced form, which
-    depends only on the notes.
+    are fenced as untrusted data. The store budgets for the complete fenced form.
     """
     if not notes:
         return ""
@@ -356,7 +357,9 @@ def render_worker_notes_block(notes: Sequence[RunNote], *, boundary: str | None 
 
 
 def rendered_size(notes: Sequence[RunNote]) -> int:
-    return len(render_worker_notes_block(notes).encode("utf-8"))
+    # The real worker boundary is random hex. Only its byte length affects the budget.
+    block = render_worker_notes_block(notes, boundary="0" * WORKER_BOUNDARY_LENGTH)
+    return len(block.encode("utf-8"))
 
 
 SecretSource = Callable[[], Iterable[str]]
@@ -377,6 +380,7 @@ class RunNotesStore:
         *,
         secret_values: SecretSource | None = None,
         run_secret_check: RunSecretCheck | None = None,
+        coverage_verified: Callable[[], bool] | None = None,
         context_ids: SecretSource | None = None,
         origin_check: Callable[[str], bool] | None = None,
         max_notes: int = MAX_NOTES,
@@ -384,18 +388,26 @@ class RunNotesStore:
     ) -> None:
         self._lock = Lock()
         self._notes: list[RunNote] = []
+        self._last_note_number = 0
         self._keys: dict[tuple[str, str, str], str] = {}
         self._secret_values = secret_values
         self._run_secret_check = run_secret_check
+        self._coverage_verified = coverage_verified
         self._context_ids = context_ids
         self._origin_check = origin_check
-        self._max_notes = max_notes
-        self._max_rendered_bytes = max_rendered_bytes
+        self._max_notes = min(MAX_NOTES, max_notes)
+        self._max_rendered_bytes = min(MAX_RENDERED_BYTES, max_rendered_bytes)
 
     # ------------------------------------------------------------------ screening
     def _screen(self, texts: Iterable[str], extra_secret_values: Iterable[str]) -> ScreenHit | None:
-        secrets = [*(self._secret_values() if self._secret_values else ()), *extra_secret_values]
-        contexts = tuple(self._context_ids()) if self._context_ids else ()
+        try:
+            if self._coverage_verified and self._coverage_verified() is not True:
+                return ScreenHit.RUN_SECRET_UNANSWERED
+            known = self._secret_values() if self._secret_values else ()
+            secrets = [*known, *extra_secret_values]
+            contexts = tuple(self._context_ids()) if self._context_ids else ()
+        except Exception:
+            return ScreenHit.RUN_SECRET_UNANSWERED
         for text in texts:
             hit = screen_note_text(
                 text, secrets, run_secret_check=self._run_secret_check, context_ids=contexts,
@@ -444,7 +456,8 @@ class RunNotesStore:
             _check_text(limitations, "limitations", MAX_LIMITATIONS_CHARS, required=False)
         except ValueError:
             return RunNoteWrite(False, reason=RunNoteRejection.INVALID_ARGUMENT)
-        if not isinstance(producer_intent_id, str):
+        if (not isinstance(producer_intent_id, str) or _INVALID_TEXT_RE.search(producer_intent_id)
+                or _INVALID_TEXT_RE.search(origin)):
             return RunNoteWrite(False, reason=RunNoteRejection.INVALID_ARGUMENT)
         extra = tuple(extra_secret_values)
         hit = self._screen((fact, limitations, origin, producer_intent_id), extra)
@@ -460,7 +473,7 @@ class RunNotesStore:
         with self._lock:
             try:
                 note = RunNote(
-                    note_id=f"N{len(self._notes) + 1}",
+                    note_id=f"N{self._last_note_number + 1}",
                     round_index=round_index,
                     producer_intent_id=producer_intent_id,
                     topic=topic,
@@ -483,6 +496,7 @@ class RunNotesStore:
         if rendered_size((*self._notes, note)) > self._max_rendered_bytes:
             return RunNoteWrite(False, reason=RunNoteRejection.BYTE_CAP)
         self._notes.append(note)
+        self._last_note_number += 1
         self._keys[note.dedup_key()] = note.note_id
         return RunNoteWrite(True, note=note)
 
@@ -508,12 +522,18 @@ class RunNotesStore:
 
     # ------------------------------------------------------------------ checkpoint
     def to_dict(self) -> dict[str, Any]:
-        return {"version": STORE_VERSION, "notes": [note.to_dict() for note in self.notes()]}
+        with self._lock:
+            return {
+                "version": STORE_VERSION,
+                "last_note_number": self._last_note_number,
+                "notes": [note.to_dict() for note in self._notes],
+            }
 
     def reset(self) -> None:
         with self._lock:
             self._notes.clear()
             self._keys.clear()
+            self._last_note_number = 0
 
     def restore(self, data: Any) -> int:
         """Replace the store with checkpointed `data`; returns the number of notes dropped.
@@ -527,6 +547,11 @@ class RunNotesStore:
         ):
             raise ValueError("not a run notes store")
         dropped = 0
+        # Older snapshots contain only the notes. Reserve even the IDs whose text the
+        # current screen withholds, since earlier public events can still reference them.
+        last_note_number = data.get("last_note_number", 0)
+        if type(last_note_number) is not int or not 0 <= last_note_number <= 9999:
+            raise ValueError("invalid last note number")
         admitted: list[RunNote] = []
         for raw in data["notes"]:
             try:
@@ -534,6 +559,7 @@ class RunNotesStore:
             except (ValueError, TypeError):
                 dropped += 1
                 continue
+            last_note_number = max(last_note_number, int(note.note_id[1:]))
             if self._screen(note._screenable_texts(), ()) is not None or (
                 note.origin and self._check_origin(note.origin) != note.origin
             ):
@@ -541,6 +567,7 @@ class RunNotesStore:
                 continue
             admitted.append(note)
         with self._lock:
+            self._last_note_number = last_note_number
             self._notes.clear()
             self._keys.clear()
             for note in admitted:

@@ -397,7 +397,8 @@ def export_run_notes(data: Mapping[str, Any]) -> ParticipantState:
     notes = list(data.get("notes", ()))
     return ParticipantState(
         RUN_NOTES_PARTICIPANT_VERSIONS[RUN_NOTES],
-        {"note_count": len(notes), "store_version": int(data.get("version", 0))},
+        {"note_count": len(notes), "store_version": int(data.get("version", 0)),
+         "last_note_number": data.get("last_note_number", 0)},
         {"notes": notes},
     )
 
@@ -407,7 +408,10 @@ def run_notes_data(stored: RestoredParticipant) -> dict[str, Any]:
     notes = list(stored.collections.get("notes", []))
     if len(notes) != stored.scalars.get("note_count"):
         raise RecoveryRefused("checkpoint_corrupt", "run_notes")
-    return {"version": stored.scalars.get("store_version"), "notes": notes}
+    return {
+        "version": stored.scalars.get("store_version"), "notes": notes,
+        "last_note_number": stored.scalars.get("last_note_number", 0),
+    }
 
 
 def check_loop_quiescent(values: Mapping[str, Any]) -> None:

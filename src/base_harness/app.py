@@ -3638,6 +3638,7 @@ def _run_notes_store(
 
     return RunNotesStore(
         secret_values=known_secrets,
+        coverage_verified=lambda: store.run_secret_coverage(run_id).verified,
         run_secret_check=lambda text: store.run_text_contains_secret(run_id, text),
         context_ids=handles,
         origin_check=lambda origin: url_in_scope(origin + "/", scope)[0],
