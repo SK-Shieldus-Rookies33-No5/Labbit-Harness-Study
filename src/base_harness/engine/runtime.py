@@ -418,6 +418,31 @@ def _intent_budget(item: IntentTask) -> dict[str, Any]:
     return {"id": item.id, "max_steps": item.max_steps, "max_tool_calls": item.max_tool_calls}
 
 
+_REVIEW_ERRORS = frozenset({"gate_error", "gate_unavailable", "reviewer_unavailable"})
+
+
+def _independent_document(item: IntentTask) -> bool:
+    """Only pinned document work can proceed without the refused batch."""
+    return (
+        item.profile_id in {"document_summary", "document_comparison"}
+        and bool(item.inputs)
+        and not item.tools and item.max_tool_calls == 0
+        and not item.depends_on and not item.prior_intent_refs and not item.discovery_ids
+        and not item.retry_of
+    )
+
+
+class _RuntimeEvents(RunEvents):
+    """Attach the host's review outcome to the terminal event before public masking."""
+
+    permission_review: dict[str, Any] | None = None
+
+    def _public_event_data(self, name: str, data: dict[str, Any]) -> dict[str, Any]:
+        if name == EngineEventType.ENGINE_RUN_FINISHED.value and self.permission_review:
+            data = {**data, "permission_review": self.permission_review}
+        return super()._public_event_data(name, data)
+
+
 class ExplorationEngine:
     """Executes iterative Planner -> Intent Workers -> State Feedback -> Planner rounds.
 
@@ -597,9 +622,13 @@ class ExplorationEngine:
                 return True, {}, not committed
             return (True, {}, False) if answer else (False, {"reason_code": "gate_denied"}, False)
         except PermissionRequestDenied as exc:
-            diagnostic = {"reason_code": _denial_code(exc.code)}
+            diagnostic: dict[str, Any] = {"reason_code": _denial_code(exc.code)}
             if type(exc.request_index) is int and 0 <= exc.request_index < len(requests):
                 diagnostic["request_index"] = exc.request_index
+            elif exc.request_index is not None:
+                diagnostic["revision_not_started_reason"] = "invalid_request_index"
+            elif diagnostic["reason_code"] == "request_revision" and len(requests) > 1:
+                diagnostic["revision_not_started_reason"] = "request_index_required"
             return False, diagnostic, False
         except Exception:
             return False, {"reason_code": "gate_error"}, False
@@ -724,7 +753,7 @@ class ExplorationEngine:
             effective_run_id, objective_spec, self._assurance_policy,
             discovery_release=self._discovery_release,
         )
-        events = RunEvents(
+        events = _RuntimeEvents(
             run_id=effective_run_id,
             archive_max_seq=resume.archive_max_seq if resume is not None else 0,
             acc=acc,
@@ -1082,7 +1111,8 @@ class ExplorationEngine:
                     remaining_intents=rem_intents,
                     remaining_steps=max(0, rem_steps - planner_max_steps),
                     remaining_tool_calls=max(0, rem_tools - planner_max_tools),
-                    executor=self._planner_executor, event_sink=sink, run_id=effective_run_id,
+                    executor=None if state.permission_round_handled else self._planner_executor,
+                    event_sink=sink, run_id=effective_run_id,
                     **(
                         {
                             "intent_context": state.lineage_round_input,
@@ -1508,6 +1538,19 @@ class ExplorationEngine:
                 state.final_reason = EngineStopReason.PLANNER_ABORTED
                 state.final_error = decision.stop_reason or decision.summary
                 break
+            if state.permission_round_handled and (
+                decision.permission_requests or decision.permission_intents
+                or any(
+                    not _independent_document(item)
+                    or item.id in acc.skipped_intent_ids or item.id in acc.worker_artifacts
+                    for item in decision.intents
+                )
+            ):
+                # No second gate or reuse of a refused ID. The original skips and receipts
+                # remain authoritative even if the planner repeats the entire batch.
+                state.final_reason = EngineStopReason.PERMISSION_DENIED
+                state.final_error = "permission request denied"
+                break
             if sweep_round is None:
                 # The planner continued outside the sweep: the COMPLETE that started it no
                 # longer stands for the run.
@@ -1853,6 +1896,7 @@ class ExplorationEngine:
                     if (
                         not permitted
                         and "request_index" not in diagnostic
+                        and "revision_not_started_reason" not in diagnostic
                         and len(decision.permission_requests) == 1
                         and diagnostic.get("reason_code") in {"gate_denied", "request_revision"}
                     ):
@@ -1864,6 +1908,12 @@ class ExplorationEngine:
                         approved=permitted,
                         **diagnostic,
                     )
+                if review_stopped or token.is_cancelled():
+                    events.permission_review = {
+                        "phase": "initial",
+                        "reason_code": "cancelled" if token.is_cancelled() else "deadline_exceeded",
+                        "revision_status": "not_started",
+                    }
                 if token.is_cancelled():
                     acc.record_decision(replace(decision, intents=()))
                     for pending in decision.intents:
@@ -1879,6 +1929,9 @@ class ExplorationEngine:
                     break
                 if permitted is False:
                     state.permission_round_handled = True
+                    events.permission_review = {
+                        **diagnostic, "phase": "initial", "revision_status": "not_started",
+                    }
                     (
                         state.final_status, state.final_reason, state.final_error,
                     ) = self._handle_permission_denial(
@@ -1888,7 +1941,7 @@ class ExplorationEngine:
                         run_id=effective_run_id,
                         round_index=round_index,
                         denial_seq=denial_event.seq,
-                        diagnostic=diagnostic,
+                        diagnostic=events.permission_review,
                         work_deadline=work_deadline,
                         work_step_limit=work_step_limit,
                         token=token,
@@ -1910,6 +1963,23 @@ class ExplorationEngine:
                             if pause_control is not None else {}
                         ),
                     )
+                    notify_state()
+                    if (
+                        state.final_status is RunLifecycleStatus.COMPLETED
+                        and state.final_reason is EngineStopReason.PERMISSION_DENIED
+                        and sweep_round is None and not constraints.planner_tools
+                        and (not constraints.max_rounds or round_index < constraints.max_rounds)
+                        and any(
+                            _independent_document(item)
+                            and artifact_clean(acc.worker_artifacts.get(item.id))
+                            for item in decision.intents
+                        )
+                    ):
+                        # Re-enter the ordinary budget/deadline checks. The next decision
+                        # can close the plan or request further independent documents.
+                        state.final_reason = EngineStopReason.MAX_ROUNDS
+                        state.final_error = ""
+                        continue
                     break
 
             if review_stopped or (decision.intents and work_deadline.insufficient()):
@@ -2463,7 +2533,7 @@ class ExplorationEngine:
         run_id: str,
         round_index: int,
         denial_seq: int,
-        diagnostic: Mapping[str, Any],
+        diagnostic: dict[str, Any],
         work_deadline: Deadline,
         work_step_limit: int,
         token: CancellationToken,
@@ -2502,11 +2572,12 @@ class ExplorationEngine:
             )
             for index, ids in mapping.items()
         )
-        blocked = (
+        directly_denied = (
             {identifier for ids in mapping.values() for identifier in ids}
             if valid_mapping
             else {item.id for item in decision.intents if item.max_tool_calls > 0}
         )
+        blocked = directly_denied.copy()
         changed = True
         while changed:
             previous = len(blocked)
@@ -2747,6 +2818,16 @@ class ExplorationEngine:
             else:
                 held.append(item)
 
+        def skip_unapproved(service_error: str = "") -> None:
+            # skip() leaves completed, scheduled and already skipped work intact.
+            for item in decision.intents:
+                if item.id in directly_denied or not item.depends_on:
+                    skip(item, "permission_denied", service_error)
+                else:
+                    skip(item, "input_unavailable", dependency_skip_detail(
+                        unmet(dep) for dep in item.depends_on
+                    ))
+
         code = diagnostic.get("reason_code", "gate_error")
         request_index = diagnostic.get("request_index")
         if permission_window is not None:
@@ -2763,9 +2844,8 @@ class ExplorationEngine:
                     "permission_intents": {str(index): list(ids) for index, ids in mapping.items()},
                 }
             )
-        if code in {"gate_error", "gate_unavailable", "reviewer_unavailable"}:
-            for item in decision.intents:
-                skip(item, "permission_denied")
+        if code in _REVIEW_ERRORS:
+            skip_unapproved(code)
             return RunLifecycleStatus.FAILED, EngineStopReason.PERMISSION_DENIED, code
         eligible = (
             permission_window is not None
@@ -2774,6 +2854,7 @@ class ExplorationEngine:
             and not work_deadline.insufficient()
             and valid_mapping
             and type(request_index) is int
+            and request_index in mapping
             and code in {"invalid_url", "url_scope_rejected", "gate_denied", "request_revision"}
             and self._permission_recovery_gate is not None
             and callable(getattr(self._planner, "revise_permission", None))
@@ -2828,6 +2909,7 @@ class ExplorationEngine:
                         return
                     if not _valid_revision(original, candidate):
                         permission_window.record({**source, "status": "invalid_revision"})
+                        revision_result["code"] = "invalid_revision"
                         return
                     batch = list(decision.permission_requests)
                     batch[request_index] = candidate
@@ -2922,6 +3004,10 @@ class ExplorationEngine:
                 finally:
                     revision_done.set()
 
+            # Until the main thread commits a reviewed grant, any early exit discards it.
+            diagnostic.update(
+                phase="revision", reason_code="discarded", revision_status="discarded",
+            )
             Thread(target=revise, daemon=True, name="permission-revision").start()
 
         independent_outcome = schedule(tuple(independent))
@@ -2932,16 +3018,7 @@ class ExplorationEngine:
         if independent_outcome and independent_outcome.worker_failed:
             if permission_window is not None:
                 permission_window.close()
-            for item in decision.intents:
-                if item.id in blocked or item in held:
-                    if item.depends_on:
-                        # The same "dependency not ready: <code>" detail as the ordinary gate
-                        # and the recovery wave's fail-fast (BUG-15).
-                        skip(item, "input_unavailable", dependency_skip_detail(
-                            unmet(dep) for dep in item.depends_on
-                        ))
-                    else:
-                        skip(item, "permission_denied")
+            skip_unapproved()
             return (
                 RunLifecycleStatus.FAILED,
                 EngineStopReason.WORKER_FAILED,
@@ -2953,7 +3030,8 @@ class ExplorationEngine:
                 if token.is_cancelled() or review_deadline.insufficient():
                     permission_window.close()
                     break
-            if revision_done.is_set():
+            review_finished = revision_done.is_set()
+            if review_finished:
                 grant = revision_result.get("grant")
                 if grant is not None:
                     if permission_window.commit(token, review_deadline, grant):
@@ -2966,8 +3044,23 @@ class ExplorationEngine:
                         revision_code = "discarded"
                         with suppress(Exception):
                             permission_window.record({**source, "status": "discarded"})
-                elif not token.is_cancelled() and not review_deadline.insufficient():
+                else:
                     revision_code = revision_result.get("code", "revision_failed")
+            if revision_code != "approved" and revision_code not in _REVIEW_ERRORS:
+                if token.is_cancelled():
+                    revision_code = "cancelled"
+                elif review_deadline.insufficient():
+                    revision_code = "deadline_exceeded"
+            revision_status = (
+                "approved" if revision_code == "approved"
+                else "discarded" if revision_code in {"discarded", "cancelled", "deadline_exceeded"}
+                else "denied" if revision_code in {"reviewer_declined", "gate_denied"}
+                else "failed"
+            )
+            diagnostic.update(
+                phase="revision", reason_code=revision_code, revision_status=revision_status,
+            )
+            if review_finished:
                 emit(
                     EngineEventType.PERMISSION_DECISION,
                     round_index=round_index,
@@ -2976,15 +3069,7 @@ class ExplorationEngine:
                     candidate_hash=revision_result.get("candidate_hash", ""),
                     approved=revision_code == "approved",
                     approval_mode=self._permission_approval_mode,
-                    revision_status=(
-                        "approved"
-                        if revision_code == "approved"
-                        else "discarded"
-                        if revision_code == "discarded"
-                        else "denied"
-                        if revision_code in {"reviewer_declined", "gate_denied"}
-                        else "failed"
-                    ),
+                    revision_status=revision_status,
                     **(
                         {"reason_code": revision_code}
                         if revision_code in {member.value for member in PermissionDenialCode}
@@ -2998,18 +3083,12 @@ class ExplorationEngine:
                 if item.id not in scheduled:
                     skip(item, "cancelled")
             return RunLifecycleStatus.CANCELLED, EngineStopReason.CANCELLED, token.reason
-        if revision_result.get("code") in {
-            "gate_error",
-            "gate_unavailable",
-            "reviewer_unavailable",
-        }:
-            for item in decision.intents:
-                if item.id in blocked or item in held:
-                    skip(item, "permission_denied")
+        if revision_code in _REVIEW_ERRORS:
+            skip_unapproved(revision_code)
             return (
                 RunLifecycleStatus.FAILED,
                 EngineStopReason.PERMISSION_DENIED,
-                revision_result["code"],
+                revision_code,
             )
 
         approved = revision_code == "approved"
@@ -3060,9 +3139,7 @@ class ExplorationEngine:
                     dependency_skip_detail(unmet(dep) for dep in item.depends_on),
                 )
         else:
-            for item in decision.intents:
-                if item.id in blocked or item in held:
-                    skip(item, "input_unavailable" if item.depends_on else "permission_denied")
+            skip_unapproved()
 
         if work_deadline.insufficient() or (independent_outcome and independent_outcome.timed_out):
             return (

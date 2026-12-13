@@ -16,6 +16,67 @@ from base_harness.run_db import RunDB
 from base_harness.types import ObjectiveSpec, PlannerAction, PlannerDecision, ToolSpec
 
 
+@pytest.mark.parametrize("answer, expected", [
+    ("request_revision", "request_index_required"),
+    ({"decision": "request_revision", "request_index": 1}, 1),
+    ({"decision": "request_revision", "request_index": True}, "invalid_request_index"),
+    ({"decision": "request_revision", "request_index": 2}, "invalid_request_index"),
+    ({"decision": "request_revision", "request_index": -1}, "invalid_request_index"),
+])
+def test_batch_revision_never_guesses_a_target(tmp_path, answer, expected):
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("local.test",))),
+        model=ScriptedClient([]),
+        tools=[ToolSpec(
+            "http_send", "synthetic", {"type": "object", "properties": {"url": {"type": "string"}}},
+            lambda *_: pytest.fail("unexpected dispatch"), url_params=("url",), mutating=True,
+        )],
+    )
+    manager = harness.create_manager(permission_reviewer=lambda items: answer)
+    factory = manager._factory
+    worker = FakeWorker()
+    decision = replace(
+        _continue(_task("t")),
+        permission_requests=tuple(
+            dict(tool="http_send", method="POST", url=f"https://local.test/{n}", max_calls=1)
+            for n in (1, 2)
+        ),
+        permission_intents={0: ("t",), 1: ("t",)},
+    )
+    revisions = []
+
+    class Planner(FakePlanner):
+        def revise_permission(self, request, *, request_index, **kwargs):
+            revisions.append((request_index, request["url"]))
+            return None  # A request for changes is never itself an approval.
+
+    def build(spec, directory):
+        engine = factory(spec, directory)
+        engine._planner, engine._worker = Planner([decision]), worker
+        return engine
+
+    manager._factory = build
+    try:
+        manager.start_run(ObjectiveSpec("offline"), run_id="batch")
+        events = manager.archive("batch").events("batch")
+        decisions = [e["data"] for e in events if e["event"] == "permission_decision"]
+        denial = decisions[0]
+        assert all(item["approved"] is False for item in decisions)
+        assert denial["reason_code"] == "request_revision"
+        assert worker.executed == []
+        if expected == 1:
+            assert type(denial["request_index"]) is int and denial["request_index"] == 1
+            assert revisions == [(1, "https://local.test/2")]
+            assert _terminal(events)["permission_review"]["reason_code"] == "invalid_revision"
+        else:
+            assert revisions == []
+            assert "request_index" not in denial
+            assert denial["revision_not_started_reason"] == expected
+            assert _terminal(events)["permission_review"]["revision_status"] == "not_started"
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.parametrize("builtin", [False, True])
 @pytest.mark.parametrize(
     "stop",
@@ -172,3 +233,7 @@ def test_initial_review_commit(tmp_path, monkeypatch, builtin, stop):
     assert tuple(doc[k] for k in fields) == expected
     terminal = _terminal(restored.events("r"))
     assert tuple(terminal[k] for k in fields[:3]) == expected[:3]
+    if cancelled or expected_reason == "deadline_exceeded":
+        assert terminal["permission_review"] == {
+            "phase": "initial", "reason_code": expected_reason, "revision_status": "not_started",
+        }

@@ -213,6 +213,17 @@ def public_evidence(tmp_path, run_id):
     return receipts, events, decision
 
 
+def assert_review_outcome(events, phase, code, revision_status, result):
+    (terminal,) = [e["data"] for e in events if e["event"] == "engine_run_finished"]
+    assert terminal["status"] == result.status.value
+    assert terminal["stop_reason"] == result.stop_reason.value
+    assert terminal["incomplete_work"] == len(result.incomplete_work)
+    review = terminal["permission_review"]
+    assert (review["phase"], review["reason_code"], review["revision_status"]) == (
+        phase, code, revision_status,
+    )
+
+
 def test_revised_approval_resumes_original_A_and_C_after_B(tmp_path):
     reviewing, release = Event(), Event()
 
@@ -245,6 +256,9 @@ def test_revised_approval_resumes_original_A_and_C_after_B(tmp_path):
         assert decision["objective_outcome"] == "achieved"
         permissions = [item["data"] for item in events if item["event"] == "permission_decision"]
         assert [item["approved"] for item in permissions] == [False, True]
+        assert_review_outcome(
+            events, "revision", "approved", "approved", manager.get_result("run")
+        )
         assert b"PRIVATE_MARKER" in (tmp_path / "run" / ".permission-review.jsonl").read_bytes()
         with pytest.raises(ConfigError):
             load_approvals(tmp_path / "run" / ".permission-review.jsonl")
@@ -618,7 +632,10 @@ def test_late_operator_approval_cannot_commit_after_deadline(tmp_path):
         release.set()
         assert manager.get_result("run").stop_reason.value == "deadline_exceeded"
         assert db_path.read_bytes() == before
-        _receipts, _events, decision = public_evidence(tmp_path, "run")
+        _receipts, events, decision = public_evidence(tmp_path, "run")
+        assert_review_outcome(
+            events, "revision", "deadline_exceeded", "discarded", manager.get_result("run")
+        )
         assert decision["unfinished"] == ["work_A"]
     finally:
         release.set()
@@ -851,6 +868,9 @@ def test_original_gate_failure_starts_no_worker(tmp_path, code):
         assert result.stop_reason.value == "permission_denied"
         assert worker.calls == []
         assert planner.revision_calls == 0
+        receipts, events, _decision = public_evidence(tmp_path, "run")
+        assert not receipts
+        assert_review_outcome(events, "initial", code, "not_started", result)
     finally:
         manager.shutdown()
 
@@ -975,9 +995,67 @@ def test_reviewer_decline_is_final_and_does_not_revise(tmp_path):
         manager.start_run(spec, run_id="run", documents=docs)
         assert planner.revision_calls == 0
         assert worker.calls == ["B"]
-        _receipts, events, decision = public_evidence(tmp_path, "run")
+        receipts, events, decision = public_evidence(tmp_path, "run")
+        assert [row[0] for row in receipts] == ["B"]
+        result = manager.get_result("run")
+        assert result.status.value == "completed"
+        assert result.stop_reason.value == "permission_denied"
+        assert_review_outcome(events, "initial", "reviewer_declined", "not_started", result)
+        assert {
+            w.intent_id: (w.reason, w.detail) for w in result.incomplete_work
+            if w.intent_id in {"A", "B", "C"}
+        } == {
+            "A": ("permission_denied", ""),
+            "C": ("input_unavailable", "dependency not ready: no_artifact"),
+        }
         assert decision["unfinished"] == ["work_A"]
         assert len([event for event in events if event["event"] == "permission_decision"]) == 1
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("next_plan", ["document", "repeat", "reuse_denied_id", "unmapped"])
+def test_denial_allows_independent_document_followup_only(tmp_path, next_plan):
+    manager, spec, docs, planner, worker = setup(tmp_path, max_revisions=0)
+    output = Rule("D_output", "csv", columns=("text",), attempts=("D",), producer="worker_output")
+    spec = replace(
+        spec, constraints=replace(spec.constraints, max_rounds=3),
+        criteria=Criteria((*spec.criteria.rules, output)),
+    )
+    original = planner.decide()
+    followup = replace(original.intents[1], id="A" if next_plan == "reuse_denied_id" else "D")
+    if next_plan == "unmapped":
+        followup = replace(original.intents[0], id="D")
+    rounds = []
+
+    def decide(_spec, state, **_kwargs):
+        rounds.append(state.round_index)
+        if len(rounds) == 1:
+            return original
+        if len(rounds) == 2:
+            if next_plan == "repeat":
+                return replace(original, round_index=2)
+            return PlannerDecision(2, PlannerAction.CONTINUE, "compare documents", (followup,))
+        return PlannerDecision(3, PlannerAction.COMPLETE, "done", proposed_outcome="achieved")
+
+    planner.decide = decide
+    try:
+        manager.start_run(spec, run_id="run", documents=docs)
+        result = manager.get_result("run")
+        accepted = next_plan == "document"
+        assert rounds == ([0, 1, 2] if accepted else [0, 1])
+        assert worker.calls == (["B", "D"] if accepted else ["B"])
+        assert result.stop_reason.value == (
+            "planner_completed" if accepted else "permission_denied"
+        )
+        assert result.objective_outcome.value == "incomplete"
+        receipts, events, decision = public_evidence(tmp_path, "run")
+        assert [row[0] for row in receipts] == worker.calls
+        assert decision["unfinished"] == ["work_A"]
+        assert [e["data"]["approved"] for e in events if e["event"] == "permission_decision"] == [
+            False,
+        ]
+        assert_review_outcome(events, "initial", "invalid_url", "not_started", result)
     finally:
         manager.shutdown()
 
@@ -1022,6 +1100,7 @@ def test_revised_gate_failure_is_failed_not_policy_denial(tmp_path):
             for event in events
             if event["event"] == "permission_decision"
         ] == ["invalid_url", "gate_error"]
+        assert_review_outcome(events, "revision", "gate_error", "failed", result)
         assert decision["status"] == "failed"
     finally:
         manager.shutdown()

@@ -530,6 +530,8 @@ from base_harness.worker_profiles import (
 )
 from base_harness.xss_fire import XssFireStore
 
+_PermissionReviewer = Callable[..., bool | str | Mapping[str, Any]]
+
 
 def _selection_tooling(
     catalog: ToolCatalog,
@@ -1893,11 +1895,16 @@ class Harness:
         exporter: RunExporter | None = None,
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
-        permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
+        permission_reviewer: _PermissionReviewer | None = None,
         permission_approval_mode: str = "interactive",
         worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> RunManager:
-        """Create a framework-independent RunManager for concurrent UI/service lifecycle control."""
+        """Create a RunManager for concurrent UI/service lifecycle control.
+
+        Only True approves. To identify one item for revision a reviewer may return
+        {"decision": "request_revision", "request_index": i} with a zero-based index.
+        The legacy "request_revision" identifies a target only for a single request.
+        """
         base_dir = out_dir if out_dir is not None else self._config.log_dir
         cleanups = _RunCleanups()
 
@@ -2159,7 +2166,7 @@ class Harness:
         exporter: RunExporter | None,
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
-        permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
+        permission_reviewer: _PermissionReviewer | None = None,
         permission_approval_mode: str = "interactive",
         register_cleanup: Callable[[Path, Callable[[], None]], None] | None = None,
         pop_cleanup: Callable[[Path], None] | None = None,
@@ -2486,6 +2493,13 @@ class Harness:
                 if review_details is not None and accepts_details
                 else permission_reviewer(tuple(proposals))
             )
+            if (
+                isinstance(reviewer_result, Mapping)
+                and reviewer_result.get("decision") == "request_revision"
+            ):
+                raise PermissionRequestDenied(
+                    "request_revision", reviewer_result.get("request_index")
+                )
             if reviewer_result == "request_revision":
                 raise PermissionRequestDenied("request_revision")
             if reviewer_result is not True:
