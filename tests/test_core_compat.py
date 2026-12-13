@@ -1,0 +1,716 @@
+"""Iteration 50: the intent-lineage-core compatibility adapter (`base_harness.core_compat`).
+
+Contract owner: `src/base_harness/core_compat.py`, restating the five contracts of
+intent-lineage-core `6005402` (planner_protocol.md, document_questions.py,
+document_decisions.py, document_access.py, document_folding.py, document_settlement.py).
+What a failure means for a user: a planner could issue `task_1` as a worker goal, a worker's
+proposal could become work without planner review, evidence could cite a document the worker
+never received, a run could complete on a blocked or gap-only draft, a settlement could not be
+re-derived after restart, or folded answer text could be lost or swapped.
+
+Expected values come from the hand-written inputs below (document texts, line numbers, hand
+counted offsets, `hashlib` digests of those texts) and from the Iteration 50 brief, never from
+the module under test. `Q1..Qn` questions are checked side by side with the unchanged `U1..Un`
+`CatalogRequirementTracker` to show the two layers do not share state or IDs.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import shutil
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from base_harness.core_compat import (
+    AccessLedger,
+    AnswerBudgetError,
+    BudgetedAnswerProjector,
+    CoreCompatError,
+    CoreTaskAssignment,
+    InvestigationQuestion,
+    ProposalLedger,
+    ProposalReview,
+    QuestionAnswer,
+    QuestionEvidence,
+    QuestionJudgment,
+    QuestionLedger,
+    WorkerProposal,
+    answer_cards,
+    from_intent_task,
+    restore_answers,
+    stage_answers,
+    to_intent_task,
+)
+from base_harness.planner.projection import StablePrefixProjector, round_digest
+from base_harness.requirements import CatalogRequirementTracker, RequirementError
+from base_harness.types import IntentTask, PlannerAction, PlannerDecision
+
+ALPHA = "Title\n\nThe budget is 42 units.\nSecond fact here.\n"
+BETA = "Beta line one\nBeta line two\n"
+DOCS = {"alpha": ALPHA, "beta": BETA}
+ALPHA_SHA = hashlib.sha256(ALPHA.encode()).hexdigest()
+BETA_SHA = hashlib.sha256(BETA.encode()).hexdigest()
+# Hand counted: "Title\n" (6) + "\n" (1) precede line 3.
+ALPHA_LINE3 = QuestionEvidence("alpha", 3, "The budget is 42 units.", 7, ALPHA_SHA)
+BETA_LINE2 = QuestionEvidence("beta", 2, "Beta line two", 14, BETA_SHA)
+
+
+def read_all(*names: str) -> AccessLedger:
+    access = AccessLedger(DOCS, reader_tools={"read_document"})
+    for name in names:
+        assert access.record_access(
+            name, tool_name="read_document", ok=True, returned_content=DOCS[name],
+        ).accessed
+    return access
+
+
+# =========================================================================== axis 1
+
+
+@pytest.mark.parametrize("goal", ["task_1", "TASK2", "r1t1", "R3T12", "r2t_4", "draft 2", "#3",
+                                  "작업 1", "  task_7  ", "w1"])
+def test_placeholder_goal_is_rejected(goal: str) -> None:
+    with pytest.raises(CoreCompatError, match="not a task identifier"):
+        CoreTaskAssignment(id="w1", goal=goal)
+
+
+@pytest.mark.parametrize("bad_id", ["", "a b", "../x", "x" * 65, "-lead", "작업", 7])
+def test_invalid_task_id_is_rejected(bad_id: Any) -> None:
+    with pytest.raises(CoreCompatError, match="identifier"):
+        CoreTaskAssignment(id=bad_id, goal="Summarize the budget")
+
+
+def test_assignment_field_checks_fail_closed() -> None:
+    with pytest.raises(CoreCompatError, match="blank"):
+        CoreTaskAssignment(id="w1", goal="   ")
+    with pytest.raises(CoreCompatError, match="exceeds"):
+        CoreTaskAssignment(id="w1", goal="x" * 4097)
+    with pytest.raises(CoreCompatError, match="question_ids"):
+        CoreTaskAssignment(id="w1", goal="Summarize", question_ids=("U1",))
+    with pytest.raises(CoreCompatError, match="itself"):
+        CoreTaskAssignment(id="w1", goal="Summarize", depends_on=("w1",))
+    with pytest.raises(CoreCompatError, match="duplicate"):
+        CoreTaskAssignment(id="w1", goal="Summarize", assigned_resources=("alpha", "alpha"))
+    with pytest.raises(CoreCompatError, match="manuscript"):
+        CoreTaskAssignment(id="w1", goal="Write the report", manuscript=True)
+
+
+def test_assignment_round_trips_through_intent_task() -> None:
+    a = CoreTaskAssignment(
+        id="r2t1", goal="Write one manuscript answering Q1 from alpha", instructions="cite lines",
+        assigned_resources=("alpha",), question_ids=("Q1",), manuscript=True,
+        depends_on=("r2t0",), prior_intent_refs=("r1t1",),
+    )
+    intent = to_intent_task(a, profile_id="document_reader", tools=["read_document"],
+                            max_steps=3, max_tool_calls=4)
+    assert (intent.id, intent.intent, intent.task) == ("r2t1", a.goal, a.goal)
+    assert intent.tools == ("read_document",) and intent.profile_id == "document_reader"
+    assert (intent.max_steps, intent.max_tool_calls) == (3, 4)
+    assert intent.depends_on == ("r2t0",) and intent.prior_intent_refs == ("r1t1",)
+    assert intent.requirement_ids == ()  # Q-IDs never become U-links
+    back = from_intent_task(intent, assigned_resources=("alpha",), question_ids=("Q1",),
+                            manuscript=True)
+    assert back == a
+
+
+def test_from_intent_task_rejects_placeholder_goal() -> None:
+    intent = IntentTask(id="r1t1", intent="r1t1", task="task_1", instructions="", tools=(),
+                        max_steps=2, max_tool_calls=1)
+    with pytest.raises(CoreCompatError, match="not a task identifier"):
+        from_intent_task(intent)
+    # Twin: a blank task falls back to a meaningful intent.
+    ok = IntentTask(id="r1t1", intent="Read alpha and report the budget", task=" ",
+                    instructions="", tools=(), max_steps=2, max_tool_calls=1)
+    assert from_intent_task(ok).goal == "Read alpha and report the budget"
+
+
+# =========================================================================== axis 2
+
+
+def proposals() -> ProposalLedger:
+    ledger = ProposalLedger()
+    ledger.submit(WorkerProposal("p1", "r1t1", "beta is unread", "assign beta to a reader"))
+    ledger.submit(WorkerProposal("p2", "r1t1", "date unclear", "check the appendix"))
+    return ledger
+
+
+def test_submitted_proposal_is_never_work() -> None:
+    ledger = proposals()
+    assert [p.id for p in ledger.pending()] == ["p1", "p2"]
+    assert ledger.status("p1") == "pending" and ledger.bound_intents("p1") == ()
+    assert [row["origin"] for row in ledger.pending_view()] == ["r1t1", "r1t1"]
+    # Nothing on a proposal is an intent, and adopting it requires a planner-issued intent.
+    assert not isinstance(ledger.proposal("p1"), (IntentTask, CoreTaskAssignment))
+    review = [ProposalReview("p1", "adopt", "useful", ("p1",)),
+              ProposalReview("p2", "reject", "out of scope")]
+    errors = ledger.validate_reviews(review, action="continue", issued_intent_ids=())
+    assert errors == ["reviews[0]: intent_ids must name intents issued in this decision"]
+    with pytest.raises(CoreCompatError, match="duplicate"):
+        ledger.submit(WorkerProposal("p1", "r1t2", "x", "y"))
+
+
+@pytest.mark.parametrize(("reviews", "action", "needle"), [
+    ([ProposalReview("p1", "adopt", "r"), ProposalReview("p2", "reject", "r")],
+     "continue", "adopt must name the intents"),
+    ([ProposalReview("p1", "reframe", "r"), ProposalReview("p2", "reject", "r")],
+     "continue", "reframe must name the intents"),
+    ([ProposalReview("p1", "adopt", "r", ("w1",)), ProposalReview("p2", "reject", "r")],
+     "complete", "adopt is only allowed on continue"),
+    ([ProposalReview("p1", "reframe", "r", ("w1",)), ProposalReview("p2", "reject", "r")],
+     "abort", "reframe is only allowed on continue"),
+    ([ProposalReview("p1", "defer", "r"), ProposalReview("p2", "reject", "r")],
+     "complete", "defer is not allowed on complete"),
+    ([ProposalReview("p1", "reject", "r", ("w1",)), ProposalReview("p2", "reject", "r")],
+     "continue", "reject must not name intents"),
+    ([ProposalReview("p1", "defer", "r", ("w1",)), ProposalReview("p2", "reject", "r")],
+     "continue", "defer must not name intents"),
+    ([ProposalReview("p1", "reject", "r")], "continue", "pending proposal p2 has no review"),
+    ([ProposalReview("p1", "reject", "r"), ProposalReview("p1", "defer", "r"),
+      ProposalReview("p2", "reject", "r")], "continue", "a second time"),
+    ([ProposalReview("p1", "reject", "r"), ProposalReview("p2", "reject", "r"),
+      ProposalReview("p9", "reject", "r")], "continue", "unknown or already settled"),
+])
+def test_invalid_reviews_are_rejected(reviews, action, needle) -> None:
+    ledger = proposals()
+    errors = ledger.validate_reviews(reviews, action=action, issued_intent_ids={"w1"})
+    assert any(needle in e for e in errors), errors
+    before = [ledger.status(p) for p in ("p1", "p2")]
+    if any("on continue" in e or "on complete" in e for e in errors):
+        return  # action-dependent: apply_reviews cannot see it; validate_reviews is the gate
+    with pytest.raises(CoreCompatError):
+        ledger.apply_reviews(reviews)
+    assert [ledger.status(p) for p in ("p1", "p2")] == before
+
+
+def test_valid_review_lifecycle() -> None:
+    ledger = proposals()
+    ledger.submit(WorkerProposal("p3", "r1t2", "missing source", "search beta"))
+    first = [ProposalReview("p1", "adopt", "needed", ("w1",)),
+             ProposalReview("p2", "defer", "later"),
+             ProposalReview("p3", "reframe", "narrower", ("w2",))]
+    assert ledger.validate_reviews(first, action="continue", issued_intent_ids={"w1", "w2"}) == []
+    ledger.apply_reviews(first)
+    assert (ledger.status("p1"), ledger.bound_intents("p1")) == ("adopted", ("w1",))
+    assert (ledger.status("p3"), ledger.bound_intents("p3")) == ("reframed", ("w2",))
+    assert [p.id for p in ledger.pending()] == ["p2"]
+    # The deferred proposal must be reviewed again; on complete only reject is allowed.
+    assert ledger.validate_reviews([], action="complete", issued_intent_ids=()) == [
+        "pending proposal p2 has no review"]
+    final = [ProposalReview("p2", "reject", "resolved elsewhere")]
+    assert ledger.validate_reviews(final, action="complete", issued_intent_ids=()) == []
+    ledger.apply_reviews(final)
+    assert ledger.status("p2") == "rejected" and ledger.pending() == ()
+    assert ledger.validate_reviews([], action="abort", issued_intent_ids=()) == []
+
+
+# =========================================================================== axis 3
+
+
+def test_only_successful_exact_reads_count_as_accessed() -> None:
+    access = AccessLedger(DOCS, reader_tools={"read_document"})
+    failed = access.record_access("alpha", tool_name="read_document", ok=False,
+                                  returned_content=ALPHA)
+    unassigned = access.record_access("gamma", tool_name="read_document", ok=True,
+                                      returned_content="x")
+    wrong_tool = access.record_access("alpha", tool_name="color_code", ok=True,
+                                      returned_content=ALPHA)
+    no_body = access.record_access("alpha", tool_name="read_document", ok=True)
+    altered = access.record_access("alpha", tool_name="read_document", ok=True,
+                                   returned_content=ALPHA + "injected")
+    assert [r.accessed for r in (failed, unassigned, wrong_tool, no_body, altered)] == [False] * 5
+    assert dict(access.accessed) == {}
+    good = access.record_access("alpha", tool_name="read_document", ok=True,
+                                returned_content=ALPHA)
+    assert good.accessed and good.sha256 == ALPHA_SHA
+    assert dict(access.accessed) == {"alpha": ALPHA_SHA}
+    assert len(access.log) == 6
+
+
+def test_assigned_resources_are_copied() -> None:
+    docs = dict(DOCS)
+    access = AccessLedger(docs)
+    docs["alpha"] = "changed"
+    assert access.assigned["alpha"] == ALPHA
+    with pytest.raises(TypeError):
+        access.assigned["alpha"] = "x"  # type: ignore[index]
+
+
+def test_evidence_must_cite_read_resources() -> None:
+    access = read_all("alpha")
+    access.record_access("beta", tool_name="read_document", ok=False)
+    access.verify_evidence_access([ALPHA_LINE3])  # positive twin
+    with pytest.raises(CoreCompatError, match="never successfully read"):
+        access.verify_evidence_access([BETA_LINE2])  # assigned, failed read
+    gamma = QuestionEvidence("gamma", 1, "x", 0, hashlib.sha256(b"x").hexdigest())
+    with pytest.raises(CoreCompatError, match="unassigned"):
+        access.verify_evidence_access([gamma])
+    unread = read_all()
+    with pytest.raises(CoreCompatError, match="never successfully read"):
+        unread.verify_evidence_access([ALPHA_LINE3])  # assigned, never read
+
+
+@pytest.mark.parametrize(("evidence", "needle"), [
+    (QuestionEvidence("alpha", 9, "x", 0, ALPHA_SHA), "line outside"),
+    (QuestionEvidence("alpha", 2, "x", 6, ALPHA_SHA), "empty line"),
+    (QuestionEvidence("alpha", 3, "The budget is 43 units.", 7, ALPHA_SHA), "quote differs"),
+    (QuestionEvidence("alpha", 3, "The budget is 42 units.", 6, ALPHA_SHA), "offset"),
+    (QuestionEvidence("alpha", 3, "The budget is 42 units.", 7, BETA_SHA), "digest"),
+])
+def test_evidence_locator_is_verified(evidence: QuestionEvidence, needle: str) -> None:
+    with pytest.raises(CoreCompatError, match=needle):
+        read_all("alpha").verify_evidence_access([evidence])
+
+
+def test_locate_builds_the_hand_computed_evidence() -> None:
+    access = read_all("alpha", "beta")
+    assert access.locate("alpha", 3) == ALPHA_LINE3
+    assert access.locate("beta", 2) == BETA_LINE2
+    with pytest.raises(CoreCompatError, match="read"):
+        read_all("alpha").locate("beta", 1)
+
+
+# =========================================================================== axis 4
+
+Q1 = InvestigationQuestion("Q1", "What is the budget?", "States the budget with a source line",
+                           checks=("cites the budget figure",))
+Q2 = InvestigationQuestion("Q2", "Is there a second fact?", "Names the second fact",
+                           origins=("p1",))
+
+
+def answered_ledger() -> QuestionLedger:
+    ledger = QuestionLedger()
+    ledger.open_question(Q1)
+    ledger.open_question(Q2)
+    alpha = read_all("alpha")
+    ledger.record_answer(QuestionAnswer("Q1", "r1t1", 1, "Budget is 42", (ALPHA_LINE3,)),
+                         access=alpha)
+    ledger.record_answer(QuestionAnswer("Q2", "r1t1", 1, "", (), gap="beta was not read"),
+                         access=alpha)
+    both = read_all("alpha", "beta")
+    ledger.record_answer(QuestionAnswer("Q1", "r2t1", 2, "Budget is 42 units",
+                                        (ALPHA_LINE3,)), access=both)
+    ledger.record_answer(QuestionAnswer("Q2", "r2t1", 2, "Beta line two",
+                                        (BETA_LINE2,)), access=both)
+    ledger.record_answer(QuestionAnswer("Q1", "r2t2", 2, "", (), blocked_by="claim check"),
+                         access=both)
+    ledger.record_answer(QuestionAnswer("Q2", "r2t2", 2, "", (), blocked_by="claim check"),
+                         access=both)
+    return ledger
+
+
+def resolve_by(report: str) -> list[QuestionJudgment]:
+    return [QuestionJudgment("Q1", "resolved", report, "budget cited"),
+            QuestionJudgment("Q2", "resolved", report, "fact cited")]
+
+
+def test_question_ids_and_answer_shape() -> None:
+    ledger = QuestionLedger()
+    with pytest.raises(CoreCompatError, match="in order"):
+        ledger.open_question(Q2)
+    with pytest.raises(CoreCompatError):
+        InvestigationQuestion("U1", "ask", "criterion")
+    with pytest.raises(CoreCompatError, match="checks"):
+        InvestigationQuestion("Q1", "a", "c", checks=tuple(f"c{i}" for i in range(6)))
+    with pytest.raises(CoreCompatError, match="finding with evidence or an explicit gap"):
+        QuestionAnswer("Q1", "w1", 1, "a claim without evidence", ())
+    with pytest.raises(CoreCompatError, match="finding with evidence"):
+        QuestionAnswer("Q1", "w1", 1, "  ", (ALPHA_LINE3,))
+    with pytest.raises(CoreCompatError, match="only a resolved judgment"):
+        QuestionJudgment("Q1", "blocked", "w1", "r")
+    with pytest.raises(CoreCompatError, match="judgment by"):
+        QuestionJudgment("Q1", "resolved", "", "r")
+
+
+def test_answer_evidence_is_verified_against_the_tasks_reads() -> None:
+    ledger = QuestionLedger()
+    ledger.open_question(Q1)
+    unread = AccessLedger(DOCS)
+    with pytest.raises(CoreCompatError, match="never successfully read"):
+        ledger.record_answer(QuestionAnswer("Q1", "w1", 1, "42", (ALPHA_LINE3,)), access=unread)
+    assert ledger.answers() == ()
+    ledger.record_answer(QuestionAnswer("Q1", "w1", 1, "42", (ALPHA_LINE3,)),
+                         access=read_all("alpha"))
+    with pytest.raises(CoreCompatError, match="duplicate"):
+        ledger.record_answer(QuestionAnswer("Q1", "w1", 1, "42", (ALPHA_LINE3,)),
+                             access=read_all("alpha"))
+
+
+def test_eligibility_of_answers_and_drafts() -> None:
+    ledger = answered_ledger()
+    assert ledger.eligible_answers() == {"Q1": ("r1t1", "r2t1"), "Q2": ("r2t1",)}
+    assert ledger.drafts() == ("r1t1", "r2t1", "r2t2")
+    assert ledger.draft_eligibility() == {
+        "r1t1": "unresolved_gap", "r2t1": "eligible", "r2t2": "blocked"}
+    assert ledger.eligible_drafts() == ("r2t1",)
+
+
+@pytest.mark.parametrize(("report", "needle"), [
+    ("r1t1", "Q2 is unresolved_gap"),
+    ("r2t2", "Q1 is blocked"),
+    ("ghost", "by must name an answer to Q1"),
+])
+def test_complete_on_an_ineligible_draft_is_rejected(report: str, needle: str) -> None:
+    ledger = answered_ledger()
+    errors = ledger.validate_judgments(resolve_by(report), action="complete", report_id=report)
+    assert any(needle in e for e in errors), errors
+    with pytest.raises(CoreCompatError):
+        ledger.apply_judgments(resolve_by(report), action="complete", report_id=report)
+    assert ledger.status("Q1")["status"] == "open"
+
+
+def test_complete_needs_every_active_question_resolved_by_the_report() -> None:
+    ledger = answered_ledger()
+    partial = [QuestionJudgment("Q1", "resolved", "r2t1", "ok")]
+    assert ledger.validate_judgments(partial, action="complete", report_id="r2t1") == [
+        "complete requires a resolved judgment of Q2"]
+    mixed = [QuestionJudgment("Q1", "resolved", "r1t1", "ok"),
+             QuestionJudgment("Q2", "resolved", "r2t1", "ok")]
+    assert ledger.validate_judgments(mixed, action="complete", report_id="r2t1") == [
+        "Q1 must be resolved by the selected report"]
+    unresolved = [QuestionJudgment("Q1", "resolved", "r2t1", "ok"),
+                  QuestionJudgment("Q2", "unresolved", "", "unclear")]
+    assert ledger.validate_judgments(unresolved, action="abort") == []
+    assert ledger.validate_judgments(unresolved, action="complete", report_id="r2t1") == [
+        "complete requires a resolved judgment of Q2"]
+    # Excluding the proposal-originated Q2 leaves Q1 as the only active question.
+    ledger.exclude("Q2", "out of scope")
+    assert ledger.validate_judgments(partial, action="complete", report_id="r2t1") == []
+    with pytest.raises(CoreCompatError, match="objective"):
+        ledger.exclude("Q1", "no")
+    # Positive twin on the full ledger.
+    assert answered_ledger().validate_judgments(
+        resolve_by("r2t1"), action="complete", report_id="r2t1") == []
+
+
+def test_settlement_binds_the_selected_report_by_sha256() -> None:
+    ledger = answered_ledger()
+    settled = ledger.settle(resolve_by("r2t1"), report_id="r2t1")
+    assert settled.passed and settled.errors == ()
+
+    def digest(value: Any) -> str:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    alpha = {"source": "alpha", "line": 3, "quote": "The budget is 42 units.", "offset": 7,
+             "sha256": ALPHA_SHA}
+    beta = {"source": "beta", "line": 2, "quote": "Beta line two", "offset": 14,
+            "sha256": BETA_SHA}
+    report = [
+        {"question_id": "Q1", "intent_id": "r2t1", "round_index": 2,
+         "finding": "Budget is 42 units", "evidence": [alpha], "gap": "", "blocked_by": ""},
+        {"question_id": "Q2", "intent_id": "r2t1", "round_index": 2,
+         "finding": "Beta line two", "evidence": [beta], "gap": "", "blocked_by": ""},
+    ]
+    assert settled.report_sha256 == digest(report)
+    assert settled.evidence_sha256 == digest([alpha, beta])
+    assert settled.judgments_sha256 == digest([
+        {"question_id": "Q1", "status": "resolved", "by": "r2t1", "reason": "budget cited"},
+        {"question_id": "Q2", "status": "resolved", "by": "r2t1", "reason": "fact cited"},
+    ])
+    assert settled.questions_sha256 == digest([
+        {"id": "Q1", "ask": Q1.ask, "criterion": Q1.criterion, "origins": [],
+         "checks": ["cites the budget figure"]},
+        {"id": "Q2", "ask": Q2.ask, "criterion": Q2.criterion, "origins": ["p1"], "checks": []},
+    ])
+    # Deterministic: judgment order does not change it; settle does not mutate the ledger.
+    assert ledger.settle(list(reversed(resolve_by("r2t1"))), report_id="r2t1") == settled
+    assert ledger.status("Q1")["status"] == "open"
+    failed = ledger.settle(resolve_by("r1t1"), report_id="r1t1")
+    assert not failed.passed and failed.errors
+    assert failed.report_sha256 != settled.report_sha256
+
+
+def test_ledger_survives_a_closed_and_reopened_sqlite(tmp_path: Path) -> None:
+    ledger = answered_ledger()
+    ledger.apply_judgments(resolve_by("r2t1"), action="complete", report_id="r2t1")
+    expected = ledger.settle(resolve_by("r2t1"), report_id="r2t1")
+    expected_records = copy.deepcopy(ledger.to_records())
+    source = tmp_path / "write" / "run.sqlite3"
+    source.parent.mkdir()
+    ledger.save_sqlite(source)
+    del ledger
+    # Detach the closed DB from the folder that wrote it before reading it back.
+    copy_dir = tmp_path / "read"
+    copy_dir.mkdir()
+    restored_path = Path(shutil.copy2(source, copy_dir / "run.sqlite3"))
+    restored = QuestionLedger.load_sqlite(restored_path)
+    assert restored.to_records() == expected_records
+    assert restored.status("Q1") == {"status": "resolved", "by": "r2t1", "reason": "budget cited"}
+    assert restored.settle(resolve_by("r2t1"), report_id="r2t1") == expected
+    assert restored.eligible_drafts() == ("r2t1",)
+
+
+def test_tampered_sqlite_records_fail_closed(tmp_path: Path) -> None:
+    path = tmp_path / "run.sqlite3"
+    answered_ledger().save_sqlite(path)
+    with sqlite3.connect(path) as db:
+        body = db.execute("SELECT body FROM core_question_records WHERE kind='answers'").fetchone()
+        db.execute("UPDATE core_question_records SET body=? WHERE kind='answers'",
+                   (body[0].replace("claim check", ""),))
+    with pytest.raises(CoreCompatError, match="digest mismatch"):
+        QuestionLedger.load_sqlite(path)
+    with pytest.raises(CoreCompatError, match="unreadable"):
+        QuestionLedger.load_sqlite(tmp_path / "missing.sqlite3")
+
+
+def test_questions_and_requirements_never_conflate() -> None:
+    """Q1..Qn and U1..Un side by side: separate IDs, separate state, separate gates."""
+    tracker = CatalogRequirementTracker(["Test login for SQLi"])
+    questions = answered_ledger()
+    assert [r.id for r in tracker.catalog()] == ["U1"]
+    assert [q.id for q in questions.questions()] == ["Q1", "Q2"]
+
+    assignment = CoreTaskAssignment("r3t1", "Write the final budget note", question_ids=("Q1",))
+    intent = to_intent_task(assignment, profile_id="general")
+    assert intent.requirement_ids == ()
+    # The tracker needs U links on intents; a question link does not satisfy it.
+    decision = PlannerDecision(round_index=3, action=PlannerAction.CONTINUE, summary="go",
+                               intents=(intent,))
+    assert any("needs requirement_ids" in e
+               for e in tracker.validate_decision(decision, completed_intent_ids={}))
+    with_q = PlannerDecision(
+        round_index=3, action=PlannerAction.CONTINUE, summary="go",
+        intents=(IntentTask(id="x", intent="Note", task="Note", instructions="", tools=(),
+                            max_steps=1, max_tool_calls=0, requirement_ids=("Q1",)),),
+    )
+    assert any("unknown requirements" in e
+               for e in tracker.validate_decision(with_q, completed_intent_ids={}))
+
+    # Resolving every question does not close U1, and closing U1 does not resolve a question.
+    assert questions.validate_judgments(resolve_by("r2t1"), action="complete",
+                                        report_id="r2t1") == []
+    questions.apply_judgments(resolve_by("r2t1"), action="complete", report_id="r2t1")
+    done = PlannerDecision(round_index=3, action=PlannerAction.COMPLETE, summary="done",
+                           proposed_outcome="achieved")
+    assert tracker.validate_decision(done, completed_intent_ids={"r2t1": ()}) == [
+        "unmet requirements: U1"]
+    assert [row["status"] for row in tracker.state()] == ["open"]
+
+    fresh = answered_ledger()
+    closing_u1 = PlannerDecision(
+        round_index=3, action=PlannerAction.COMPLETE, summary="done", proposed_outcome="achieved",
+        requirement_closures=({"id": "U1", "status": "satisfied", "reports": ("i1",),
+                               "reason": "verified"},),
+    )
+    assert tracker.validate_decision(closing_u1, completed_intent_ids={"i1": ("U1",)}) == []
+    tracker.apply_decision(closing_u1)
+    assert fresh.status("Q1")["status"] == "open"
+    assert fresh.validate_judgments([], action="complete", report_id="r2t1") == [
+        "complete requires a resolved judgment of Q1",
+        "complete requires a resolved judgment of Q2",
+    ]
+    # Neither layer accepts the other's IDs.
+    with pytest.raises(CoreCompatError):
+        QuestionJudgment("U1", "resolved", "r2t1", "x")
+    with pytest.raises(RequirementError):
+        CatalogRequirementTracker(["a"]).register_requirements(["b"])
+
+
+# =========================================================================== axis 5
+
+LONG = "Finding sentence that explains the budget derivation in detail. " * 30
+
+
+def packet(rnd: int, intent: str, finding: str, *, q: str = "Q1", clean: bool = True,
+           ) -> dict[str, Any]:
+    answer: dict[str, Any] = {"finding": finding, "sources": [f"alpha:{rnd}"]}
+    if not clean:
+        answer["gap"] = "beta unread"
+    return {"round": rnd, "decision": {"summary": f"round {rnd}"},
+            "intents": [{"id": intent, "stop": "completed", "answers": {q: answer}}]}
+
+
+def history() -> list[dict[str, Any]]:
+    return [packet(1, "r1t1", "A1 " + LONG), packet(2, "r2t1", "A2 " + LONG),
+            packet(3, "r3t1", "A3 " + LONG)]
+
+
+def size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode())
+
+
+VIEW = {"round_index": 4, "drafts": [], "pending_proposals": [],
+        "question_ledger": {"Q1": {"status": "resolved", "by": "r3t1", "reason": "ok"}}}
+
+
+def test_stage_and_restore_answers_detect_tampering() -> None:
+    packets = history()
+    original = copy.deepcopy(packets)
+    staged, store = stage_answers(packets, min_bytes=100)
+    assert packets == original  # not mutated
+    ref = staged[0]["intents"][0]["answers"]["Q1"]["finding"]
+    assert ref == {"answer_sha256": hashlib.sha256(("A1 " + LONG).encode()).hexdigest()}
+    assert size(staged) < size(packets)
+    assert restore_answers(staged, store) == original
+    # Short findings stay inline.
+    short, _ = stage_answers([packet(1, "w", "short")], min_bytes=100)
+    assert short[0]["intents"][0]["answers"]["Q1"]["finding"] == "short"
+
+    forged = copy.deepcopy(store)
+    key = next(iter(forged))
+    forged[key] = "A1 forged"
+    with pytest.raises(CoreCompatError, match="mismatched"):
+        restore_answers(staged, forged)
+    with pytest.raises(CoreCompatError, match="missing"):
+        restore_answers(staged, {})
+    swapped = copy.deepcopy(staged)
+    swapped[0]["intents"][0]["answers"]["Q1"]["finding"] = staged[1]["intents"][0]["answers"][
+        "Q1"]["finding"]
+    with pytest.raises(CoreCompatError, match="missing"):
+        restore_answers(swapped, store)  # a digest is bound to its round, task and question
+    bad = copy.deepcopy(staged)
+    bad[0]["intents"][0]["answers"]["Q1"]["finding"]["extra"] = 1
+    with pytest.raises(CoreCompatError, match="malformed"):
+        restore_answers(bad, store)
+
+
+def test_answer_cards_use_only_visible_answer_copies() -> None:
+    p = packet(1, "r1t1", "finding", clean=False)
+    p["intents"][0]["detail_text"] = "private worker text"
+    p["intents"].append({"id": "r1t2", "stop": "completed", "answers": {"Q1": {"gap": "none"}}})
+    cards = list(answer_cards(p))
+    assert [c["id"] for c in cards] == ["r1t1"]
+    assert cards[0]["clean"] is False and cards[0]["vis"] == "shareable"
+    assert "detail_text" not in json.dumps(cards)
+
+
+def test_pins_cover_drafts_proposals_judgments_and_open_answers() -> None:
+    cards = [c for p in history() for c in answer_cards(p)]
+    cards += list(answer_cards(packet(3, "r3t2", "x", q="Q2", clean=False)))
+    view = {
+        "round_index": 4, "drafts": ["r3t1"],
+        "pending_proposals": [{"id": "p1", "origin": "r1t1"}],
+        "question_ledger": {"Q1": {"status": "resolved", "by": "r2t1"},
+                            "Q2": {"status": "open", "by": ""}},
+    }
+    # Q2 is open but its only answer is not clean: nothing to pin for it.
+    assert BudgetedAnswerProjector.pins(view, cards) == {"r3t1", "r1t1", "r2t1"}
+    view["question_ledger"]["Q1"] = {"status": "open", "by": ""}
+    # Open Q1: the latest clean answer (r3t1) is pinned instead of the old by.
+    assert BudgetedAnswerProjector.pins(view, cards) == {"r3t1", "r1t1"}
+
+
+def test_nothing_folds_under_budget() -> None:
+    projector = BudgetedAnswerProjector()
+    packets = history()
+    assert projector.project(packets, VIEW, threshold_bytes=size(packets)) == packets
+    assert projector.preserved() == {}
+
+
+def test_folds_old_settled_rounds_and_recalls_the_original_once() -> None:
+    projector = BudgetedAnswerProjector()
+    packets = history()
+    budget = size(packets) - 100
+    projected = projector.project(packets, VIEW, threshold_bytes=budget)
+    assert size(projected) <= budget
+    # Rounds 1 and 2 are old and settled; round 3 is protected (newest) and is the `by`.
+    assert [("folded_answers" in p) for p in projected] == [True, True, False]
+    assert projected[2] == packets[2]
+    for p, full in zip(projected[:2], packets[:2], strict=True):
+        assert "finding" not in p["intents"][0]["answers"]["Q1"]
+        assert p["intents"][0]["answers"]["Q1"]["sources"] == full["intents"][0]["answers"][
+            "Q1"]["sources"]
+        assert p["decision"] == full["decision"]
+        assert p["folded_answers"]["sha256"] == round_digest(answer_cards(full))
+    assert projector.preserved() == {
+        1: round_digest(answer_cards(packets[0])), 2: round_digest(answer_cards(packets[1]))}
+
+    # Over the recall budget: fails without spending the turn's recall.
+    with pytest.raises(AnswerBudgetError):
+        projector.recall(projected, 1, budget_bytes=size(projected))
+    recalled = projector.recall(projected, 1, budget_bytes=size(packets) + 200)
+    restored = {k: v for k, v in recalled[0].items() if k != "recalled_answers"}
+    assert restored == packets[0]
+    assert recalled[0]["recalled_answers"]["sha256"] == round_digest(answer_cards(packets[0]))
+    assert recalled[1:] == projected[1:]
+    with pytest.raises(CoreCompatError, match="repeated"):
+        projector.recall(projected, 2)
+    with pytest.raises(CoreCompatError, match="repeated"):
+        projector.recall(recalled, 2)
+
+    # Next turn: the folded rounds keep byte-identical markers (stable prefix).
+    later = packets + [packet(4, "r4t1", "A4 " + LONG)]
+    view = {**VIEW, "round_index": 5}
+    again = projector.project(later, view, threshold_bytes=size(later) - 100)
+    assert json.dumps(again[:2]) == json.dumps(projected[:2])
+
+
+def test_recall_fails_closed_on_tampering() -> None:
+    packets = history()
+    projector = BudgetedAnswerProjector()
+    projected = projector.project(packets, VIEW, threshold_bytes=size(packets) - 100)
+    with pytest.raises(CoreCompatError, match="unknown or repeated"):
+        projector.recall(projected, 3)  # not folded
+    tampered_full = copy.deepcopy(packets)
+    tampered_full[0]["intents"][0]["answers"]["Q1"]["finding"] = "A1 rewritten"
+    with pytest.raises(CoreCompatError, match="digest"):
+        projector.recall(projected, 1, full_history=tampered_full)
+    forged_marker = copy.deepcopy(projected)
+    forged_marker[0]["folded_answers"]["sha256"] = round_digest(answer_cards(packets[1]))
+    with pytest.raises(CoreCompatError, match="digest"):
+        projector.recall(forged_marker, 1)
+    # Failed attempts did not spend the recall; the authoritative history restores it.
+    recalled = projector.recall(projected, 1, full_history=packets)
+    assert recalled[0]["intents"] == packets[0]["intents"]
+
+
+def test_pinned_rounds_stay_and_budget_overflow_fails_closed() -> None:
+    packets = history()
+    # A pending proposal from r1t1 and the open-question pin keep their full answers.
+    view = {"round_index": 4, "drafts": [], "pending_proposals": [{"id": "p1", "origin": "r1t1"}],
+            "question_ledger": {"Q1": {"status": "resolved", "by": "r3t1"}}}
+    projected = BudgetedAnswerProjector().project(packets, view,
+                                                  threshold_bytes=size(packets) - 100)
+    assert [("folded_answers" in p) for p in projected] == [False, True, False]
+
+    drafts_view = {**view, "pending_proposals": [], "drafts": ["r1t1", "r2t1"]}
+    with pytest.raises(AnswerBudgetError):
+        BudgetedAnswerProjector().project(packets, drafts_view,
+                                          threshold_bytes=size(packets) - 100)
+
+    # Q2 is open and its latest clean answer is the round 1 one: round 1 stays.
+    q2 = [packet(1, "r1t1", "A1 " + LONG, q="Q2"), packet(2, "r2t1", "A2 " + LONG),
+          packet(3, "r3t1", "A3 " + LONG)]
+    open_view = {"round_index": 4, "drafts": [], "pending_proposals": [],
+                 "question_ledger": {"Q1": {"status": "resolved", "by": "r3t1"},
+                                     "Q2": {"status": "open", "by": ""}}}
+    projected = BudgetedAnswerProjector().project(q2, open_view, threshold_bytes=size(q2) - 100)
+    assert [("folded_answers" in p) for p in projected] == [False, True, False]
+
+    # Unclean (gap) answers never fold.
+    gaps = [packet(1, "r1t1", "A1 " + LONG, clean=False), packet(2, "r2t1", "A2 " + LONG,
+                                                                 clean=False),
+            packet(3, "r3t1", "A3 " + LONG)]
+    with pytest.raises(AnswerBudgetError):
+        BudgetedAnswerProjector().project(gaps, VIEW, threshold_bytes=size(gaps) - 100)
+
+
+def test_ledger_history_packets_feed_the_projector() -> None:
+    ledger = answered_ledger()
+    packets = ledger.history_packets()
+    assert [p["round"] for p in packets] == [1, 2]
+    r1 = packets[0]["intents"][0]
+    assert r1["answers"]["Q1"] == {"finding": "Budget is 42", "sources": ["alpha:3"]}
+    assert r1["answers"]["Q2"] == {"finding": "", "sources": [], "gap": "beta was not read"}
+    proposal_ledger = proposals()
+    view = ledger.planner_view(round_index=3, pending_proposals=proposal_ledger.pending_view())
+    assert view["drafts"] == ["r2t1"]
+    assert BudgetedAnswerProjector.pins(view, [c for p in packets for c in answer_cards(p)]) == {
+        "r2t1", "r1t1"}
+
+
+def test_projector_argument_checks() -> None:
+    with pytest.raises(CoreCompatError, match="StablePrefixProjector"):
+        BudgetedAnswerProjector(object())  # type: ignore[arg-type]
+    projector = BudgetedAnswerProjector(StablePrefixProjector(protect_recent_rounds=1))
+    with pytest.raises(CoreCompatError, match="positive"):
+        projector.project(history(), VIEW, threshold_bytes=0)
+    with pytest.raises(CoreCompatError, match="ascending"):
+        projector.project(list(reversed(history())), VIEW, threshold_bytes=10**6)
+    with pytest.raises(CoreCompatError, match="unknown or repeated"):
+        projector.recall(history(), 1)
