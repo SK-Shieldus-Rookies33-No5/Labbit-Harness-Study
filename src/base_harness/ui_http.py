@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
 
 
 _MAX_BODY_BYTES = 65_536
+_BODY_TIMEOUT_S = 10.0
 _PROVIDER_DETAIL_RE = re.compile(r"^/providers/([^/]+)$")
 _PROVIDER_KEY_RE = re.compile(r"^/providers/([^/]+)/key$")
 _XSS_CREDENTIALS_RE = re.compile(r"^/jobs/([^/]+)/xss-credentials$")
@@ -76,8 +79,13 @@ class _UiJobHTTPServer(ThreadingHTTPServer):
         token_principals: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(server_address, handler_class)
+        self.closing = threading.Event()
         self.service = service
         self.token_principals = dict(token_principals) if token_principals is not None else None
+
+    def shutdown(self) -> None:
+        self.closing.set()
+        super().shutdown()
 
 
 # A write that failed because the client closed its end (a proxy that aborts a response, a
@@ -181,16 +189,21 @@ class _UiJobHandler(BaseHTTPRequestHandler):
     def _read_json_body(
         self, *, max_bytes: int = _MAX_BODY_BYTES, unique_keys: bool = False
     ) -> dict[str, Any]:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None or not raw_len.isdigit():
+        self.close_connection = True
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            self.headers.get_all("Transfer-Encoding") or len(lengths) != 1
+            or not lengths[0].isascii() or not lengths[0].isdecimal()
+        ):
             raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST, "invalid_request", "Content-Length required"
+                HTTPStatus.BAD_REQUEST, "invalid_request", "one Content-Length required"
             )
-        length = int(raw_len)
-        if length > max_bytes:
+        digits = lengths[0].lstrip("0") or "0"
+        if len(digits) > len(str(max_bytes)) or int(digits) > max_bytes:
             raise UiJobApiError(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "payload_too_large", "body too large"
             )
+        length = int(digits)
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if ctype != "application/json":
             raise UiJobApiError(
@@ -198,7 +211,28 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 "unsupported_media_type",
                 "application/json required",
             )
-        raw = self.rfile.read(length)
+        raw = bytearray()
+        previous_timeout = self.connection.gettimeout()
+        deadline = time.monotonic() + _BODY_TIMEOUT_S
+        try:
+            while len(raw) < length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                # read1 performs at most one socket read per remaining budget calculation.
+                chunk = self.rfile.read1(length - len(raw))
+                if time.monotonic() > deadline:
+                    raise TimeoutError
+                if not chunk:
+                    raise UiJobApiError(400, "incomplete_body", "incomplete request body")
+                raw.extend(chunk)
+        except TimeoutError as exc:
+            raise UiJobApiError(408, "request_timeout", "request body timed out") from exc
+        finally:
+            self.connection.settimeout(previous_timeout)
+        if self.server.closing.is_set():
+            raise UiJobApiError(503, "service_closing", "service is shutting down")
         try:
             obj = json.loads(
                 raw.decode("utf-8"), object_pairs_hook=_unique_json_object if unique_keys else None
@@ -236,6 +270,8 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         svc = self.server.service
         try:
+            if self.server.closing.is_set():
+                raise UiJobApiError(503, "service_closing", "service is shutting down")
             route(owner, path, query, svc)
         except UiJobApiError as exc:
             self._send_error_json(exc.status, exc.code, exc.message)
@@ -485,7 +521,7 @@ class _UiJobHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         self._dispatch("DELETE", self._delete)
 
-    def _delete(self, owner: str, path: str, _query: str, svc: UiJobService) -> None:
+    def _delete(self, owner: str, path: str, query: str, svc: UiJobService) -> None:
         if m := _WORKER_PROFILE_DETAIL_RE.fullmatch(path):
             if (
                 "?" in self.path
@@ -514,5 +550,13 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 svc.clear_xss_credential(owner, m.group(1), m.group(2)),
             )
         if m := _PROVIDER_DETAIL_RE.fullmatch(path):
-            return self._send_json(HTTPStatus.OK, svc.delete_provider(m.group(1)))
+            expected = None
+            if query:
+                params = parse_qs(query, keep_blank_values=True)
+                if set(params) != {"expected_revision"} or len(params["expected_revision"]) != 1:
+                    raise UiJobApiError(400, "invalid_query_param", "invalid revision query")
+                expected = params["expected_revision"][0]
+            return self._send_json(
+                HTTPStatus.OK, svc.delete_provider(m.group(1), expected_revision=expected)
+            )
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")

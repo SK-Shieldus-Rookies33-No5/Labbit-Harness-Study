@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -27,7 +28,14 @@ from base_harness.config import ModelConfig, load_model_config, read_experiment_
 from base_harness.errors import ConfigError
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.types import REVIEW_PROFILE_ID, WORKER_PROFILE_ID_RE
-from base_harness.ui_config_files import _ID_RE, UiJobApiError, _validate_id, staged_json
+from base_harness.ui_config_files import (
+    _ID_RE,
+    UiJobApiError,
+    _validate_id,
+    config_lock,
+    config_storage_errors,
+    staged_json,
+)
 
 _ReadEnv = Callable[[str], str | None]
 _LoadConfig = Callable[[Path, Mapping[str, str]], ModelConfig]
@@ -60,6 +68,7 @@ def _provider_summary(
     api_key_env: str,
     max_output_tokens: int | None,
     *,
+    content: bytes,
     read_env: _ReadEnv = read_experiment_env,
 ) -> dict[str, Any]:
     reasoning = raw.get("reasoning")
@@ -86,6 +95,7 @@ def _provider_summary(
         "retry_backoff_max_s": raw.get("retry_backoff_max_s"),
     }
     public = sanitize_output(summary)
+    public["revision"] = hashlib.sha256(content).hexdigest()
     public["api_key_env"] = api_key_env
     return public
 
@@ -119,7 +129,8 @@ def list_providers(
         if ".." in provider_id or _ID_RE.fullmatch(provider_id) is None:
             continue
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            content = path.read_bytes()
+            raw = json.loads(content.decode("utf-8"))
             if not isinstance(raw, dict) or raw.get("schema_version") != "provider-1":
                 continue
             api_key_env = _catalog_key_env(raw)
@@ -138,7 +149,7 @@ def list_providers(
                 raw,
                 validated.api_key_env,
                 validated.max_output_tokens,
-                read_env=read_env,
+                content=content, read_env=read_env,
             )
         )
     return items
@@ -158,7 +169,8 @@ def get_provider(
     if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
         raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        content = path.read_bytes()
+        raw = json.loads(content.decode("utf-8"))
         if not isinstance(raw, dict):
             raise ConfigError("invalid provider-1 document")
         keyless = raw.get("api_format") == "claude_cli"
@@ -173,7 +185,8 @@ def get_provider(
             HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_provider_config", "provider is invalid"
         ) from exc
     return _provider_summary(
-        safe_id, raw, validated.api_key_env, validated.max_output_tokens, read_env=read_env
+        safe_id, raw, validated.api_key_env, validated.max_output_tokens,
+        content=content, read_env=read_env,
     )
 
 
@@ -420,6 +433,15 @@ class _ValidationEnv(dict[str, str]):
         return "validation-placeholder"
 
 
+def _check_revision(expected: Any, content: bytes) -> None:
+    if expected is None:
+        return
+    if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+        raise UiJobApiError(400, "invalid_provider_config", "invalid expected_revision")
+    if hashlib.sha256(content).hexdigest() != expected:
+        raise UiJobApiError(409, "provider_conflict", "provider changed since it was loaded")
+
+
 def save_provider(
     providers_dir: Path,
     provider_id: str,
@@ -428,12 +450,24 @@ def save_provider(
     create_only: bool,
     read_env: _ReadEnv = read_experiment_env,
     load_config: _LoadConfig = load_model_config,
+    runtime_keys: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically write a strict provider-1 JSON file (no secret values)."""
     safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
     root = providers_dir.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    target = root / f"{safe_id}.json"
+    with config_storage_errors():
+        root.mkdir(parents=True, exist_ok=True)
+        with config_lock(root, safe_id, "provider"):
+            return _save_provider_locked(
+                root / f"{safe_id}.json", safe_id, payload, create_only, read_env,
+                load_config, runtime_keys,
+            )
+
+
+def _save_provider_locked(
+    target: Path, safe_id: str, payload: Mapping[str, Any], create_only: bool,
+    read_env: _ReadEnv, load_config: _LoadConfig, runtime_keys: dict[str, str] | None,
+) -> dict[str, Any]:
     if target.is_symlink():
         raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
     exists = target.is_file()
@@ -448,6 +482,9 @@ def save_provider(
             "invalid_provider_config",
             "field 'api_key' is forbidden; use 'api_key_env' instead",
         )
+    expected = payload.get("expected_revision")
+    if create_only and expected is not None:
+        raise UiJobApiError(400, "invalid_provider_config", "unexpected revision for create")
     # Editable optional fields an update keeps when the payload omits them.
     preserved_keys = (
         "context_window_tokens",
@@ -467,6 +504,7 @@ def save_provider(
     # Valid only with api_format "anthropic" (config.py rejects them otherwise).
     anthropic_only_keys = ("anthropic_version", "prompt_cache_ttl")
     allowed_keys = {
+        "expected_revision",
         "schema_version",
         "base_url",
         "model",
@@ -507,12 +545,15 @@ def save_provider(
 
     # Clients omit keys they did not change. Explicit null or an empty string clears a field.
     omitted_preserved_keys = [key for key in preserved_keys if key not in payload]
+    existing = {}
     if not create_only:
+        previous = target.read_bytes()
+        _check_revision(expected, previous)
         try:
-            existing = json.loads(target.read_text(encoding="utf-8"))
+            existing = json.loads(previous.decode("utf-8"))
             if not isinstance(existing, dict):
                 raise ValueError("provider must be a JSON object")
-        except (OSError, ValueError) as exc:
+        except ValueError as exc:
             raise UiJobApiError(
                 HTTPStatus.BAD_REQUEST,
                 "invalid_provider_config",
@@ -544,37 +585,46 @@ def save_provider(
         for key in _FILE_ONLY_REPLAY:
             doc.pop(key, None)
 
-    def serialize() -> bytes:
-        return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-
-    stage = staged_json(target, serialize)
     try:
-        with stage as tmp_path:
-            env_name = doc.get("api_key_env")
+        content = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    except (OverflowError, ValueError) as exc:
+        raise UiJobApiError(
+            400, "invalid_provider_config", "provider contains a value that cannot be stored"
+        ) from exc
+    with staged_json(target, content) as tmp_path:
+        try:
             validated = load_config(tmp_path, _ValidationEnv())
-            if validated.api_key_env != env_name:
+            if validated.api_key_env != doc.get("api_key_env"):
                 raise ConfigError("provider environment variable name changed during validation")
-    except (ConfigError, OverflowError, ValueError) as exc:
-        # ConfigError carries the validator's own message. OverflowError (an integer no float
-        # can hold, e.g. 10**400 in a numeric field) and ValueError (a document that cannot be
-        # serialized: a lone surrogate, an integer past the int-to-str digit limit) are bad
-        # input too, not server faults; they get a fixed message instead of interpreter text.
-        message = (
-            sanitize_output_text(str(exc))
-            if isinstance(exc, ConfigError)
-            else "provider contains a value that is out of range or cannot be stored"
+        except (ConfigError, OverflowError, ValueError) as exc:
+            if isinstance(exc.__cause__, OSError) and not isinstance(
+                exc.__cause__, FileNotFoundError
+            ):
+                raise OSError("cannot read staged configuration") from exc
+            message = (
+                sanitize_output_text(str(exc))
+                if isinstance(exc, ConfigError)
+                else "provider contains a value that is out of range"
+            )
+            raise UiJobApiError(400, "invalid_provider_config", message) from exc
+        summary = _provider_summary(
+            safe_id, doc, validated.api_key_env, validated.max_output_tokens,
+            content=content, read_env=read_env,
         )
-        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_provider_config", message) from exc
-    return _provider_summary(
-        safe_id, doc, validated.api_key_env, validated.max_output_tokens, read_env=read_env
-    )
+    if runtime_keys is not None and any(
+        existing.get(key) != doc.get(key) for key in ("base_url", "api_key_env")
+    ):
+        runtime_keys.pop(safe_id, None)
+    return summary
 
 
 def _resolve_ui_provider_relpath(
     providers_dir: Path, exp_root: Path, raw_id: Any, field_name: str
 ) -> str | None:
     """Validate a UI provider id and return its path relative to the experiments root."""
-    if not (isinstance(raw_id, str) and raw_id.strip()):
+    if raw_id is not None and not isinstance(raw_id, str):
+        raise UiJobApiError(400, "invalid_job_config", f"{field_name} must be a string or null")
+    if raw_id is None or not raw_id.strip():
         return None
     safe_pid = _validate_id(raw_id.strip(), _ID_RE, field_name)
     prov_root = providers_dir.resolve()
@@ -656,12 +706,22 @@ def _resolve_worker_profile_provider_files(
     return dict(sorted(out.items()))
 
 
-def delete_provider(providers_dir: Path, provider_id: str) -> None:
+def delete_provider(
+    providers_dir: Path, provider_id: str, *, expected_revision: str | None = None,
+    runtime_keys: dict[str, str] | None = None,
+) -> None:
     safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
     root = providers_dir.resolve()
     target = root / f"{safe_id}.json"
-    if target.is_symlink():
-        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
-    if not target.is_file() or target.parent.resolve() != root:
-        raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
-    target.unlink()
+    if not root.is_dir():
+        raise UiJobApiError(404, "provider_not_found", "provider not found")
+    with config_storage_errors(), config_lock(root, safe_id, "provider"):
+        if target.is_symlink():
+            raise UiJobApiError(403, "unsafe_path", "symlink target is not allowed")
+        if not target.is_file() or target.parent.resolve() != root:
+            raise UiJobApiError(404, "provider_not_found", "provider not found")
+        if expected_revision is not None:
+            _check_revision(expected_revision, target.read_bytes())
+        target.unlink()
+        if runtime_keys is not None:
+            runtime_keys.pop(safe_id, None)

@@ -191,7 +191,6 @@ _DECLARATION_FIELDS = ui_job_config._DECLARATION_FIELDS
 _EXPERIMENT_TOP_FIELDS = ui_job_config._EXPERIMENT_TOP_FIELDS
 _GUIDANCE_PROFILE_OF = ui_job_config._GUIDANCE_PROFILE_OF
 _INVALID_DEFINITION_MESSAGE = ui_job_config._INVALID_DEFINITION_MESSAGE
-_JOB_LOCK_POLL_S = ui_job_config._JOB_LOCK_POLL_S
 _JOB_LOCK_WAIT_S = ui_job_config._JOB_LOCK_WAIT_S
 _JSON_PATH_TOP_RE = ui_job_config._JSON_PATH_TOP_RE
 _MASKED_MARKER_RE = ui_job_config._MASKED_MARKER_RE
@@ -580,10 +579,11 @@ def save_provider(
     payload: Mapping[str, Any],
     *,
     create_only: bool,
+    runtime_keys: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically write a strict provider-1 JSON file (no secret values)."""
     return ui_providers.save_provider(
-        providers_dir, provider_id, payload, create_only=create_only,
+        providers_dir, provider_id, payload, create_only=create_only, runtime_keys=runtime_keys,
         read_env=read_experiment_env, load_config=load_model_config,
     )
 
@@ -782,6 +782,7 @@ class UiJobService:
         )
         self._out_dir.mkdir(parents=True, exist_ok=True)
         self._store = _StartStore(resolved_state / "ui_job_starts.sqlite3")
+        self._deferred_starts: set[tuple[str, str]] = set()
         self._lock_fd: int | None = None
         lock_path = resolved_state / ".ui_jobs.lock"
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -792,8 +793,9 @@ class UiJobService:
         else:
             self._lock_fd = fd
             try:
-                self._store.reconcile_pending(self._out_dir)
-                self._reconcile_attachments()
+                for row in self._store.interrupted_starts():
+                    if self._reconcile_start(row) is not None:
+                        self._deferred_starts.add((row["owner"], row["start_request_id"]))
             except BaseException:
                 os.close(fd)
                 raise
@@ -810,8 +812,9 @@ class UiJobService:
         self._allow_originless_env_credentials = allow_originless_env_credentials
         self._receipt_public_key = receipt_public_key
         self._lock = threading.RLock()
-        self._attachment_writers = threading.Condition(self._lock)
-        self._active_attachment_writes = 0
+        self._admission = threading.Condition(self._lock)
+        self._in_flight = 0
+        self._shutdown_complete = False
         self._managers: dict[str, RunManager] = {}
         self._provider_keys: dict[str, str] = {}
         self._xss_credentials: dict[tuple[str, str, str], CredentialReference] = {}
@@ -820,11 +823,12 @@ class UiJobService:
         self._closed = False
 
     def close(self) -> None:
-        with self._attachment_writers:
+        with self._admission:
             if self._closed:
+                self._admission.wait_for(lambda: self._shutdown_complete)
                 return
             self._closed = True
-            self._attachment_writers.wait_for(lambda: self._active_attachment_writes == 0)
+            self._admission.wait_for(lambda: self._in_flight == 0)
             managers = list(self._managers.values())
             self._managers.clear()
             self._provider_keys.clear()
@@ -845,6 +849,9 @@ class UiJobService:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             with suppress(OSError):
                 os.close(lock_fd)
+        with self._admission:
+            self._shutdown_complete = True
+            self._admission.notify_all()
 
     @staticmethod
     def _close_unregistered_harness(harness: Harness | None) -> None:
@@ -853,21 +860,18 @@ class UiJobService:
                 harness.close()
 
     @contextmanager
-    def _attachment_writer(self):
-        with self._attachment_writers:
-            if self._closed or self._lock_fd is None:
-                raise UiJobApiError(
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    "attachment_writer_unavailable",
-                    "attachment writer is unavailable",
-                )
-            self._active_attachment_writes += 1
+    def _run_operation(self):
+        """Keep registries and the lease alive without holding the lock during engine calls."""
+        with self._admission:
+            if self._closed:
+                raise UiJobApiError(503, "service_closing", "service is shutting down")
+            self._in_flight += 1
         try:
             yield
         finally:
-            with self._attachment_writers:
-                self._active_attachment_writes -= 1
-                self._attachment_writers.notify_all()
+            with self._admission:
+                self._in_flight -= 1
+                self._admission.notify_all()
 
     def _cleanup_attachments(self, row: dict[str, Any], reservation: AttachmentReservation) -> None:
         if (
@@ -880,44 +884,94 @@ class UiJobService:
             if reservation.cleanup_complete():
                 self._store.clear_attachment_cleanup(row)
 
-    def _fail_attachment_start(
-        self, row: dict[str, Any], reservation: AttachmentReservation, reason: str,
-        *, reconciled: bool = False,
-    ) -> None:
-        self._store.mark_failed_before_start(
-            row["owner"], row["start_request_id"], row["job_id"], reason,
-            cleanup=True, reconciled=reconciled,
-        )
-        self._cleanup_attachments(row, reservation)
+    @staticmethod
+    def _plain_archive_status(run_dir: Path, run_id: str) -> str:
+        path = run_dir / RUN_DB_NAME
+        try:
+            if not stat.S_ISDIR(run_dir.lstat().st_mode):
+                return "unknown"
+            info = path.lstat()
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            return "unknown"
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return "unknown"
+        try:
+            with RunDB(path).connect(live=True, deadline=time.monotonic() + 0.1) as db:
+                RunDB.identity(db, run_id)
+        except TrafficStoreBusy:
+            return "busy"
+        except (OSError, ValueError, sqlite3.Error):
+            return "unknown"
+        return "initialized"
 
-    def _reconcile_attachments(self) -> None:
-        for row in self._store.interrupted_attachments():
+    def _reconcile_start(
+        self, row: dict[str, Any], *, failure: str = "interrupted_before_start",
+    ) -> str | None:
+        """Return a retry reason only for interrupted starts that cannot yet be settled."""
+        reservation = None
+        if row["attachment_fingerprint"] != NO_ATTACHMENTS:
             try:
                 reservation = AttachmentReservation.from_row(self._out_dir, row)
             except ValueError:
-                continue
-            if row["attachment_cleanup"] == "pending":
-                self._cleanup_attachments(row, reservation)
-                continue
-            if row["run_id"] != reservation.run_id or self._store.get_run_owner(reservation.run_id):
-                continue
-            archive = reservation.archive_status()
-            if archive == "initialized":
-                # A damaged manifest or pin affects only the owner detail response.
-                with suppress(OSError, ValueError, RecursionError):
-                    reservation.read()
+                return "archive_unverified"
+        run_id = row["run_id"] or row["attachment_run_id"]
+        if not isinstance(run_id, str) or ".." in run_id or not _ID_RE.fullmatch(run_id):
+            return "archive_unverified"
+        run_dir = self._out_dir / run_id
+        if row["expected_run_dir"] not in (None, str(run_dir)):
+            return "archive_unverified"
+        if reservation is not None and reservation.run_id != run_id:
+            return "archive_unverified"
+        if row["attachment_cleanup"] == "pending" and reservation is not None:
+            self._cleanup_attachments(row, reservation)
+            return None
+        archive = (
+            reservation.archive_status() if reservation is not None
+            else self._plain_archive_status(run_dir, run_id)
+        )
+        args = (row["owner"], row["start_request_id"], row["job_id"])
+        if archive == "initialized":
+            try:
                 self._store.mark_started(
-                    row["owner"], row["start_request_id"], row["job_id"], reservation.run_id,
-                    reservation.run_dir, row["public_objective"], reconciled=True,
+                    *args, run_id, run_dir, row["public_objective"], reconciled=True,
                 )
-            elif archive == "absent":
-                self._fail_attachment_start(
-                    row, reservation, "interrupted_before_start", reconciled=True,
-                )
+            except UiJobApiError:
+                return "start_state_changed"
+            except sqlite3.Error:
+                return "start_store_unavailable"
+            return None
+        if archive == "absent":
+            if not self._store.mark_failed_before_start(
+                *args, failure, run_id, cleanup=reservation is not None,
+                reconciled=failure == "interrupted_before_start",
+            ):
+                return "start_state_changed"
+            if reservation is not None:
+                self._cleanup_attachments(row, reservation)
+            return None
+        return "archive_busy" if archive == "busy" else "archive_unverified"
+
+    def _retry_deferred(self, row: dict[str, Any]) -> dict[str, Any]:
+        key = row["owner"], row["start_request_id"]
+        with self._lock:
+            if row["status"] != "pending" or key not in self._deferred_starts:
+                return row
+        reason = self._reconcile_start(row)
+        current = self._store.get_start(*key) or row
+        if current["status"] != "pending":
+            with self._lock:
+                self._deferred_starts.discard(key)
+        elif reason:
+            current["reason_code"] = reason
+        return current
 
     def list_providers(self) -> dict[str, Any]:
         with self._lock:
-            providers = [self._key_status(provider) for provider in list_providers(self._providers_dir)]
+            providers = [
+                self._key_status(provider) for provider in list_providers(self._providers_dir)
+            ]
         return {"providers": providers, "total": len(providers)}
 
     def get_provider(self, provider_id: str) -> dict[str, Any]:
@@ -925,7 +979,10 @@ class UiJobService:
             return self._key_status(get_provider(self._providers_dir, provider_id))
 
     def _key_status(self, provider: dict[str, Any]) -> dict[str, Any]:
-        return {**provider, "runtime_key_configured": provider["provider_id"] in self._provider_keys}
+        return {
+            **provider,
+            "runtime_key_configured": provider["provider_id"] in self._provider_keys,
+        }
 
     def set_provider_key(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         if set(payload) != {"api_key"}:
@@ -1120,7 +1177,10 @@ class UiJobService:
             if not terminal:
                 continue
             with self._lock:
-                if self._managers.get(run_id) is not manager or self._harnesses.get(run_id) is not harness:
+                if (
+                    self._managers.get(run_id) is not manager
+                    or self._harnesses.get(run_id) is not harness
+                ):
                     continue
                 self._managers.pop(run_id, None)
                 self._harnesses.pop(run_id, None)
@@ -1164,7 +1224,9 @@ class UiJobService:
         )
 
     def approve_provider_probe(self, payload: Mapping[str, Any]) -> dict[str, bool]:
-        return _approve_provider_probe(payload, self._providers_dir.parent / ".provider-probes.json")
+        return _approve_provider_probe(
+            payload, self._providers_dir.parent / ".provider-probes.json"
+        )
 
     def create_provider(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         pid = payload.get("provider_id")
@@ -1174,21 +1236,26 @@ class UiJobService:
             )
         body = {k: v for k, v in payload.items() if k != "provider_id"}
         with self._lock:
-            return self._key_status(save_provider(self._providers_dir, pid, body, create_only=True))
+            return self._key_status(save_provider(
+                self._providers_dir, pid, body, create_only=True, runtime_keys=self._provider_keys,
+            ))
 
     def update_provider(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         body = {k: v for k, v in payload.items() if k != "provider_id"}
         with self._lock:
-            before = get_provider(self._providers_dir, provider_id)
-            updated = save_provider(self._providers_dir, provider_id, body, create_only=False)
-            if (before["base_url"], before["api_key_env"]) != (updated["base_url"], updated["api_key_env"]):
-                self._provider_keys.pop(updated["provider_id"], None)
-            return self._key_status(updated)
+            return self._key_status(save_provider(
+                self._providers_dir, provider_id, body, create_only=False,
+                runtime_keys=self._provider_keys,
+            ))
 
-    def delete_provider(self, provider_id: str) -> dict[str, Any]:
+    def delete_provider(
+        self, provider_id: str, *, expected_revision: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            delete_provider(self._providers_dir, provider_id)
-            self._provider_keys.pop(provider_id, None)
+            delete_provider(
+                self._providers_dir, provider_id, expected_revision=expected_revision,
+                runtime_keys=self._provider_keys,
+            )
         return {"deleted": provider_id}
 
     def list_jobs(self) -> dict[str, Any]:
@@ -1264,7 +1331,9 @@ class UiJobService:
                     "prompt_layers": (
                         LEGACY_FULL if profile.prompt_layers is None else profile.prompt_layers
                     ),
-                    "selection": dataclasses.asdict(profile.selection) if profile.selection else None,
+                    "selection": dataclasses.asdict(profile.selection)
+                    if profile.selection
+                    else None,
                     "deletable": self._worker_profile_deletable(profile.id, snapshot),
                     "editable": profile.id not in _IMMUTABLE_PROFILE_IDS,
                 }
@@ -1273,11 +1342,16 @@ class UiJobService:
         }
 
     @staticmethod
-    def _worker_profile_deletable(profile_id: str, snapshot: worker_profiles.CapabilitySnapshot) -> bool:
-        return (profile_id not in _RUNTIME_PROFILE_IDS
-                and not any(profile_id in tool.eligible_profiles for tool in snapshot.tools.values()))
+    def _worker_profile_deletable(
+        profile_id: str, snapshot: worker_profiles.CapabilitySnapshot
+    ) -> bool:
+        return profile_id not in _RUNTIME_PROFILE_IDS and not any(
+            profile_id in tool.eligible_profiles for tool in snapshot.tools.values()
+        )
 
-    def save_worker_profile(self, profile_id: str, payload: Mapping[str, Any], *, create: bool) -> dict[str, Any]:
+    def save_worker_profile(
+        self, profile_id: str, payload: Mapping[str, Any], *, create: bool
+    ) -> dict[str, Any]:
         """Validate the complete profile before replacing its repository JSON file."""
         if worker_profiles._ID.fullmatch(profile_id) is None or profile_id == REVIEW_PROFILE_ID:
             raise UiJobApiError(400, "invalid_profile", "Invalid worker profile id.")
@@ -1288,12 +1362,28 @@ class UiJobService:
         tools = payload.get("allowed_tools")
         private = payload.get("private_tools", [])
         paths = payload.get("skill_paths")
-        if tools is not None and (not isinstance(tools, list) or any(not isinstance(x, str) or not x for x in tools) or len(set(tools)) != len(tools)):
-            raise UiJobApiError(400, "invalid_profile", "Allowed tools must be unique nonempty strings or null.")
-        if not isinstance(private, list) or any(not isinstance(x, str) or not x for x in private) or len(set(private)) != len(private):
+        if tools is not None and (
+            not isinstance(tools, list)
+            or any(not isinstance(x, str) or not x for x in tools)
+            or len(set(tools)) != len(tools)
+        ):
+            raise UiJobApiError(
+                400, "invalid_profile", "Allowed tools must be unique nonempty strings or null."
+            )
+        if (
+            not isinstance(private, list)
+            or any(not isinstance(x, str) or not x for x in private)
+            or len(set(private)) != len(private)
+        ):
             raise UiJobApiError(400, "invalid_profile", "Private tools must be unique strings.")
-        if not isinstance(paths, list) or any(not isinstance(x, str) or not x or Path(x).is_absolute() for x in paths) or len(set(paths)) != len(paths):
-            raise UiJobApiError(400, "invalid_profile", "Skill paths must be unique relative paths.")
+        if (
+            not isinstance(paths, list)
+            or any(not isinstance(x, str) or not x or Path(x).is_absolute() for x in paths)
+            or len(set(paths)) != len(paths)
+        ):
+            raise UiJobApiError(
+                400, "invalid_profile", "Skill paths must be unique relative paths."
+            )
         skill_root = (worker_profiles.ROOT / "skills").resolve()
         for item in paths:
             resolved = (skill_root / item).resolve()
@@ -1335,21 +1425,43 @@ class UiJobService:
             try:
                 snapshot = worker_profiles.load_snapshot()
             except (OSError, ValueError) as exc:
-                raise UiJobApiError(422, "invalid_worker_profiles", "Worker profile configuration could not be loaded.") from exc
+                raise UiJobApiError(
+                    422,
+                    "invalid_worker_profiles",
+                    "Worker profile configuration could not be loaded.",
+                ) from exc
             existing = snapshot.profiles.get(profile_id)
             if create == (existing is not None):
-                raise UiJobApiError(409 if create else 404, "profile_exists" if create else "profile_not_found", "Profile already exists." if create else "Profile not found.")
+                raise UiJobApiError(
+                    409 if create else 404,
+                    "profile_exists" if create else "profile_not_found",
+                    "Profile already exists." if create else "Profile not found.",
+                )
             if not create and profile_id in _IMMUTABLE_PROFILE_IDS:
                 raise UiJobApiError(409, "profile_in_use", "This runtime profile cannot be edited.")
             for name in private:
                 manifest = snapshot.tools.get(name)
                 if manifest is None or profile_id not in manifest.eligible_profiles:
-                    raise UiJobApiError(400, "invalid_profile", f"Private tool is not eligible: {name}")
-            if existing and any(profile_id in tool.eligible_profiles for tool in snapshot.tools.values()) and (tools != [] or selection is None):
-                raise UiJobApiError(409, "profile_in_use", "A text tool requires this tool-free profile and its selection card.")
+                    raise UiJobApiError(
+                        400, "invalid_profile", f"Private tool is not eligible: {name}"
+                    )
+            if (
+                existing
+                and any(profile_id in tool.eligible_profiles for tool in snapshot.tools.values())
+                and (tools != [] or selection is None)
+            ):
+                raise UiJobApiError(
+                    409,
+                    "profile_in_use",
+                    "A text tool requires this tool-free profile and its selection card.",
+                )
             root = (worker_profiles.ROOT / "profiles" / "workers").resolve()
             target = existing.source if existing else root / f"{profile_id}.json"
-            if target.parent.resolve() != root or target.is_symlink() or (create and target.exists()):
+            if (
+                target.parent.resolve() != root
+                or target.is_symlink()
+                or (create and target.exists())
+            ):
                 raise UiJobApiError(409, "unsafe_profile_path", "Profile path is unavailable.")
             if not layers_given and existing is not None:
                 layers = existing.prompt_layers  # Editing without the key keeps the stored layers.
@@ -1357,7 +1469,12 @@ class UiJobService:
                 group = existing.group  # Editing without the key keeps the stored group.
             if group is not None and group not in snapshot.groups:
                 raise UiJobApiError(400, "invalid_profile", f"Unknown worker group: {group}")
-            document = {"schema_version": 1, "id": profile_id, "allowed_tools": tools, "skill_paths": paths}
+            document = {
+                "schema_version": 1,
+                "id": profile_id,
+                "allowed_tools": tools,
+                "skill_paths": paths,
+            }
             if group is not None:
                 document["group"] = group
             if layers is not None:
@@ -1378,7 +1495,9 @@ class UiJobService:
                 try:
                     worker_profiles.load_snapshot(root=candidate_root)
                 except (OSError, ValueError) as exc:
-                    raise UiJobApiError(400, "invalid_profile", "Profile violates the capability contract.") from exc
+                    raise UiJobApiError(
+                        400, "invalid_profile", "Profile violates the capability contract."
+                    ) from exc
             root.mkdir(parents=True, exist_ok=True)
             content = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             with staged_json(target, content, fsync=True, prefix=".profile-", suffix=".tmp"):
@@ -1390,12 +1509,18 @@ class UiJobService:
             try:
                 snapshot = worker_profiles.load_snapshot()
             except (OSError, ValueError) as exc:
-                raise UiJobApiError(422, "invalid_worker_profiles", "Worker profile configuration could not be loaded.") from exc
+                raise UiJobApiError(
+                    422,
+                    "invalid_worker_profiles",
+                    "Worker profile configuration could not be loaded.",
+                ) from exc
             profile = snapshot.profiles.get(profile_id)
             if profile is None:
                 raise UiJobApiError(404, "profile_not_found", "Profile not found.")
             if not self._worker_profile_deletable(profile_id, snapshot):
-                raise UiJobApiError(409, "profile_in_use", "This profile is required by the runtime or a text tool.")
+                raise UiJobApiError(
+                    409, "profile_in_use", "This profile is required by the runtime or a text tool."
+                )
             if profile.source.is_symlink():
                 raise UiJobApiError(409, "unsafe_profile_path", "Profile path is unavailable.")
             profile.source.unlink()
@@ -1452,16 +1577,22 @@ class UiJobService:
                 "invalid_api_key",
                 "api_key must be a nonempty printable ASCII string",
             )
-        if attachments is not None and attachments.pins:
+        if attachments is not None and not attachments.pins:
+            attachments = None
+        with self._run_operation():
             if self._lock_fd is None:
                 row = self._store.get_start(owner, safe_req)
                 if row is not None and (
-                    attachments.pdf_ids or is_pdf_fingerprint(row["attachment_fingerprint"])
+                    attachments is None or attachments.pdf_ids
+                    or is_pdf_fingerprint(row["attachment_fingerprint"])
                 ):
                     return self._handle_existing_start(owner, safe_job, safe_req, row, attachments)
-            with self._attachment_writer():
-                return self._start_job(owner, safe_job, safe_req, attachments, api_key)
-        return self._start_job(owner, safe_job, safe_req, None, api_key)
+                if attachments is not None:
+                    raise UiJobApiError(
+                        503, "attachment_writer_unavailable", "attachment writer is unavailable"
+                    )
+                raise UiJobApiError(503, "start_writer_unavailable", "start writer is unavailable")
+            return self._start_job(owner, safe_job, safe_req, attachments, api_key)
 
     def _prepare_run(
         self,
@@ -1773,14 +1904,19 @@ class UiJobService:
                     allowed_hosts=hosts,
                     target_urls=(
                         cfg.xss_browser.target_urls
-                        if cfg.xss_browser is not None else (f"{base_url}/",)
+                        if cfg.xss_browser is not None
+                        else (f"{base_url}/",)
                     ),
                 ),
                 constraints=cfg.constraints,
                 metadata={
                     "experiment": cfg.name,
                     "ui_job_id": safe_job,
-                    **({"scan_profiles": encode_scan_profiles(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
+                    **(
+                        {"scan_profiles": encode_scan_profiles(cfg.scan_profiles)}
+                        if cfg.scan_profiles is not None
+                        else {}
+                    ),
                     **(
                         {PLANNER_GUIDANCE_METADATA_KEY: ",".join(cfg.planner_guidance)}
                         if cfg.planner_guidance
@@ -1791,8 +1927,7 @@ class UiJobService:
                     **xss_browser_metadata(cfg),
                     **(
                         {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
-                        if cfg.file_download is not None
-                        and cfg.scan_enabled("file_download_proof")
+                        if cfg.file_download is not None and cfg.scan_enabled("file_download_proof")
                         else {}
                     ),
                     **({"criteria_approval": criteria_approval} if criteria_approval else {}),
@@ -1850,10 +1985,13 @@ class UiJobService:
         provisional_run_id = f"{prefix}-{uuid4().hex[:8]}"
 
         state, row = self._store.reserve_start(
-            owner, safe_req, safe_job, provisional_run_id, attachments
+            owner, safe_req, safe_job, provisional_run_id, attachments,
+            run_dir=self._out_dir / provisional_run_id,
         )
         if state == "existing":
-            return self._handle_existing_start(owner, safe_job, safe_req, row, attachments)
+            return self._handle_existing_start(
+                owner, safe_job, safe_req, self._retry_deferred(row), attachments
+            )
 
         run_id = row["run_id"] or provisional_run_id
         reservation = (
@@ -1870,42 +2008,40 @@ class UiJobService:
             # Detached publication requires an owner-writable-only directory under any umask.
             run_dir.mkdir(mode=0o700 if judge_model else 0o777, parents=True, exist_ok=False)
             (run_dir / EFFECTIVE_CONFIG_NAME).write_bytes(prepared.effective_bytes)
-            if reservation is not None:
-                self._store.set_pending_objective(row, cfg.objective)
+            self._store.set_pending_objective(row, cfg.objective)
+            row["public_objective"] = cfg.objective
 
             manager = self._create_run_manager(harness, model)
             # ENH-06 (3.6): the record's digest binds the run's checkpoint store, so this run
             # writes round commits under `private/` and holds `.run.lock` like a CLI run. A
             # manager without the hook (a test double) starts the run without a store.
-            bind = getattr(manager, "bind_recovery", None)
-            if callable(bind):
-                bind(run_id, prepared.effective_sha256)
+            try:
+                bind = getattr(manager, "bind_recovery", None)
+                if callable(bind):
+                    bind(run_id, prepared.effective_sha256)
+            except Exception:
+                with suppress(Exception):
+                    manager.shutdown(wait=True)
+                raise
             with self._lock:
-                if self._closed:
-                    manager.shutdown(wait=False)
-                    raise UiJobApiError(
-                        HTTPStatus.SERVICE_UNAVAILABLE,
-                        "service_closing",
-                        "service is shutting down",
-                    )
                 self._managers[run_id] = manager
                 self._harnesses[run_id] = harness
         except _RunDenied as exc:
             self._close_unregistered_harness(harness)
-            self._store.mark_denied(owner, safe_req, safe_job, exc.code)
+            self._store.mark_denied(owner, safe_req, safe_job, exc.code, run_id)
             return HTTPStatus.FORBIDDEN, {"error": {"code": exc.code, "message": exc.message}}
         except PdfAnalysisError as exc:
             self._close_unregistered_harness(harness)
-            self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
+            self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code, run_id)
             return exc.status, exc.payload()
         except UiJobApiError as exc:
             self._close_unregistered_harness(harness)
-            self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
+            self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code, run_id)
             raise
         except Exception as exc:
             self._close_unregistered_harness(harness)
             self._store.mark_failed_before_start(
-                owner, safe_req, safe_job, "start_preparation_failed"
+                owner, safe_req, safe_job, "start_preparation_failed", run_id
             )
             raise UiJobApiError(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1921,32 +2057,35 @@ class UiJobService:
                 spec, run_id=run_id, background=True, **_judge_after_run(judge_model)
             )
         except Exception as exc:
-            with self._lock:
-                self._managers.pop(run_id, None)
-                self._harnesses.pop(run_id, None)
-            manager.shutdown(wait=False)
-            self._close_unregistered_harness(harness)
-            if reservation is None:
-                self._store.mark_failed_before_start(owner, safe_req, safe_job, "start_failed")
-            elif reservation.archive_status() == "absent":
-                self._fail_attachment_start(row, reservation, "start_failed")
+            self._stop_unregistered(run_id, manager, harness)
+            if self._reconcile_start(row, failure="start_failed") is not None:
+                with self._lock:
+                    self._deferred_starts.add((owner, safe_req))
             raise UiJobApiError(
                 HTTPStatus.INTERNAL_SERVER_ERROR, "start_failed", "failed to start run"
             ) from exc
 
         try:
             self._store.mark_started(owner, safe_req, safe_job, run_id, run_dir, cfg.objective)
-        except Exception as exc:
-            with self._lock:
-                self._managers.pop(run_id, None)
-            with suppress(_CancellationClosed):
-                manager.cancel_run(run_id, reason="start registration failed")
-            manager.shutdown(wait=False)
-            raise UiJobApiError(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "start_record_failed",
-                "failed to persist start registration",
-            ) from exc
+        except Exception:
+            # A commit error can be ambiguous. Retry the transaction, never the engine call.
+            try:
+                current = self._store.get_start(owner, safe_req)
+                if current is None or current["run_id"] != run_id or current["status"] != "started":
+                    self._store.mark_started(
+                        owner, safe_req, safe_job, run_id, run_dir, cfg.objective
+                    )
+            except Exception as exc:
+                with suppress(Exception):
+                    manager.cancel_run(run_id, reason="start registration failed")
+                self._stop_unregistered(run_id, manager, harness)
+                with self._lock:
+                    self._deferred_starts.add((owner, safe_req))
+                raise UiJobApiError(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "start_record_failed",
+                    "failed to persist start registration",
+                ) from exc
 
         serialized = _serialize_ui_snapshot(
             snap,
@@ -1961,6 +2100,22 @@ class UiJobService:
             "run_id": run_id,
             "run": serialized,
         }
+
+    def _stop_unregistered(self, run_id: str, manager: RunManager, harness: Harness) -> None:
+        with self._lock:
+            if self._managers.get(run_id) is not manager:
+                return
+            self._managers.pop(run_id)
+            self._harnesses.pop(run_id)
+        try:
+            manager.shutdown(wait=True)
+        except Exception:
+            # Keep both resources reachable if the join was not confirmed.
+            with self._lock:
+                self._managers[run_id] = manager
+                self._harnesses[run_id] = harness
+        else:
+            self._close_unregistered_harness(harness)
 
     def _handle_existing_start(
         self, owner: str, safe_job: str, safe_req: str, row: dict[str, Any],
@@ -2046,10 +2201,14 @@ class UiJobService:
                 "error": {"code": "start_request_not_found", "message": "start request not found"}
             }
         if row["status"] == "pending":
+            with self._run_operation():
+                row = self._retry_deferred(row)
+        if row["status"] == "pending":
             return HTTPStatus.OK, {
                 "status": "pending",
                 "start_request_id": safe_req,
                 "job_id": row["job_id"],
+                **({"reason_code": row["reason_code"]} if row["reason_code"] else {}),
             }
         if row["status"] == "denied":
             return HTTPStatus.OK, {
@@ -2595,7 +2754,9 @@ class UiJobService:
         try:
             manager.cancel_run(rec["run_id"], reason="stopped by operator")
         except _CancellationClosed as exc:
-            raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "cancellation is closed") from exc
+            raise UiJobApiError(
+                HTTPStatus.CONFLICT, "run_not_active", "cancellation is closed"
+            ) from exc
         return self._get_run_snapshot(rec)
 
     def _create_run_manager(self, harness: Harness, model: Any) -> RunManager:
@@ -2724,6 +2885,10 @@ class UiJobService:
         return {"run_id": rec["run_id"], "state": "available", **_recovery.describe(plan)}
 
     def recover_run(self, owner: str, run_id: str) -> dict[str, Any]:
+        with self._run_operation():
+            return self._recover_run(owner, run_id)
+
+    def _recover_run(self, owner: str, run_id: str) -> dict[str, Any]:
         """ENH-06 `POST /runs/{id}/recover`: continue an interrupted UI run (5.3).
 
         The same rows as the GET, then `RunManager.recover_run` admits the run (row 18,
@@ -2754,33 +2919,21 @@ class UiJobService:
         harness = prepared.harness
         manager: RunManager | None = None
         try:
-            with self._lock:
-                if self._closed:
-                    raise UiJobApiError(
-                        HTTPStatus.SERVICE_UNAVAILABLE, "service_closing",
-                        "service is shutting down",
-                    )
             manager = self._create_run_manager(harness, prepared.model)
             manager.recover_run(
                 rec["run_id"], prepared.spec, prepared.effective_sha256,
                 out_dir=run_dir.parent.resolve(), background=True,
                 **_judge_after_run(prepared.judge_model),
             )
-        except RecoveryRefused as exc:
-            if manager is not None:
-                manager.shutdown(wait=False)
-            self._close_unregistered_harness(harness)
-            raise refuse(exc.code) from None
-        except UiJobApiError:
-            if manager is not None:
-                manager.shutdown(wait=False)
-            self._close_unregistered_harness(harness)
-            raise
         except Exception as exc:
-            # Steps 8 and 9 (5.3): an attempt that failed after its admission stays spent.
+            # An attempt that failed after its admission stays spent. Join before release.
             if manager is not None:
-                manager.shutdown(wait=False)
+                manager.shutdown(wait=True)
             self._close_unregistered_harness(harness)
+            if isinstance(exc, RecoveryRefused):
+                raise refuse(exc.code) from None
+            if isinstance(exc, UiJobApiError):
+                raise
             raise UiJobApiError(
                 HTTPStatus.INTERNAL_SERVER_ERROR, "recovery_failed", "failed to recover run"
             ) from exc

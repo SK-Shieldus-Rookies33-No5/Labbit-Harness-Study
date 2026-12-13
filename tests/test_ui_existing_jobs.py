@@ -157,6 +157,7 @@ def _publish_v2_revision(
     outcome: str = "achieved",
     decision_id: str | None = None,
     markdown_body: str = "Report body",
+    evidence: tuple[dict[str, str], ...] = (),
 ) -> tuple[bytes, bytes]:
     dec_id = decision_id or f"{revision:064x}"
     settlement = {
@@ -196,7 +197,7 @@ def _publish_v2_revision(
         "state": {"run_id": run_id, "nodes": [], "edges": [], "summaries": []},
         "settlement": sanitize_output(settlement),
         "vulnerabilities": [],
-        "evidence_snapshots": [],
+        "evidence_snapshots": list(evidence),
         "worker_artifacts": {},
     }
     meta = {
@@ -205,8 +206,8 @@ def _publish_v2_revision(
         "created_at": "2026-11-28T00:00:00Z",
         "note": f"note-{revision}",
         "vulnerabilities_count": 0,
-        "evidence_snapshots_count": 0,
-        "added_snapshot_ids": [],
+        "evidence_snapshots_count": len(evidence),
+        "added_snapshot_ids": [item["snapshot_id"] for item in evidence],
         "binding_outcomes": [],
         "revalidation_statuses": {},
         "vulnerability_outcomes": [],
@@ -881,7 +882,10 @@ def test_cancel_run_requires_owner_and_active_manager(tmp_path, monkeypatch):
         with UiJobServer(service, port=0, token_principals={"a": "alice", "b": "bob"}) as server:
             url = f"{server.url}/runs/{run}/cancel"
             assert _http_json(url, method="POST", body={})[0] == 401
-            assert _http_json(f"{server.url}/runs/absent/cancel", method="POST", body={}, token="a")[0] == 404
+            assert (
+                _http_json(f"{server.url}/runs/absent/cancel", method="POST", body={}, token="a")[0]
+                == 404
+            )
             assert _http_json(url, method="POST", body={}, token="b")[0] == 403
             assert state["calls"] == 0
             assert any(row["outcome"] == "read_denied" and row["run_id"] == run
@@ -899,7 +903,10 @@ def test_cancel_run_requires_owner_and_active_manager(tmp_path, monkeypatch):
         monkeypatch.setattr(service, "_manager_for", lambda _: None)
         state["status"] = RunLifecycleStatus.RUNNING
         with UiJobServer(service, port=0, token_principals={"a": "alice"}) as server:
-            assert _http_json(f"{server.url}/runs/{run}/cancel", method="POST", body={}, token="a")[0] == 409
+            assert (
+                _http_json(f"{server.url}/runs/{run}/cancel", method="POST", body={}, token="a")[0]
+                == 409
+            )
     finally:
         service.close()
 
@@ -2177,7 +2184,7 @@ def test_service_close_shuts_managers_down_before_closing_harnesses(tmp_path, mo
     assert service._harnesses == {}
 
 
-def test_start_registration_failure_keeps_harness_until_service_close(tmp_path, monkeypatch):
+def test_start_registration_failure_joins_and_releases_harness(tmp_path, monkeypatch):
     rec = _HarnessCloseRecorder(monkeypatch)
     service, job = _start_service(tmp_path)
 
@@ -2189,8 +2196,8 @@ def test_start_registration_failure_keeps_harness_until_service_close(tmp_path, 
         service.start_job("alice", job, "req-close-00000002")
     assert info.value.code == "start_record_failed"
     assert service._managers == {}
-    assert len(service._harnesses) == 1
-    assert rec.events == []
+    assert not service._harnesses
+    assert rec.events == ["harness_close"]
     service.close()
     assert rec.events == ["harness_close"]
 
@@ -2936,7 +2943,9 @@ class _RecordingWfile:
 def _detached_handler(service: Any, wfile: _RecordingWfile, path: str) -> Any:
     """A request handler past request parsing, bound to `wfile` instead of a socket."""
     handler = object.__new__(ui_jobs._UiJobHandler)
-    handler.server = SimpleNamespace(server_port=8765, token_principals=None, service=service)
+    handler.server = SimpleNamespace(
+        server_port=8765, token_principals=None, service=service, closing=threading.Event()
+    )
     handler.client_address = ("127.0.0.1", 0)
     handler.command = "GET"
     handler.path = path

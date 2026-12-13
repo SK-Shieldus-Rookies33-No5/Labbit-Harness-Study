@@ -31,7 +31,11 @@ print(f"approved={_confirm_provider_probe('https://provider.invalid/v1', 'TEST_K
         termios.tcsetattr(slave, termios.TCSANOW, original)
         os.write(master, b"prior-attempt\r")
         with subprocess.Popen(
-            [sys.executable, "-c", child], stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+            [sys.executable, "-c", child],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
         ) as process:
             try:
                 transcript = b""
@@ -57,11 +61,15 @@ print(f"approved={_confirm_provider_probe('https://provider.invalid/v1', 'TEST_K
         os.close(slave)
 
 
-def test_tailscale_http_probe_requires_exact_approval_but_public_http_is_invalid(monkeypatch, tmp_path):
+def test_tailscale_http_probe_requires_exact_approval_but_public_http_is_invalid(
+    monkeypatch, tmp_path
+):
     approvals = tmp_path / ".provider-probes.json"
     base = "http://100.71.231.96:11434/v1"
     payload = {"base_url": base, "api_key_env": "VLLM_API_KEY"}
-    monkeypatch.setattr(ui_jobs, "read_experiment_env", lambda *_: pytest.fail("unexpected secret read"))
+    monkeypatch.setattr(
+        ui_jobs, "read_experiment_env", lambda *_: pytest.fail("unexpected secret read")
+    )
     with pytest.raises(ui_jobs.UiJobApiError) as denied:
         ui_jobs._provider_models(payload, approvals)
     assert denied.value.code == "provider_probe_not_allowed"
@@ -72,7 +80,11 @@ def test_tailscale_http_probe_requires_exact_approval_but_public_http_is_invalid
         ui_jobs._provider_models({**payload, "base_url": public}, approvals)
     assert invalid.value.code == "invalid_probe_url"
 
-    monkeypatch.setattr(ui_jobs, "_confirm_provider_probe", lambda url, key_name: (url, key_name) == (base, "VLLM_API_KEY"))
+    monkeypatch.setattr(
+        ui_jobs,
+        "_confirm_provider_probe",
+        lambda url, key_name: (url, key_name) == (base, "VLLM_API_KEY"),
+    )
     assert ui_jobs._approve_provider_probe(payload, approvals) == {"approved": True}
     monkeypatch.setattr(ui_jobs, "read_experiment_env", lambda _: "fixture-only")
 
@@ -82,7 +94,11 @@ def test_tailscale_http_probe_requires_exact_approval_but_public_http_is_invalid
         return httpx.Response(200, json={"data": [{"id": "fixture-model"}]})
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        monkeypatch.setattr(ui_jobs.httpx, "stream", lambda *args, trust_env, **kwargs: client.stream(*args, **kwargs))
+        monkeypatch.setattr(
+            ui_jobs.httpx,
+            "stream",
+            lambda *args, trust_env, **kwargs: client.stream(*args, **kwargs),
+        )
         assert ui_jobs._provider_models(payload, approvals) == {"models": ["fixture-model"]}
 
 
@@ -95,7 +111,8 @@ def test_model_probe_only_sends_the_approved_key_to_the_approved_endpoint(monkey
     def respond(request):
         calls.append(request)
         return httpx.Response(
-            200, json={"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}, {"id": "probe-secret-sentinel"}]},
+            200,
+            json={"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}, {"id": "probe-secret-sentinel"}]},
         )
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
@@ -104,7 +121,9 @@ def test_model_probe_only_sends_the_approved_key_to_the_approved_endpoint(monkey
             lambda *args, trust_env, **kwargs: client.stream(*args, **kwargs),
         )
         with pytest.raises(ui_jobs.UiJobApiError) as denied:
-            ui_jobs._provider_models({"base_url": base, "api_key_env": "TEST_PROVIDER_KEY"}, approvals)
+            ui_jobs._provider_models(
+                {"base_url": base, "api_key_env": "TEST_PROVIDER_KEY"}, approvals
+            )
         assert denied.value.status == 403
         approvals.write_text(json.dumps({base: "TEST_PROVIDER_KEY"}))
         for url, env in ((base, "OTHER_KEY"), ("https://other.invalid/v1", "TEST_PROVIDER_KEY")):
@@ -112,7 +131,9 @@ def test_model_probe_only_sends_the_approved_key_to_the_approved_endpoint(monkey
                 ui_jobs._provider_models({"base_url": url, "api_key_env": env}, approvals)
             assert denied.value.status == 403
         assert calls == []
-        result = ui_jobs._provider_models({"base_url": f"{base}/", "api_key_env": "TEST_PROVIDER_KEY"}, approvals)
+        result = ui_jobs._provider_models(
+            {"base_url": f"{base}/", "api_key_env": "TEST_PROVIDER_KEY"}, approvals
+        )
 
     assert result == {"models": ["a", "b"]}
     assert len(calls) == 1
@@ -121,7 +142,9 @@ def test_model_probe_only_sends_the_approved_key_to_the_approved_endpoint(monkey
     assert calls[0].headers["Authorization"] == "Bearer probe-secret-sentinel"
 
 
-def test_default_model_probe_needs_only_the_key_and_does_not_follow_redirects(monkeypatch, tmp_path):
+def test_default_model_probe_needs_only_the_key_and_does_not_follow_redirects(
+    monkeypatch, tmp_path
+):
     base = "https://api.openai.com/v1"
     monkeypatch.setenv("OPENAI_API_KEY", "probe-secret-sentinel")
     urls = []
@@ -136,12 +159,16 @@ def test_default_model_probe_needs_only_the_key_and_does_not_follow_redirects(mo
             lambda *args, trust_env, **kwargs: client.stream(*args, **kwargs),
         )
         with pytest.raises(ui_jobs.UiJobApiError) as failure:
-            ui_jobs._provider_models({"base_url": base, "api_key_env": "OPENAI_API_KEY"}, tmp_path / "missing.json")
+            ui_jobs._provider_models(
+                {"base_url": base, "api_key_env": "OPENAI_API_KEY"}, tmp_path / "missing.json"
+            )
     assert failure.value.status == 502
     assert urls == [f"{base}/models"]
 
 
-def test_custom_approval_persists_only_after_operator_confirmation_and_reads_dotenv(monkeypatch, tmp_path):
+def test_custom_approval_persists_only_after_operator_confirmation_and_reads_dotenv(
+    monkeypatch, tmp_path
+):
     approvals = tmp_path / ".provider-probes.json"
     base = "https://provider.invalid/v1"
     payload = {"base_url": base, "api_key_env": "DOTENV_PROBE_TOKEN"}
@@ -151,7 +178,11 @@ def test_custom_approval_persists_only_after_operator_confirmation_and_reads_dot
     assert denied.value.code == "provider_approval_denied"
     assert not approvals.exists()
 
-    monkeypatch.setattr(ui_jobs, "_confirm_provider_probe", lambda url, env: (url, env) == (base, "DOTENV_PROBE_TOKEN"))
+    monkeypatch.setattr(
+        ui_jobs,
+        "_confirm_provider_probe",
+        lambda url, env: (url, env) == (base, "DOTENV_PROBE_TOKEN"),
+    )
     assert ui_jobs._approve_provider_probe(payload, approvals) == {"approved": True}
     assert json.loads(approvals.read_text()) == {base: "DOTENV_PROBE_TOKEN"}
     assert approvals.stat().st_mode & 0o777 == 0o600
@@ -170,7 +201,9 @@ def test_custom_approval_persists_only_after_operator_confirmation_and_reads_dot
         assert ui_jobs._provider_models(payload, approvals) == {"models": ["model-a"]}
 
 
-def test_custom_approval_rejects_symlink_and_writable_mode_before_reading_key(monkeypatch, tmp_path):
+def test_custom_approval_rejects_symlink_and_writable_mode_before_reading_key(
+    monkeypatch, tmp_path
+):
     base = "https://provider.invalid/v1"
     payload = {"base_url": base, "api_key_env": "PROBE_TOKEN"}
     target = tmp_path / "other.json"
@@ -189,19 +222,28 @@ def test_custom_approval_rejects_symlink_and_writable_mode_before_reading_key(mo
     assert denied.value.code == "invalid_probe_configuration"
 
 
-def test_concurrent_approval_is_rejected_and_later_save_preserves_other_pairs(monkeypatch, tmp_path):
+def test_concurrent_approval_is_rejected_and_later_save_preserves_other_pairs(
+    monkeypatch, tmp_path
+):
     approvals = tmp_path / ".provider-probes.json"
     base = "https://fixture.invalid/v1"
     approvals.write_text(json.dumps({"https://other.invalid/v1": "OTHER_KEY"}))
     with approvals.with_suffix(".lock").open("w") as competing:
         fcntl.flock(competing, fcntl.LOCK_EX)
-        monkeypatch.setattr(ui_jobs, "_confirm_provider_probe", lambda *_: pytest.fail("prompted during contention"))
+        monkeypatch.setattr(
+            ui_jobs, "_confirm_provider_probe", lambda *_: pytest.fail("prompted during contention")
+        )
         with pytest.raises(ui_jobs.UiJobApiError) as busy:
             ui_jobs._approve_provider_probe({"base_url": base, "api_key_env": "NEW_KEY"}, approvals)
         assert busy.value.code == "provider_approval_pending"
     monkeypatch.setattr(ui_jobs, "_confirm_provider_probe", lambda *_: True)
-    assert ui_jobs._approve_provider_probe({"base_url": base, "api_key_env": "NEW_KEY"}, approvals) == {"approved": True}
-    assert json.loads(approvals.read_text()) == {"https://other.invalid/v1": "OTHER_KEY", base: "NEW_KEY"}
+    assert ui_jobs._approve_provider_probe(
+        {"base_url": base, "api_key_env": "NEW_KEY"}, approvals
+    ) == {"approved": True}
+    assert json.loads(approvals.read_text()) == {
+        "https://other.invalid/v1": "OTHER_KEY",
+        base: "NEW_KEY",
+    }
 
 
 def test_full_approval_file_keeps_original_bytes_and_existing_probe(monkeypatch, tmp_path):
@@ -339,7 +381,7 @@ def test_provider_editor_rejects_invalid_api_fields_without_writing(tmp_path, fi
         ui_jobs.save_provider(providers_dir, "claude", {**LEGACY_EDIT, **fields}, create_only=False)
     assert rejected.value.status == 400
     assert (providers_dir / "claude.json").read_bytes() == before
-    assert [p.name for p in providers_dir.iterdir()] == ["claude.json"]
+    assert sorted(p.name for p in providers_dir.iterdir()) == [".locks", "claude.json"]
 
 
 def test_openai_provider_summary_reports_default_api_format(tmp_path):
