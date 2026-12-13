@@ -77,6 +77,7 @@ from base_harness.worker_profiles import (
     WorkerProfileDefinition,
     effective_tools,
 )
+from base_harness.xss_workflow import chain_worker_tools
 
 
 @dataclass(frozen=True, slots=True)
@@ -451,7 +452,9 @@ class WorkerProfile:
         """Bind the general worker to the model and already-validated intent budget."""
         return cls(
             model=model,
-            allowed_tool_names=intent.tools,
+            # A declared XSS chain dispatches its closed chain set, never an empty list that
+            # would expand to the whole profile nor a listed tool outside the chain (BUG-32).
+            allowed_tool_names=chain_worker_tools(intent.xss_chain, intent.tools),
             loop_limits=replace(
                 limits, max_steps=intent.max_steps, max_tool_calls=intent.max_tool_calls
             ),

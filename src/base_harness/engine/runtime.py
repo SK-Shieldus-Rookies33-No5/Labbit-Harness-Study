@@ -190,7 +190,11 @@ from base_harness.types import (
     to_jsonable,
 )
 from base_harness.worker_profiles import effective_tools
-from base_harness.xss_workflow import without_unavailable_xss_chains, xss_workflow_issue
+from base_harness.xss_workflow import (
+    chain_worker_tools,
+    without_unavailable_xss_chains,
+    xss_workflow_issue,
+)
 
 from .checkpoint import (
     ACCUMULATOR,
@@ -2322,8 +2326,11 @@ class ExplorationEngine:
         catalog = getattr(self._planner, "catalog", None)
         if snapshot is not None and catalog is not None and hasattr(catalog, "names"):
             profile = snapshot.profiles.get(item.profile_id)
-            return tool_name in effective_tools(profile, item.tools, catalog.names())
-        return tool_name in item.tools if item.tools else True
+            return tool_name in effective_tools(
+                profile, chain_worker_tools(item.xss_chain, item.tools), catalog.names(),
+            )
+        tools = chain_worker_tools(item.xss_chain, item.tools)
+        return tool_name in tools if tools else True
 
     def _handle_permission_denial(
         self,

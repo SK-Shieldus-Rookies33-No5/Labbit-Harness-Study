@@ -17,6 +17,7 @@
 | `prompts/worker/layers/xss.md` 저장형 POST | "승인된 POST 쓰기 1회"를 "계획의 `request_arguments`로 보내는 승인된 `http_send` POST 1회(`xss_send_planned_post`는 반사형 전용)"로 바꿨다 | 쓰기 도구를 명시한다 |
 | `xss_verify_stored_flow` CSRF 중단 안내(코드) | 대체 경로를 `기존 다단계 저장형 절차(xss_send_planned_post)`에서 `(xss_probe_plan stored 모드 → 승인된 http_send)`로 고쳤다 | 저장형에 쓸 수 없는 도구를 가리켰다 |
 | `stored_post` 체인 승인 거부 문구(코드) | `... is outside the tools of xss_chain X ...` 뒤에 `that chain's permission tools are http_request, http_send`처럼 그 체인이 받는 승인 도구 목록을 덧붙인다 | 재시도가 추측 없이 승인을 고치게 한다 |
+| 검토 반영(`gpt-6.2-astra` P2) `prompts/planner/xss_guidance.md`·`prompts/worker/layers/xss.md`·`xss_verify_stored_flow` CSRF 안내 | 저장형 체인별 쓰기를 나눠 적었다: `stored_post`는 `xss_probe_plan`(stored)의 `http_send`와 generic 관찰·검증, `stored_nickname_post`는 닉네임 JSON 필드로의 `http_send`와 `xss_browser_observe`·`xss_verify_stored`(`xss_probe_plan` 없음), `stored_get`은 운영자가 구성한 저장형 GET 쓰기만(`http_send` 요청 금지). CSRF 토큰 등 워커가 옮겨야 하는 값이 필요한 쓰기는 계획·재전송할 수 없으니 `REVIEW`로 남기라는 전제를 플래너·워커·CSRF 중단 안내에 되살렸다 | 첫 수정이 세 저장형 체인을 하나로 뭉뚱그리고 CSRF 전제를 대체 경로 안내에서 지웠다 |
 
 ## 2026-12-13 (Iter45) `ensure` 권한 매핑 안내와 비-`rows` SQLi 엔드포인트의 `sqlmap_sqli_scan` 경로
 

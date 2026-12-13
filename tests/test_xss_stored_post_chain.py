@@ -22,6 +22,7 @@ from dataclasses import replace
 
 import pytest
 
+from base_harness.config import LoopLimits
 from base_harness.planner import Planner
 from base_harness.tools import ToolRegistry
 from base_harness.types import (
@@ -36,6 +37,7 @@ from base_harness.xss_workflow import (
     CHAIN_TOOLS,
     STORED_CHAINS,
     STORED_POST_WRITE_TOOL,
+    chain_allowed_tools,
     chain_permission_tools,
     xss_workflow_issue,
 )
@@ -236,3 +238,98 @@ def test_stored_post_worker_listing_a_reflected_or_dom_tool_is_rejected(tool: st
     )
     assert issue is not None and issue[1] == "xss_workflow_plan"
     assert "separate workers for stored and reflected/DOM" in issue[2]
+
+
+# ------------------------------------------------- fail-closed dispatch and replay (review P1)
+#
+# `effective_tools` hands an empty tool list the whole registered profile, so a stored intent
+# that reached dispatch unstamped (built directly or replayed) used to receive every reflected
+# POST and browser-probe tool of xss_proof, and a supplied list was trusted as is.
+
+XSS_PROFILE_NAMES = tuple(sorted(
+    set(ALL_XSS_TOOLS) | {"auth_context_handoff", "xss_capability_plan", "xss_fire_issue",
+                          "xss_send_png_attachment", "http_send"}
+))
+
+
+def _dispatched(intent) -> set[str]:
+    from base_harness.app_worker import WorkerProfile
+    from base_harness.worker_profiles import effective_tools, load_snapshot
+
+    profile = load_snapshot().profiles["xss_proof"]
+    names = WorkerProfile.general(model=None, intent=intent, limits=LoopLimits()).allowed_tool_names
+    return set(effective_tools(profile, names, XSS_PROFILE_NAMES))
+
+
+@pytest.mark.parametrize("chain", sorted(STORED_CHAINS))
+def test_unstamped_stored_intent_dispatches_only_its_chain_not_the_whole_profile(
+    chain: str,
+) -> None:
+    received = _dispatched(_intent(chain))
+    assert received, "a declared chain never dispatches an empty tool list"
+    assert received <= chain_allowed_tools(chain)
+    assert not received & _REFLECTED_DOM_PROOF_TOOLS
+    assert not received & {"xss_capability_plan", "xss_fire_issue", "xss_send_png_attachment"}
+
+
+@pytest.mark.parametrize("extra", [
+    "xss_send_planned_post", "xss_browser_probe", "xss_verify_reflected", "xss_capability_plan",
+    "xss_send_png_attachment",
+])
+def test_stored_intent_with_supplied_extra_tool_never_receives_it(extra: str) -> None:
+    intent = replace(_intent("stored_post"), tools=("http_send", extra, "xss_probe_plan"))
+    received = _dispatched(intent)
+    assert extra not in received
+    assert received <= chain_allowed_tools("stored_post")
+    assert {"http_send", "xss_probe_plan"} <= received
+
+
+def test_undeclared_and_delayed_fire_intents_keep_the_profile_path() -> None:
+    # The allow twin: only a stamped chain is narrowed; delayed_fire and discovery keep the
+    # whole xss_proof profile as before.
+    for chain in ("", "delayed_fire"):
+        received = _dispatched(_intent(chain))
+        assert {"xss_send_planned_post", "xss_capability_plan", "xss_fire_issue"} <= received
+
+
+@pytest.mark.parametrize("extra", ["xss_capability_plan", "xss_fire_issue"])
+def test_replayed_stored_intent_listing_an_extra_profile_tool_is_rejected(extra: str) -> None:
+    candidate, requests, overrides = CASES["stored_post"]
+    intent = _intent("stored_post", candidate=candidate.candidate_id, **overrides)
+    replayed = replace(intent, tools=tuple(sorted(CHAIN_TOOLS["stored_post"] | {extra})))
+    state = ExplorationState(run_id="r", input_candidates=(candidate,))
+    issue = xss_workflow_issue(
+        SPEC, _decision(replayed, requests), state=state, available_tools=ALL_XSS_TOOLS,
+    )
+    assert issue is not None and issue[:2] == ("proof", "xss_workflow_plan")
+    assert f"intent tools {extra} are outside xss_chain stored_post" in issue[2]
+
+
+def test_replayed_stored_intent_with_extra_tool_and_its_mapped_grant_is_rejected() -> None:
+    candidate, requests, overrides = CASES["stored_post"]
+    intent = _intent("stored_post", candidate=candidate.candidate_id, **overrides)
+    replayed = replace(intent, tools=tuple(sorted(
+        CHAIN_TOOLS["stored_post"] | {"xss_send_png_attachment"}
+    )))
+    grant = _post_perms("xss_send_png_attachment", url=requests[-1]["url"])
+    state = ExplorationState(run_id="r", input_candidates=(candidate,))
+    issue = xss_workflow_issue(
+        SPEC, _decision(replayed, [*requests, *grant]), state=state,
+        available_tools=ALL_XSS_TOOLS,
+    )
+    assert issue is not None and issue[1] == "xss_workflow_plan"
+    assert "xss_send_png_attachment" in issue[2] and "outside xss_chain stored_post" in issue[2]
+
+
+@pytest.mark.parametrize("tool", REFLECTED_POST_TOOLS)
+def test_replayed_unstamped_stored_intent_with_reflected_grant_is_rejected(tool: str) -> None:
+    candidate, requests, overrides = CASES["stored_post"]
+    intent = _intent("stored_post", candidate=candidate.candidate_id, **overrides)
+    assert intent.tools == ()
+    state = ExplorationState(run_id="r", input_candidates=(candidate,))
+    issue = xss_workflow_issue(
+        SPEC, _decision(intent, [*requests, *_post_perms(tool, url=requests[-1]["url"])]),
+        state=state, available_tools=ALL_XSS_TOOLS,
+    )
+    assert issue is not None and issue[1] == "xss_workflow_plan"
+    assert tool in issue[2]

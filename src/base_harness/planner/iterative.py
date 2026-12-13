@@ -137,8 +137,7 @@ from base_harness.worker_profiles import (
     tool_free,
 )
 from base_harness.xss_workflow import (
-    CHAIN_OPTIONAL_TOOLS,
-    CHAIN_TOOLS,
+    chain_allowed_tools,
     chain_permission_tools,
 )
 
@@ -3135,32 +3134,17 @@ def _decision_errors_message(errors: list[str]) -> str:
     return text
 
 
-# Support tools every declared XSS chain keeps next to its chain set. xss_capability_plan /
-# xss_capability_summary are deliberately excluded: that is a separate bounded capability
-# flow (xss-prove skill), not part of any verification chain; a planner wanting it leaves
-# xss_chain undeclared and the worker receives the whole xss_proof profile.
-# http_request (read-only, approval-gated) is kept so a chain worker can make the GET reads the
-# planner maps to it (source page, display page) whatever the chain's own set lists.
-_XSS_CHAIN_SUPPORT_TOOLS = frozenset({
-    "xss_probe_feedback", "http_extract", "report_finding", "http_request",
-})
-
-
 def _stamp_xss_chain_tools(item: IntentTask, catalog: ToolCatalog) -> IntentTask:
     """Narrow a declared XSS chain intent to that chain's tools (harness-owned stamping).
 
     delayed_fire stamps nothing so the worker keeps the whole xss_proof profile, including
-    the xss_fire_* tools.
+    the xss_fire_* tools. The stamped set is `chain_allowed_tools` in this registry, the same
+    closed set dispatch and `xss_workflow_issue` enforce.
     """
-    chain_tools = CHAIN_TOOLS.get(item.xss_chain, frozenset())
-    if not chain_tools:
+    allowed = chain_allowed_tools(item.xss_chain)
+    if allowed is None:
         return item
-    names = set(catalog.names())
-    optional = CHAIN_OPTIONAL_TOOLS.get(item.xss_chain, frozenset())
-    return replace(
-        item,
-        tools=tuple(sorted((chain_tools | optional | _XSS_CHAIN_SUPPORT_TOOLS) & names)),
-    )
+    return replace(item, tools=tuple(sorted(allowed & set(catalog.names()))))
 
 
 # Static retry hints of intent-lineage mode (design 2.4 and 4.2). Each is fixed host text: it

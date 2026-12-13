@@ -334,41 +334,85 @@ def without_unavailable_xss_chains(
     )
 
 
-def chain_permission_tools(chain: str, tools: Collection[str] = ()) -> tuple[str, ...]:
-    """The permission tools a declared chain's worker holds, sorted (empty for delayed_fire).
+# Support tools every stamped chain worker keeps next to its chain set. xss_capability_plan /
+# xss_capability_summary are deliberately excluded: that is a separate bounded capability flow
+# (xss-prove skill), not part of any verification chain; a planner wanting it leaves xss_chain
+# undeclared and the worker receives the whole xss_proof profile. http_request (read-only,
+# approval-gated) lets a chain worker make the GET reads the planner maps to it.
+CHAIN_SUPPORT_TOOLS = frozenset({
+    "xss_probe_feedback", "http_extract", "report_finding", "http_request",
+})
 
-    `tools` is the intent's stamped set when known; otherwise the chain's own and optional tools
-    plus http_request, which every chain keeps as a support tool.
+
+def chain_allowed_tools(chain: str) -> frozenset[str] | None:
+    """Every tool a declared chain's worker may ever hold; None when nothing is stamped.
+
+    None for an undeclared chain and for delayed_fire, whose worker keeps the whole xss_proof
+    profile. Otherwise the chain's own, optional and support tools: the closed set that
+    stamping, dispatch and validation all use, so a stored chain never reaches a
+    reflected/DOM proof tool whatever an intent lists (BUG-32).
     """
-    chain_tools = CHAIN_TOOLS.get(chain, frozenset())
+    chain_tools = CHAIN_TOOLS.get(chain)
     if not chain_tools:
+        return None
+    return chain_tools | CHAIN_OPTIONAL_TOOLS.get(chain, frozenset()) | CHAIN_SUPPORT_TOOLS
+
+
+def chain_worker_tools(chain: str, tools: Sequence[str]) -> tuple[str, ...]:
+    """The tool list a declared chain intent is dispatched with (fail-closed).
+
+    An empty list would hand the worker its whole profile (`effective_tools`), so a declared
+    chain never dispatches empty: an unstamped (directly built or replayed) intent gets the
+    chain's allowed set, and a supplied list keeps only the tools inside that set. The profile
+    and the run registry narrow the result further. Without a stamped chain `tools` is
+    returned unchanged.
+    """
+    allowed = chain_allowed_tools(chain)
+    if allowed is None:
+        return tuple(tools)
+    kept = tuple(name for name in tools if name in allowed)
+    return kept or tuple(sorted(allowed))
+
+
+def chain_permission_tools(chain: str, tools: Sequence[str] = ()) -> tuple[str, ...]:
+    """The permission tools a declared chain's worker holds, sorted (empty for delayed_fire)."""
+    if chain_allowed_tools(chain) is None:
         return ()
-    held = set(tools) or (
-        chain_tools | CHAIN_OPTIONAL_TOOLS.get(chain, frozenset()) | {"http_request"}
-    )
+    held = set(chain_worker_tools(chain, tuple(tools)))
     return tuple(sorted(held & PERMISSION_REQUEST_TOOLS))
 
 
-def chain_permission_outside(decision: PlannerDecision, intent: IntentTask) -> str | None:
-    """Why a permission mapped to a declared-chain intent uses a tool that worker never holds.
+def chain_contract_issue(decision: PlannerDecision, intent: IntentTask) -> str | None:
+    """Why a declared-chain intent lists, or is granted, a tool outside its chain.
 
-    The same rule the planner parser applies to a stamped intent, so a decision built without
-    the parser (or replayed) is held to it too. None when every mapped grant is usable.
+    The planner parser stamps and checks the live path; this holds a decision built without the
+    parser (or replayed) to the same contract. A listed tool outside `chain_allowed_tools`
+    would be silently dropped at dispatch, and a grant mapped for it is unusable, so both are
+    rejected rather than trusted. None when the intent keeps to its chain.
     """
-    allowed = chain_permission_tools(intent.xss_chain, intent.tools)
-    if not allowed:
+    allowed = chain_allowed_tools(intent.xss_chain)
+    if allowed is None:
         return None
+    hint = (
+        " (a stored write is the http_send request xss_probe_plan returns; "
+        "xss_send_marker_post, xss_send_planned_post and xss_browser_probe_post are "
+        "reflected POST tools)"
+        if intent.xss_chain in STORED_CHAINS else ""
+    )
+    extra = sorted(set(intent.tools) - allowed)
+    if extra:
+        return (
+            f"intent tools {', '.join(extra)} are outside xss_chain {intent.xss_chain}; "
+            "the harness stamps a chain's tools, so list none" + hint
+        )
+    permitted = chain_permission_tools(intent.xss_chain, intent.tools)
     for index, request in enumerate(decision.permission_requests):
         tool = request.get("tool")
-        if intent.id in decision.permission_intents.get(index, ()) and tool not in allowed:
+        if intent.id in decision.permission_intents.get(index, ()) and tool not in permitted:
             return (
                 f"permission request {index} ({tool}) is outside the tools of xss_chain "
-                f"{intent.xss_chain}; that chain's permission tools are {', '.join(allowed)}"
-                + (
-                    " (a stored write is the http_send request xss_probe_plan returns; "
-                    "xss_send_marker_post and xss_send_planned_post are reflected POST tools)"
-                    if intent.xss_chain in STORED_CHAINS else ""
-                )
+                f"{intent.xss_chain}; that chain's permission tools are {', '.join(permitted)}"
+                + hint
             )
     return None
 
@@ -693,9 +737,9 @@ def xss_workflow_issue(
                 "target path with max_calls >= 2 (marker and probe)",
             )
     # Last, so a chain's more specific reason above wins: a grant mapped to a declared chain
-    # must use a tool that chain's worker holds (the planner parser's rule, BUG-32).
+    # and its intent tools must stay inside that chain (the planner parser's rule, BUG-32).
     for original in decision.intents:
-        outside = chain_permission_outside(decision, original)
+        outside = chain_contract_issue(decision, original)
         if outside is not None:
             return original.id, "xss_workflow_plan", outside
     return None
