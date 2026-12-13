@@ -113,6 +113,19 @@ def test_preview_cannot_commit_without_its_decision(tmp_path):
     assert archive.history("r") == []
 
 
+def test_correction_cannot_overwrite_disagreement_in_parent_bytes(published):
+    archive, ledger, original, raw, md = published
+    altered = md.replace(b"incomplete", b"achieved")
+    with archive.connect(write=True) as db:
+        db.execute("UPDATE public_reports SET markdown=?", (altered,))
+    with pytest.raises(ValueError, match="Markdown"):
+        ledger.correct("r", original["id"], reason="checked", assessment="complete")
+    with archive.connect() as db:
+        assert db.execute("SELECT current FROM runs").fetchone() == (original["id"],)
+        assert db.execute("SELECT head FROM archive").fetchone() == (0,)
+        assert db.execute("SELECT json,markdown FROM public_reports").fetchall() == [(raw, altered)]
+
+
 def test_detached_correction_uses_each_revisions_own_decision(published, tmp_path):
     archive, ledger, original, raw, md = published
     correction = ledger.correct("r", original["id"], reason="checked", assessment="complete")

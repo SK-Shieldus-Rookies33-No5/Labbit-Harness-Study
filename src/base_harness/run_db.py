@@ -1096,6 +1096,10 @@ def publish_correction(db, run, decision):
     _validate_json_assurance(doc, revision=n)
     _validate_run_policy(db, doc, n)
     revision = n + 1
+    if stored is not None:
+        # The writer has already advanced runs.current. Verify the old bytes
+        # against their embedded parent before replacing any verdict fields.
+        _check_publication(db, run, n, revision, doc, old_md)
     if revision > 9999:
         raise ValueError("report revision limit reached")
     now = datetime.now(UTC).isoformat()
@@ -1165,13 +1169,16 @@ def publish_correction(db, run, decision):
             "- 정정 사유: " + reason_text,
         ]
     )
+    markdown = _bounded(("\n".join(lines) + "\n").encode(), MAX_REPORT)
+    if stored is not None:
+        _check_publication(db, run, revision, revision, doc, markdown, publishing=True)
     db.execute(
         "INSERT INTO public_reports VALUES(?,?,?,?)",
         (
             revision,
             json.dumps(meta),
             _bounded(json.dumps(doc, ensure_ascii=False, indent=2).encode() + b"\n", MAX_REPORT),
-            _bounded(("\n".join(lines) + "\n").encode(), MAX_REPORT),
+            markdown,
         ),
     )
     db.execute("UPDATE archive SET head=?", (revision,))
