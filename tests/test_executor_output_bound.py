@@ -188,3 +188,70 @@ def test_every_normalised_output_keeps_its_bound_beside_the_result():
             and ast.unparse(node.elts[1]) == "output.public_bound"
             for node in ast.walk(tree)
         )
+
+
+@pytest.mark.parametrize("outcome", [ToolStatus.OK, ToolStatus.BLOCKED, ToolStatus.TIMEOUT])
+@pytest.mark.parametrize("fault", ["none", "callback", "iteration", "limit"])
+def test_postprocessing_preserves_dispatch_and_audit(outcome, fault, monkeypatch):
+    from base_harness.call_scope import (
+        HostPolicyEvent,
+        collect_host_policy_events,
+        report_host_policy_event,
+    )
+    from base_harness.types import PolicyDecision
+
+    allowed = outcome is not ToolStatus.BLOCKED
+    released = Event()
+    calls = []
+    audit = HostPolicyEvent("inner", 0)
+
+    class Guard:
+        def check(self, *_):
+            return PolicyDecision(allowed, "test", "private", "outer", approval_remaining=1)
+
+    def handler(*_):
+        calls.append("handler")
+        report_host_policy_event(audit)
+        if outcome is ToolStatus.TIMEOUT:
+            released.wait(5)
+        return "private data"
+
+    def broken_iterator():
+        yield "private"
+        fail()
+
+    def secrets():
+        calls.append("callback")
+        if fault == "callback":
+            fail()
+        return broken_iterator() if fault == "iteration" else ("private",)
+
+    if fault == "limit":
+        monkeypatch.setattr(ToolLimits, "public_output_chars", property(fail))
+    registry = ToolRegistry()
+    registry.register(ToolSpec("sample", "sample", {"type": "object"}, handler))
+    executor = DefaultToolExecutor(registry, Guard(), ToolLimits(timeout_s=0.2),
+                                   extra_secrets=secrets)
+    try:
+        with collect_host_policy_events([]) as events:
+            result = executor.execute(ToolCall("one", "sample", {}), ToolContext("worker", "one"))
+    finally:
+        released.set()
+    assert calls == (["handler", "callback"] if allowed else ["callback"])
+    assert events == ([audit] if allowed else [])
+    assert (result.call_id, result.name) == ("one", "sample")
+    assert (result.approval_ref, result.approval_remaining) == (
+        ("outer", 1) if allowed else ("", None)
+    )
+    assert result.duration_ms >= (150 if outcome is ToolStatus.TIMEOUT else 0)
+    if fault == "none":
+        assert result.status is outcome
+        assert result.content == {
+            ToolStatus.OK: "[masked] data",
+            ToolStatus.BLOCKED: "blocked by policy [test]: [masked]",
+            ToolStatus.TIMEOUT: "tool timed out after 0.2s",
+        }[outcome]
+    else:
+        assert result.status is (ToolStatus.ERROR if outcome is ToolStatus.OK else outcome)
+        assert result.content == "Tool output unavailable."
+        assert not result.internal_content

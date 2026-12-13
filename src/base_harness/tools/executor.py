@@ -175,6 +175,18 @@ class DefaultToolExecutor:
         except Exception as exc:
             result = ToolResult(call.id, call.name, ToolStatus.ERROR, _exception_text(exc))
             bound = None
+        try:
+            result = self._public_result(result, bound)
+        except Exception:
+            # Dispatch and audit delivery have finished. Neither the raw output nor
+            # exception text is safe to display if masking or output limiting failed.
+            result = replace(
+                result, status=ToolStatus.ERROR if result.ok else result.status,
+                content="Tool output unavailable.",
+            )
+        return replace(result, duration_ms=int((monotonic() - started) * 1000))
+
+    def _public_result(self, result: ToolResult, bound: PublicBound | None) -> ToolResult:
         if result.synthetic:
             bound = None
         elif bound is None and result.ok and result.dispatched_spec is not None:
@@ -185,9 +197,8 @@ class DefaultToolExecutor:
             content = mask_known_secrets(content, secrets)
             result = replace(result, content=content)
         if bound is None and isinstance(self.catalog, PrivateTextCatalog) and result.ok:
-            result = self.catalog.limit_output(result, self.limits.max_output_chars)
-            return replace(result, duration_ms=int((monotonic() - started) * 1000))
-        if call.name == "api_inventory" and result.ok and not result.synthetic:
+            return self.catalog.limit_output(result, self.limits.max_output_chars)
+        if result.name == "api_inventory" and result.ok and not result.synthetic:
             # Keep the complete handler document in process for worker aggregation.
             # The public result below is still capped for the model and audit log.
             if len(content) <= 2_000_000:
@@ -201,12 +212,7 @@ class DefaultToolExecutor:
         if truncated:
             dropped = len(content) - cap
             content = content[:cap] + f"\n[truncated: {dropped} chars dropped]"
-        return replace(
-            result,
-            content=content,
-            truncated=truncated,
-            duration_ms=int((monotonic() - started) * 1000),
-        )
+        return replace(result, content=content, truncated=truncated)
 
     def _execute(
         self, call: ToolCall, context: ToolContext

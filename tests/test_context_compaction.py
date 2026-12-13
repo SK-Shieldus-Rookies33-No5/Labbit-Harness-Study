@@ -994,3 +994,113 @@ def test_legacy_summary_dedupe_leaves_a_lineage_payload_untouched():
     _dedupe_summary_findings(legacy)
     assert legacy["findings"][0]["intent_id"] == "s1_0"
     assert "findings" not in legacy["prior_summaries"][0]
+
+
+@pytest.mark.parametrize("mode", ["proactive", "reactive"])
+def test_rollup_counts_large_arguments_even_when_checkpoint_increases_chars(mode):
+    history = (
+        Message("user", "task"),
+        Message("assistant", tool_calls=(ToolCall("a", "read", {"x": "x" * 32768}),)),
+        Message("tool", "ok", tool_call_id="a", name="read"),
+        *_call_turn("b", "read", "two"),
+        *_call_turn("c", "read", "three"),
+    )
+    original = deepcopy(history)
+    result = compact_messages(history, [], target_tokens=1000, mode=mode)
+    assert result.fits_budget and result.dropped_turns == 1
+    assert result.after_chars > result.before_chars
+    assert result.after_tokens_est < 1000 < result.before_tokens_est
+    assert result.messages[-4:] == history[-4:]
+    _assert_tool_pairs(result.messages)
+    assert history == original
+
+
+def test_multibyte_payload_can_shrink_despite_longer_compaction_guidance():
+    payload = {"findings": [{"check": "x", "verdict": "FAIL", "rationale": "한" * 500}]}
+    result = compact_planner_payload(payload, target_tokens=350)
+    assert result.fits_budget and result.after_tokens_est <= 350 < result.before_tokens_est
+    assert result.after_chars > result.before_chars
+    assert result.payload["findings"] == [{"check": "x", "verdict": "FAIL"}]
+
+
+def test_reactive_does_not_retry_smaller_text_with_larger_wire_bytes():
+    history = _history()
+    # Both byte counts round to 101 tokens.
+    model = SimpleNamespace(estimate_payload_bytes=lambda msgs, _: 301 if msgs == history else 302)
+    result = compact_messages(history, [], target_tokens=None, mode="reactive", model=model)
+    assert not result.plan_changed and result.messages == history
+
+
+@pytest.mark.parametrize("scope", ["worker", "planner"])
+def test_checkpoint_citations_require_approved_evidence_even_after_restore(scope):
+    from base_harness.run_notes import RECORD_RUN_NOTE_TOOL, RunNoteExecutor, RunNotesStore
+    from base_harness.types import ToolContext
+
+    notes = RunNoteExecutor(
+        None, RunNotesStore(origin_check=lambda _: True), round_index=1, producer_intent_id="i",
+        private=False, extra_secret_values=tuple,
+    )
+    note_turns = []
+    outcomes = []
+    for call_id, fact in (("note1", "Page two"), ("note2", "Page two"), ("note3", "")):
+        call = ToolCall(call_id, RECORD_RUN_NOTE_TOOL, {"topic": "auth_ui", "fact": fact})
+        result = notes.execute(call, ToolContext("worker", call_id))
+        assert result.synthetic
+        outcomes.append(json.loads(result.content))
+        note_turns.extend(
+            _call_turn(call_id, result.name, result.content, status=result.status.value)
+        )
+    assert outcomes[0]["recorded"] and outcomes[1]["reason"] == "duplicate"
+    assert not outcomes[2]["recorded"]
+    history = (
+        Message("user", "approved evidence: verified"),
+        *note_turns,
+        *_call_turn("verified", "read", "ok"),
+        *_call_turn("recent", "read", "ok"),
+        *_call_turn("last", "read", "ok"),
+    )
+    result = compact_messages(history, [], target_tokens=1, scope=scope)
+    _, header, rows = _checkpoint(result.messages)
+    assert [row["tools"][0]["call_id"] for row in rows] == [
+        "note1", "note2", "note3", "verified",
+    ]
+    old = history[0].content + "\n\n" + "\n".join([
+        CHECKPOINT + " Earlier tool turns 1-4. Every listed call_id remains valid evidence.",
+        *(json.dumps(row) for row in rows),
+        CHECKPOINT_END,
+    ])
+    restored = compact_messages([Message("user", old), *history[-4:]], [],
+                                target_tokens=1, scope=scope)
+    _, restored_header, restored_rows = _checkpoint(restored.messages)
+    assert restored_rows == rows and header == restored_header
+    assert "Every listed call_id" not in header
+    assert "approved evidence" in header
+
+
+@pytest.mark.parametrize("reports", [["b"], ["a", "b", "b"], ["b", "a"]])
+def test_ambiguous_findings_do_not_gain_owners_or_lose_embedded_rows(reports):
+    from base_harness.context_compaction import _dedupe_summary_findings
+
+    def row(text):
+        return {"check": "same", "rationale": "x" * 500 + text}
+
+    payload = {
+        "findings": [row("a"), row("b")],
+        "prior_summaries": [{"intent_id": f"i{i}", "findings": [row(text)]}
+                            for i, text in enumerate(reports)],
+    }
+    expected = deepcopy(payload)
+    _dedupe_summary_findings(payload)
+    assert payload["findings"] == expected["findings"]
+    assert [s["findings"] for s in payload["prior_summaries"]] == [[row(t)] for t in reports]
+
+
+@pytest.mark.parametrize("key", ["intent_id", "source_intent_id", "worker_run_id", "round_index"])
+def test_owner_conflict_preserves_embedded_row(key):
+    from base_harness.context_compaction import _dedupe_summary_findings
+
+    row = {"check": "same", key: 4 if key == "round_index" else "other"}
+    summary = {"intent_id": "i", "worker_run_id": "w", "round_index": 1, "findings": [dict(row)]}
+    payload = {"findings": [dict(row)], "prior_summaries": [summary]}
+    _dedupe_summary_findings(payload)
+    assert payload["findings"] == [row] and summary["findings"] == [row]

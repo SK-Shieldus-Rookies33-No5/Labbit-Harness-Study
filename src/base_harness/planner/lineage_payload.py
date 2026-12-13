@@ -192,7 +192,7 @@ _FINDINGS_FULL_ROUNDS = 2
 _FINDING_FOLD_KEYS: tuple[str, ...] = (
     "vulnerability_id", "id", "check", "verdict", "title", "target", "reason_code",
     "assurance_tier", "status", "intent_id", "source_intent_id", "worker_run_id", "call_ids",
-    "evidence_ids",
+    "evidence_ids", "evidence_omitted_count",
 )
 _FINDINGS_FOLDED_KEY = "findings_folded"
 _DECISIONS_FULL = 3
@@ -786,7 +786,7 @@ def _finding_owners(
     that row is then ambiguous and must never be folded or stamped. A row no summary claims has
     no owner."""
     # Lineage-only twin of `context_compaction._dedupe_summary_findings` (legacy-only, byte-frozen
-    # by I1): that pass stamps first-come by prose-free `_finding_key`; this one is whole-row.
+    # by I1): that pass requires unique prose-free keys; this one counts whole rows.
     findings = legacy_payload.get("findings")
     summaries = legacy_payload.get(_SPLICE_AT)
     if not isinstance(findings, list) or not isinstance(summaries, list):
@@ -926,7 +926,9 @@ def _fold_finding(
     finding: Mapping[str, Any], stamp: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """The row reduced to `_FINDING_FOLD_KEYS`, in that order: its own value of each key, else
-    `call_ids` from its evidence, else the owner ID from `stamp` (`_owner_stamp`)."""
+    `call_ids` from its evidence, else the owner ID from `stamp` (`_owner_stamp`).
+    Preserve reference order and multiplicity for both ordinary folds and minimal retries.
+    The downstream compactor applies the evidence limit and counts omissions once."""
     stamp = stamp or {}
     call_ids: list[str] = []
     evidence = finding.get("evidence")

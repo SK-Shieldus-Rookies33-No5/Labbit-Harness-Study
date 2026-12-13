@@ -26,7 +26,7 @@ The second part (`PiTranscriptState`, `PlannerPiTranscripts`) holds the planner 
     [system, (compaction summary)?, initial_user, assistant_1, user_2, assistant_2, ...]
 
 `initial_user` is the whole legacy payload of the first round. Each later user message holds the
-results since the previous decision: items of payload lists that were not sent before, other
+results since the previous decision: new items of append-only histories, other
 payload fields whose value changed, fields no longer present, and the current `round_index`,
 `remaining_budgets` (and `frontier_summary` / `requirement_progress` when the run has them).
 A round's user message and its decision are committed together once the engine has recorded
@@ -59,6 +59,7 @@ from base_harness.types import (
     Message,
     ModelResponse,
     PiCompactionConfig,
+    to_jsonable,
 )
 
 # Context window used when neither the settings nor the planner model name one.
@@ -679,10 +680,12 @@ def run_compaction(
 # Payload keys never repeated in a round results message: the decisions are the assistant
 # messages of the conversation, and the executed intents are in the summaries.
 _SKIPPED_KEYS = frozenset({"prior_decisions", "executed_intent_ids"})
+_APPEND_ONLY_KEYS = frozenset({"prior_summaries"})
 # Payload keys sent with every round results message (current values).
 _CURRENT_KEYS = ("round_index", "remaining_budgets", "frontier_summary", "requirement_progress")
 _UPDATE_PROMPT = "planner/pi_round_update.md"
 _STATE_VERSION = 1
+_POLICY_VERSION = 2  # Mutable lists are whole values. Old cumulative hashes cannot be reused.
 
 
 def _digest(value: Any) -> str:
@@ -1117,7 +1120,10 @@ class PiTranscriptState:
             TranscriptEntry("assistant", pending.assistant_content, round_index)
         )
         for key, hashes in draft.item_hashes.items():
+            self.value_hashes.pop(key, None)
             self.item_hashes.setdefault(key, set()).update(hashes)
+        for key in draft.value_hashes:
+            self.item_hashes.pop(key, None)
         self.value_hashes.update(draft.value_hashes)
         for key in draft.withdrawn:
             self.value_hashes.pop(key, None)
@@ -1164,9 +1170,11 @@ class PiTranscriptState:
         results: dict[str, Any] = {}
         first = self.empty
         for key, value in payload.items():
-            if key in _SKIPPED_KEYS or key in _CURRENT_KEYS:
+            if key in _SKIPPED_KEYS:
                 continue
-            if isinstance(value, list):
+            if key in _CURRENT_KEYS:
+                value_set[key] = _digest(value)
+            elif key in _APPEND_ONLY_KEYS and isinstance(value, list):
                 known = self.item_hashes.get(key, set())
                 added: list[str] = []
                 fresh = []
@@ -1178,7 +1186,7 @@ class PiTranscriptState:
                     fresh.append(item)
                 if added or key not in self.item_hashes:
                     item_add[key] = added
-                if fresh:
+                if fresh or key in self.value_hashes:
                     results[key] = fresh
             else:
                 digest = _digest(value)
@@ -1194,7 +1202,11 @@ class PiTranscriptState:
             if key not in payload:
                 withdrawn.append(key)
         update: dict[str, Any] = {
-            "how_to_read": load_prompt(_UPDATE_PROMPT),
+            "how_to_read": load_prompt(_UPDATE_PROMPT) + (
+                "\nThe list rule above applies only to prior_summaries. Replace every other"
+                " round_results field in full, including empty lists. Remove fields named"
+                " in withdrawn_fields."
+            ),
             "previous_round_index": self.last_decision_round(),
         }
         if self.host_notes:
@@ -1296,6 +1308,9 @@ class _RunSlot:
     state: PiTranscriptState = field(default_factory=PiTranscriptState)
     # A replaced or evicted slot must never reuse a still-running round's identity.
     epoch: object = field(default_factory=object)
+    history_sha256: str | None = None
+    restored: bool = False
+    engine_history_sha256: str | None = None
 
 
 class PiRound:
@@ -1357,7 +1372,15 @@ class PlannerPiTranscripts:
         """The run's state for a checkpoint, or None when the planner keeps none."""
         with self._lock:
             slot = self._runs.get(run_id)
-            return None if slot is None else slot.state.to_dict()
+            if slot is None:
+                return None
+            data = {
+                **slot.state.to_dict(), "run_id": run_id, "policy_version": _POLICY_VERSION,
+                "history_sha256": slot.history_sha256,
+            }
+            if slot.engine_history_sha256 is not None:
+                data["engine_history_sha256"] = slot.engine_history_sha256
+            return data
 
     def reset(self, run_id: str) -> None:
         """Forget an unrelated run before the first checkpoint or a restore attempt."""
@@ -1367,10 +1390,28 @@ class PlannerPiTranscripts:
     def restore(self, run_id: str, data: Mapping[str, Any]) -> None:
         """Replace the run's state with a checkpointed one (ValueError when invalid)."""
         state = PiTranscriptState.from_dict(data)
+        if "policy_version" not in data:
+            # Unbound legacy snapshots must start with a new full input.
+            self.reset(run_id)
+            return
+        if data.get("run_id") != run_id or data["policy_version"] != _POLICY_VERSION:
+            raise ValueError("pi transcript run or policy mismatch")
+        digests = [data.get("history_sha256")]
+        if "engine_history_sha256" in data:
+            digests.append(data["engine_history_sha256"])
+        for digest in digests:
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("invalid pi transcript history binding")
+        if data.get("first_kept_round_index") != state.first_kept_round_index:
+            raise ValueError("invalid pi transcript first round")
+        _validate_transcript(state)
         with self._lock:
             slot = self._slot(run_id)
             slot.state = state
             slot.epoch = object()
+            slot.history_sha256 = data["history_sha256"]
+            slot.engine_history_sha256 = data.get("engine_history_sha256")
+            slot.restored = True
 
     def state(self, run_id: str) -> PiTranscriptState | None:
         """The live state (tests and diagnostics)."""
@@ -1408,16 +1449,19 @@ class PlannerPiTranscripts:
         kept only when the request it produces is smaller than the request it replaces.
         `extra_messages` are the round's host briefs (sent after the messages, counted).
         A compaction that is skipped, fails or does not help is reported (`on_event`); the
-        round then continues uncompacted while the request fits the context window, and
+        round then continues uncompacted while the request passes both budget checks, and
         PiCompactionError is raised otherwise.
         """
         withholding = Withholding.of(withholding)
         with self._lock:
             slot = self._slot(run_id)
-            if not _belongs(slot.state, decisions):
+            if not _belongs(slot.state, decisions, slot):
                 # A new run under a reused run ID (or a conversation of another run): start
                 # again, so no earlier history is sent.
                 slot.state = PiTranscriptState()
+            slot.restored = False
+            slot.engine_history_sha256 = None
+            slot.history_sha256 = _history_digest(decisions)
             slot.epoch = object()
             epoch = slot.epoch
             state = slot.state
@@ -1435,7 +1479,8 @@ class PlannerPiTranscripts:
         request = [*projected, draft_message, *extra_messages]
         estimate = estimate_context_tokens(request, usage_tokens, usage_index)
         client_refuses = client_over is not None and client_over(request)
-        if not (should_compact(estimate.tokens, window, settings) or client_refuses):
+        refused = estimate.tokens > window or client_refuses
+        if not refused and not should_compact(estimate.tokens, window, settings):
             return PiRound(self, run_id, epoch, draft, [*projected, draft_message])
         event = {
             "round_index": round_index, "tokens_before": estimate.tokens,
@@ -1443,13 +1488,19 @@ class PlannerPiTranscripts:
             "client_preflight_over": client_refuses,
         }
 
-        def give_up(status: str, reason: str, error: PiCompactionError | None = None) -> None:
+        steps = 0
+
+        def give_up(status: str, error: PiCompactionError | None = None, **details: Any) -> PiRound:
             if on_event is not None:
-                on_event(status=status, reason=reason, compaction_count=compactions, **event)
-            if estimate.tokens > window:
+                if error is not None:
+                    details["error"] = str(error)[:300]
+                on_event(status=status, compaction_count=compactions, **event, **details)
+            if refused:
+                limit = "client input budget" if client_refuses else "context window"
                 raise error or PiCompactionError(
-                    f"{reason}: the planner context exceeds the context window"
+                    f"{details['reason']}: the planner context exceeds the {limit}"
                 )
+            return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
 
         fixed = (projected[0], draft_message, *extra_messages)
         preparation = prepare_compaction(
@@ -1458,13 +1509,10 @@ class PlannerPiTranscripts:
             fixed_tokens=sum(estimate_tokens(m) for m in fixed),
         )
         if preparation is None:
-            give_up(STATUS_SKIPPED, "nothing_to_compact")
-            return PiRound(self, run_id, epoch, draft, [*projected, draft_message])
+            return give_up(STATUS_SKIPPED, reason="nothing_to_compact")
         needed = summary_requests(preparation)
         if max_summary_requests is not None and needed > max_summary_requests:
-            give_up(STATUS_SKIPPED, "planner_step_budget")
-            return PiRound(self, run_id, epoch, draft, [*projected, draft_message])
-        steps = 0
+            return give_up(STATUS_SKIPPED, reason="planner_step_budget")
 
         def on_attempt(usage: Mapping[str, int]) -> None:
             nonlocal steps
@@ -1477,12 +1525,7 @@ class PlannerPiTranscripts:
         try:
             result = run_compaction(preparation, model, on_attempt=on_attempt)
         except PiCompactionError as exc:
-            if on_event is not None:
-                on_event(status=STATUS_FAILED, error=str(exc)[:300],
-                         compaction_count=compactions, **event)
-            if estimate.tokens > window:
-                raise
-            return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
+            return give_up(STATUS_FAILED, exc)
         # Check the actual projected text before changing the transcript. Fewer UTF-16
         # units need not mean fewer bytes on the wire, and the old context can have a
         # provider usage estimate that is lower than a full character recount.
@@ -1502,12 +1545,8 @@ class PlannerPiTranscripts:
         elif client_over is not None and client_over(candidate):
             failure = "the summary exceeds the client input budget"
         if failure is not None:
-            if on_event is not None:
-                on_event(status=STATUS_FAILED, error=failure, estimated_tokens_after=after_full,
-                         compaction_count=compactions, **event)
-            if estimate.tokens > window or client_refuses:
-                raise PiCompactionError(failure)
-            return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
+            return give_up(STATUS_FAILED, PiCompactionError(failure),
+                           estimated_tokens_after=after_full)
         with self._lock:
             current = self._current(run_id, epoch)
             if current is None:
@@ -1529,16 +1568,70 @@ class PlannerPiTranscripts:
         return PiRound(self, run_id, epoch, draft, [*projected, draft_message], steps)
 
 
-def _belongs(state: PiTranscriptState, decisions: Sequence[Any]) -> bool:
-    """Whether `state` can be this run's conversation: no decision recorded means a run that
-    has not decided anything (a conversation it holds is another run's), and every committed
-    decision must be a round the engine recorded."""
-    if not decisions:
+def _history_digest(decisions: Sequence[Any]) -> str:
+    """Match the engine checkpoint's canonical JSON of recorded decisions."""
+    text = json.dumps(to_jsonable(decisions), ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _validate_transcript(state: PiTranscriptState) -> None:
+    """Only the first kept turn can lack a user message, after a split cut."""
+    entries = state.entries
+    if state.summary is None:
+        if state.compaction_count or state.compacted_message_count:
+            raise ValueError("missing pi transcript summary")
+    elif not entries or not state.summary.strip() or not (
+        0 < state.compaction_count <= state.compacted_message_count
+    ):
+        raise ValueError("disconnected pi transcript summary")
+    previous = 0
+    for i, entry in enumerate(entries):
+        assistant = (i + state.compacted_message_count) % 2 == 1
+        if assistant:
+            if entry.role != "assistant" or (i and entry.round_index != previous):
+                raise ValueError("unpaired pi transcript decision")
+        elif entry.role != "user" or entry.round_index <= previous:
+            raise ValueError("invalid pi transcript round order")
+        previous = entry.round_index
+    if entries and entries[-1].role != "assistant":
+        raise ValueError("unfinished pi transcript turn")
+    if state.pending and state.pending.draft.round_index <= previous:
+        raise ValueError("duplicate pi transcript pending round")
+
+
+def _belongs(
+    state: PiTranscriptState, decisions: Sequence[Any], slot: _RunSlot | None = None,
+) -> bool:
+    """Verify the committed prefix before settling the one possible new decision."""
+    if slot is None or slot.history_sha256 is None:
         return state.empty and state.pending is None
-    recorded = {getattr(d, "round_index", None) for d in decisions}
-    return all(
-        entry.round_index in recorded for entry in state.entries if entry.role == "assistant"
-    )
+    rounds = [d.round_index for d in decisions]
+    if any(a >= b for a, b in zip(rounds, rounds[1:], strict=False)):
+        return False
+    pending = state.pending
+    recorded = pending is not None and bool(rounds) and rounds[-1] == pending.draft.round_index
+    prefix = decisions[:-1] if recorded else decisions
+    if slot.history_sha256 != _history_digest(prefix):
+        return False
+    if len(state.entries) + state.compacted_message_count > 2 * len(prefix):
+        return False
+    kept = [e.round_index for e in state.entries if e.role == "assistant"]
+    if kept and kept != [d.round_index for d in prefix[-len(kept):]]:
+        return False
+    if slot.engine_history_sha256 is not None:
+        return slot.engine_history_sha256 == _history_digest(decisions)
+    if slot.restored and recorded and pending is not None:
+        # A direct planner export (outside the engine checkpoint) has no proof of
+        # an adjusted pending decision. Only an unchanged reply can be reattached.
+        decision = decisions[-1]
+        reply = _parsed_json(pending.assistant_content)
+        return (
+            isinstance(reply, dict) and reply.get("summary") == decision.summary
+            and pending.model_action == decision.action.value
+            and pending.model_intent_ids == tuple(item.id for item in decision.intents)
+        )
+    return True
 
 
 __all__ = [

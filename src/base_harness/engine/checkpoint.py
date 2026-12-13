@@ -511,7 +511,13 @@ class RoundCheckpoint:
         if self._pi_export is not None:
             data = self._pi_export()
             if data is not None:
-                participants[PI_TRANSCRIPT] = export_pi_transcript(data)
+                # The planner has not yet observed the engine's adjustments to its pending
+                # decision. Bind the transcript to the same history as the accumulator.
+                participants[PI_TRANSCRIPT] = export_pi_transcript({
+                    **data, "engine_history_sha256": sha256_hex(canonical(
+                        to_jsonable(self._acc.decisions)
+                    )),
+                })
         if self._notes_export is not None:
             participants[RUN_NOTES] = export_run_notes(self._notes_export())
         return participants
