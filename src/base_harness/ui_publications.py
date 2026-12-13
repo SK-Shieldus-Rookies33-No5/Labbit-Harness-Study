@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -12,10 +11,11 @@ from typing import Any
 
 from base_harness.errors import RevisionReadError
 from base_harness.redaction import sanitize_output, sanitize_output_text
+from base_harness.report.approval_revision_read import _metadata as _approval_metadata
 from base_harness.report.approval_revision_read import read_verified_approval_revision
 from base_harness.report.publication_markdown import validate_v2_publication_markdown
 from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION
-from base_harness.report.revision_view import verified_archive_report
+from base_harness.report.revision_view import _verified_revision_meta, verified_archive_report
 from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_EVENT, MAX_REPORT, RunDB
 from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.types import EngineStopReason, ObjectiveOutcome, RunLifecycleStatus
@@ -41,17 +41,25 @@ def list_report_revisions(
     try:
         with archive_errors(rec), archive.revision_snapshot(
             run_id, consider_legacy=False
-        ) as (db, _ruleset, head):
+        ) as (db, ruleset, head):
             if head is None:
                 return {"run_id": run_id, "published": False, "revisions": []}
+            # revision_snapshot already checks that the highest registration equals head.
+            # Share the detail readers' metadata checks without verifying report bodies.
+            read_meta = (
+                _approval_metadata if ruleset == APPROVAL_WORKFLOW_VERSION
+                else _verified_revision_meta
+            )
             rows = db.execute(
-                "SELECT revision, meta FROM main.public_reports ORDER BY revision DESC"
-            ).fetchall()
+                "SELECT revision, CAST(meta AS BLOB) FROM main.public_reports "
+                "ORDER BY revision DESC"
+            )
             revisions: list[dict[str, Any]] = []
             for rev_num, raw_meta in rows:
-                meta = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
-                if meta.get("run_id") != run_id or meta.get("revision") != rev_num:
-                    raise RevisionReadError(409, "revision_identity_mismatch")
+                if (type(rev_num) is not int or not 0 <= rev_num <= head
+                        or raw_meta is None or len(raw_meta) > MAX_EVENT):
+                    raise RevisionReadError(422, "revision_unreadable")
+                meta = read_meta(raw_meta, run_id, rev_num)
                 revisions.append(
                     sanitize_output(
                         {
@@ -137,7 +145,7 @@ def get_published_report(
     archive_errors: Callable[[dict[str, Any]], AbstractContextManager],
     verify_settlement: Callable,
 ) -> tuple[bytes, str, str]:
-    if not 0 <= revision <= 9999 or fmt not in ("json", "markdown"):
+    if type(revision) is not int or not 0 <= revision <= 9999 or fmt not in ("json", "markdown"):
         raise UiJobApiError(
             HTTPStatus.BAD_REQUEST, "invalid_query_param", "invalid revision/format"
         )
@@ -172,6 +180,8 @@ def get_published_report(
                     (revision,),
                 ).fetchone()
                 if row is None:
+                    if revision == head:
+                        raise RevisionReadError(422, "revision_unreadable")
                     raise RevisionReadError(404, "revision_not_found")
                 raw_meta, json_blob, md_blob = row
                 if not isinstance(json_blob, bytes) or (
