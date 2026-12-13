@@ -9,8 +9,9 @@ from __future__ import annotations
 import inspect
 import re
 import ssl
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from base_harness.intent_context import (
@@ -20,6 +21,7 @@ from base_harness.intent_context import (
     LineageRejection,
     LineageRoundInput,
 )
+from base_harness.requirements import Requirement
 from base_harness.retry_requests import RetryLedger
 from base_harness.types import (
     EngineRunResult,
@@ -462,6 +464,11 @@ class PayloadBuilder(Protocol):
     `final_review_sweep` (ENH-02) is the engine's `retry_requests.sweep_marker` of a sweep
     round. It is passed to `decide_payload` only in such a round; the builder then adds
     `lineage_unresolved.final_review_sweep`.
+
+    `requirement_tracker` (Iter49) is passed only for a run that declares requirements; an
+    active tracker adds the static `requirements` catalog to the prefix and the dynamic
+    `requirement_progress` to the end of the payload. A builder called without it (or with an
+    inactive tracker) returns the earlier shape.
     """
 
     def decide_payload(
@@ -470,6 +477,7 @@ class PayloadBuilder(Protocol):
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
         retry_requests: RetryLedger | None = None,
         final_review_sweep: Mapping[str, Any] | None = None,
+        requirement_tracker: RequirementTracker | None = None,
     ) -> dict[str, Any]: ...
 
     def finalize_payload(
@@ -477,6 +485,7 @@ class PayloadBuilder(Protocol):
         handoff: LineageHandoff, *, expected_run_id: str, round_index: int,
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
         retry_requests: RetryLedger | None = None,
+        requirement_tracker: RequirementTracker | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -516,6 +525,80 @@ class LineageOps(Protocol):
         self, decision: PlannerDecision, admission: Any, *, context_mode: str,
         expected_run_id: str, round_index: int,
     ) -> tuple[PlannerDecision, tuple[LineageRejection, ...]]: ...
+
+
+@runtime_checkable
+class LedgerProjector(Protocol):
+    """Seam for the planner view of the intent ledger (Iter49 Track A).
+
+    `project` returns the bounded planner view of a complete `payload` for `current_round`;
+    `pinned_ids` keep their detail, `minimal` folds every card, and `threshold_bytes` /
+    `system_bytes` bound the projected size. `recall` restores into `projected_payload` the
+    detail of `full_payload` the planner asked for in `round_index`, within `budget_bytes`.
+    Neither mutates its arguments.
+    """
+
+    def project(
+        self, payload: Mapping[str, Any], *, current_round: int,
+        pinned_ids: Iterable[str] = (), minimal: bool = False,
+        threshold_bytes: int | None = None, system_bytes: int = 0,
+    ) -> dict[str, Any]: ...
+
+    def recall(
+        self, projected_payload: Mapping[str, Any], full_payload: Mapping[str, Any],
+        round_index: int, *, budget_bytes: int | None = None, system_bytes: int = 0,
+    ) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class RequirementTracker(Protocol):
+    """Seam for the run requirement catalog `U1..Un` (Iter49 Track B, `base_harness.requirements`).
+
+    `NoopRequirementTracker` (no requirements: inactive, validates nothing, adds no payload
+    keys) and `CatalogRequirementTracker` implement it. State derives only from recorded
+    decision closures; `restore_from_decisions` rebuilds it from persisted decisions.
+    """
+
+    @property
+    def active(self) -> bool: ...
+
+    def register_requirements(self, requirements: Sequence[str]) -> tuple[Requirement, ...]: ...
+
+    def catalog(self) -> tuple[Requirement, ...]: ...
+
+    def state(self) -> tuple[dict[str, Any], ...]: ...
+
+    def validate_decision(
+        self, decision: PlannerDecision, *,
+        completed_intent_ids: Mapping[str, tuple[str, ...]],
+        blocked_intent_ids: Mapping[str, tuple[str, ...]] = ...,
+        check_intents: bool = True,
+    ) -> list[str]: ...
+
+    def closure_errors(
+        self, decision: PlannerDecision, *,
+        completed_intent_ids: Mapping[str, tuple[str, ...]],
+        blocked_intent_ids: Mapping[str, tuple[str, ...]] = ...,
+    ) -> list[str]: ...
+
+    def apply_decision(self, decision: PlannerDecision) -> None: ...
+
+    def restore_from_decisions(self, decisions: Sequence[PlannerDecision]) -> None: ...
+
+    def static_payload_view(self) -> list[dict[str, str]]: ...
+
+    def progress_payload_view(self) -> dict[str, dict[str, Any]]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class LineageBundle:
+    """The lineage seams one run is assembled with: bookkeeping, payload building, and the
+    optional ledger projector (Track A) and requirement tracker (Track B)."""
+
+    ops: LineageOps
+    payload_builder: PayloadBuilder
+    projector: LedgerProjector | None = None
+    requirements: RequirementTracker | None = None
 
 
 @runtime_checkable

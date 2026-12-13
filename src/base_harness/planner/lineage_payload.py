@@ -21,7 +21,7 @@ import copy
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from base_harness.intent_context import (
     BLOCKER_CLASSES,
@@ -49,6 +49,9 @@ from base_harness.intent_context import (
 )
 from base_harness.retry_requests import RetryLedger, retry_projection, sweep_marker
 from base_harness.types import CONTEXT_MODE_INTENT_LINEAGE, CONTEXT_MODE_LEGACY
+
+if TYPE_CHECKING:  # protocols imports nothing from here; annotation only.
+    from base_harness.protocols import RequirementTracker
 
 __all__ = [
     "INTENT_LINEAGE_GUIDANCE_PROMPT",
@@ -1021,6 +1024,64 @@ def _fold_prior_decisions(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+REQUIREMENTS_KEY = "requirements"
+REQUIREMENT_PROGRESS_KEY = "requirement_progress"
+
+
+def _visible_progress(
+    progress: Mapping[str, Mapping[str, Any]], round_input: LineageRoundInput,
+) -> dict[str, dict[str, Any]]:
+    """`requirement_progress` without a closure report ID the current exclusion state excludes
+    or whose record is a tombstone (the `_scrub_prior_decisions` rule), and without any closure
+    field but `reports` (a closure reason is unscreened planner text)."""
+    exclusion = round_input.exclusion
+    tombstoned = frozenset(
+        record.intent_id for record in round_input.snapshot.records if record.redacted
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for rid, row in progress.items():
+        closure = row.get("closure")
+        out[rid] = {
+            "status": row.get("status"),
+            "closure": None if not isinstance(closure, Mapping) else {
+                "reports": [
+                    item for item in closure.get("reports", ())
+                    if type(item) is str and item not in tombstoned
+                    and not exclusion.excluded_identifier(item)
+                ],
+            },
+        }
+    return out
+
+
+def _with_requirements(
+    payload: dict[str, Any], tracker: RequirementTracker | None,
+    round_input: LineageRoundInput,
+) -> dict[str, Any]:
+    """Iter49: place an active tracker's views; return `payload` itself otherwise.
+
+    The static `requirements` catalog goes immediately before the first hoisted guidance key
+    (or `intent_lineage_guidance`), inside the run-invariant prefix; the per-round
+    `requirement_progress` goes last, after every volatile key, so it never breaks the shared
+    prefix. A payload that already holds either key is refused."""
+    if tracker is None or not tracker.active:
+        return payload
+    if REQUIREMENTS_KEY in payload or REQUIREMENT_PROGRESS_KEY in payload:
+        raise LineageContractError("the legacy payload already holds requirement keys")
+    anchor = next(
+        key for key in (*_HOISTED_GUIDANCE_KEYS, LINEAGE_SEGMENT_KEYS[0]) if key in payload
+    )
+    out: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key == anchor:
+            out[REQUIREMENTS_KEY] = tracker.static_payload_view()
+        out[key] = value
+    out[REQUIREMENT_PROGRESS_KEY] = _visible_progress(
+        tracker.progress_payload_view(), round_input,
+    )
+    return out
+
+
 class LineagePayloadBuilder:
     """The production `PayloadBuilder` (`protocols.PayloadBuilder`, slice B).
 
@@ -1048,6 +1109,7 @@ class LineagePayloadBuilder:
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
         retry_requests: RetryLedger | None = None,
         final_review_sweep: Mapping[str, Any] | None = None,
+        requirement_tracker: RequirementTracker | None = None,
     ) -> dict[str, Any]:
         verified = require_round_input(
             round_input, handoff, expected_run_id=expected_run_id, round_index=round_index,
@@ -1060,9 +1122,11 @@ class LineagePayloadBuilder:
         if not decide:
             # The one-shot finalize synthesis gains nothing from a stable prefix and reads the
             # full findings; only the guidance hoist of the splice applies to it.
-            return payload
+            return _with_requirements(payload, requirement_tracker, verified)
         payload = _fold_prior_decisions(payload)
-        return _fold_findings(payload, legacy_payload, verified)
+        return _with_requirements(
+            _fold_findings(payload, legacy_payload, verified), requirement_tracker, verified,
+        )
 
     def decide_payload(
         self, legacy_payload: Mapping[str, Any], round_input: LineageRoundInput,
@@ -1070,12 +1134,13 @@ class LineagePayloadBuilder:
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
         retry_requests: RetryLedger | None = None,
         final_review_sweep: Mapping[str, Any] | None = None,
+        requirement_tracker: RequirementTracker | None = None,
     ) -> dict[str, Any]:
         return self._build(
             legacy_payload, round_input, handoff, decide=True, expected_run_id=expected_run_id,
             round_index=round_index, expected_policy_id=expected_policy_id,
             open_required_work=open_required_work, retry_requests=retry_requests,
-            final_review_sweep=final_review_sweep,
+            final_review_sweep=final_review_sweep, requirement_tracker=requirement_tracker,
         )
 
     def finalize_payload(
@@ -1083,9 +1148,11 @@ class LineagePayloadBuilder:
         handoff: LineageHandoff, *, expected_run_id: str, round_index: int,
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
         retry_requests: RetryLedger | None = None,
+        requirement_tracker: RequirementTracker | None = None,
     ) -> dict[str, Any]:
         return self._build(
             legacy_payload, round_input, handoff, decide=False, expected_run_id=expected_run_id,
             round_index=round_index, expected_policy_id=expected_policy_id,
             open_required_work=open_required_work, retry_requests=retry_requests,
+            requirement_tracker=requirement_tracker,
         )

@@ -108,13 +108,13 @@ FIELD_TABLE: dict[str, tuple[str, str]] = {
     "PlannerDecision": (
         "round_index action planner_steps planner_tool_calls",
         "summary intents stop_reason permission_requests permission_intents "
-        "proposed_outcome",
+        "proposed_outcome requirement_closures",
     ),
     "IntentTask": (
         "max_steps max_tool_calls",
         "id intent task instructions tools target rationale candidate_id profile_id "
         "inputs depends_on bola_candidate_id discovery_ids xss_chain prior_intent_refs "
-        "retry_of",
+        "retry_of requirement_ids",
     ),
     "IntentExecutionSummary": (
         "round_index stop_reason steps tool_calls progressed tool_error_count "
@@ -296,6 +296,13 @@ FIELD_TABLE: dict[str, tuple[str, str]] = {
 _TABLE: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     name: (tuple(k.split()), tuple(a.split())) for name, (k, a) in FIELD_TABLE.items()
 }
+# Additive fields stored only when they differ from their default (Iter49 requirements). A body
+# without one decodes to the default, so stores written before the field existed still decode
+# and a run that never sets it stores the same bytes as before.
+OMITTED_AT_DEFAULT: dict[str, frozenset[str]] = {
+    "PlannerDecision": frozenset({"requirement_closures"}),
+    "IntentTask": frozenset({"requirement_ids"}),
+}
 _DATACLASSES: dict[str, type] = {name: getattr(_types, name) for name in FIELD_TABLE}
 _ENUMS: dict[str, type[enum.Enum]] = {
     cls.__name__: cls
@@ -352,8 +359,16 @@ def encode(value: Any, data_class: str, strings: list[str]) -> Any:
         k_fields, a_fields = _TABLE[name]
         if {f.name for f in dataclasses.fields(value)} != {*k_fields, *a_fields}:
             raise ContractViolation(f"field without a row: {name}")
-        body = {f: encode(getattr(value, f), "K", strings) for f in k_fields}
-        body.update({f: encode(getattr(value, f), "A", strings) for f in a_fields})
+        omitted = OMITTED_AT_DEFAULT.get(name, frozenset())
+        defaults = {f.name: f.default for f in dataclasses.fields(value)} if omitted else {}
+        body = {
+            f: encode(getattr(value, f), "K", strings) for f in k_fields
+            if not (f in omitted and getattr(value, f) == defaults[f])
+        }
+        body.update({
+            f: encode(getattr(value, f), "A", strings) for f in a_fields
+            if not (f in omitted and getattr(value, f) == defaults[f])
+        })
         return {"c": [name, body]}
     if isinstance(value, tuple):
         return {"t": [encode(v, data_class, strings) for v in value]}
@@ -396,7 +411,9 @@ def decode(node: Any) -> Any:
             name, fields = body
             cls = _DATACLASSES[name]
             k_fields, a_fields = _TABLE[name]
-            if set(fields) != {*k_fields, *a_fields}:
+            expected = {*k_fields, *a_fields}
+            if not (expected - OMITTED_AT_DEFAULT.get(name, frozenset())
+                    <= set(fields) <= expected):
                 raise CheckpointCorrupt(f"fields of {name}")
             values = {key: decode(value) for key, value in fields.items()}
             init = {f.name for f in dataclasses.fields(cls) if f.init}

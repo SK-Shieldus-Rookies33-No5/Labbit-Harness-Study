@@ -256,6 +256,9 @@ class ExperimentConfig:
     worker_profiles_declared: tuple[str, ...] | None = dataclasses.field(
         default=None, kw_only=True
     )
+    # `$.requirements`: run requirements issued as U1..Un (base_harness.requirements); empty
+    # (absent from the JSON) keeps every payload and serialization unchanged.
+    requirements: tuple[str, ...] = dataclasses.field(default=(), kw_only=True)
 
     @property
     def scan_profiles(self) -> tuple[str, ...] | None:
@@ -402,6 +405,7 @@ class ExperimentConfig:
                 {"planner_guidance": list(self.planner_guidance)}
                 if self.planner_guidance else {}
             ),
+            **({"requirements": list(self.requirements)} if self.requirements else {}),
             "target": target,
             "budgets": c,
             "loop": lp,

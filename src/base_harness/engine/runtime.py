@@ -133,6 +133,7 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.redaction import mask_known_secrets, sanitize_output_text
+from base_harness.requirements import RequirementError, report_links, requirement_tracker
 from base_harness.retry_requests import (
     SWEEP_END_COMPLETED,
     SWEEP_END_REFUSED,
@@ -1197,6 +1198,9 @@ class ExplorationEngine:
                 break
 
             decision = replace(decision, round_index=round_index)
+            if objective_spec.requirements:
+                # Iter49: whatever planner produced it, an intent links only to catalog IDs.
+                decision = _known_requirement_links(objective_spec, decision)
             acc.round_index = round_index
             admission: RoundAdmission | None = None
             decision_intent_ids = [item.id for item in decision.intents]
@@ -1260,6 +1264,21 @@ class ExplorationEngine:
                 state.final_reason = EngineStopReason.PLANNER_ERROR
                 state.final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
                 notify_state()
+
+            closure_errors = _requirement_closure_errors(objective_spec, acc, decision)
+            if closure_errors:
+                # Iter49 review: closures are checked before any branch records the decision
+                # (cancel, BOLA replan, sweep, continue), so no unchecked closure is ever
+                # recorded. A COMPLETE that cites invalid closures fails closed; any other
+                # action proceeds without its closures.
+                if decision.action is PlannerAction.COMPLETE:
+                    state.final_status = RunLifecycleStatus.FAILED
+                    state.final_reason = EngineStopReason.PLANNER_ERROR
+                    state.final_error = (
+                        "planner completion refused: " + "; ".join(closure_errors)
+                    )
+                    break
+                decision = replace(decision, requirement_closures=())
 
             if token.is_cancelled():
                 acc.record_decision(replace(decision, intents=()))
@@ -1387,6 +1406,18 @@ class ExplorationEngine:
                         )
                         notify_state()
                         continue
+                requirement_errors = _requirement_gate_errors(objective_spec, acc, decision)
+                if requirement_errors:
+                    # Iter49 backstop: whatever planner produced it, a COMPLETE with an open or
+                    # invalidly closed run requirement never completes the run. It is not
+                    # recorded, so the closure history stays replayable.
+                    end_sweep(SWEEP_END_STOPPED, round_index)
+                    state.final_status = RunLifecycleStatus.FAILED
+                    state.final_reason = EngineStopReason.PLANNER_ERROR
+                    state.final_error = (
+                        "planner completion refused: " + "; ".join(requirement_errors)
+                    )
+                    break
                 acc.record_decision(decision)
                 end_sweep(SWEEP_END_COMPLETED, round_index)
                 state.final_status = RunLifecycleStatus.COMPLETED
@@ -3691,6 +3722,69 @@ def _selected_bola_assessment_active(
         (selected is not None and "bola_idor" in decode_scan_profiles(selected))
         or "bola" in declared_planner_guidance(spec.metadata)
         or bola_assessment_active(state)
+    )
+
+
+def _requirement_check(
+    spec: ObjectiveSpec, acc: Any, decision: PlannerDecision,
+) -> tuple[Any, dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]] | None:
+    """The tracker restored from the recorded decisions and the report links `decision` is
+    checked against, or None when the recorded history does not replay.
+
+    Blocked work is read for the latest worker round, the one before `decision`'s round (the
+    planner's `state.round_index`), not the round being decided."""
+    tracker = requirement_tracker(spec.requirements)
+    try:
+        tracker.restore_from_decisions(acc.decisions)
+    except RequirementError:
+        return None
+    completed, blocked = report_links(
+        acc.decisions, acc.summaries, acc.incomplete_work, decision.round_index - 1,
+    )
+    return tracker, completed, blocked
+
+
+def _known_requirement_links(spec: ObjectiveSpec, decision: PlannerDecision) -> PlannerDecision:
+    """`decision` with each intent's `requirement_ids` cut to catalog IDs, each once."""
+    known = {f"U{index}" for index in range(1, len(spec.requirements) + 1)}
+    intents = tuple(
+        replace(item, requirement_ids=tuple(
+            dict.fromkeys(rid for rid in item.requirement_ids if rid in known)
+        ))
+        for item in decision.intents
+    )
+    return decision if intents == decision.intents else replace(decision, intents=intents)
+
+
+def _requirement_closure_errors(
+    spec: ObjectiveSpec, acc: Any, decision: PlannerDecision,
+) -> list[str]:
+    """Iter49 engine screen: the errors of `decision.requirement_closures` against the
+    recorded state (empty without requirements or without closures)."""
+    if not spec.requirements or not decision.requirement_closures:
+        return []
+    checked = _requirement_check(spec, acc, decision)
+    if checked is None:
+        return ["the recorded requirement closures do not replay"]
+    tracker, completed, blocked = checked
+    return tracker.closure_errors(
+        decision, completed_intent_ids=completed, blocked_intent_ids=blocked,
+    )
+
+
+def _requirement_gate_errors(spec: ObjectiveSpec, acc: Any, decision: PlannerDecision) -> list[str]:
+    """Iter49 engine backstop for run requirements: the closures of a terminal `decision` and,
+    for COMPLETE, that no `U<n>` stays open. Independent of the planner that produced it; intent
+    links are the planner's contract and are not checked here. Empty without requirements."""
+    if not spec.requirements:
+        return []
+    checked = _requirement_check(spec, acc, decision)
+    if checked is None:
+        return ["the recorded requirement closures do not replay"]
+    tracker, completed, blocked = checked
+    return tracker.validate_decision(
+        decision, completed_intent_ids=completed, blocked_intent_ids=blocked,
+        check_intents=False,
     )
 
 
