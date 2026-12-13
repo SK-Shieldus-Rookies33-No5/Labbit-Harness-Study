@@ -2971,6 +2971,41 @@ def _validated(doc: dict) -> None:
     _validate_json_verdict(doc, DECISION, ObjectiveOutcome.ACHIEVED)
 
 
+@pytest.mark.parametrize("owner_key", [None, "worker_run_id", "worker_id"])
+def test_published_confirmation_counts_both_transaction_owners(owner_key) -> None:
+    doc = json.loads(render_report_json(_engine_result()))
+    snap = doc["evidence_snapshots"][0]
+    tx = snap["masked_transaction"]
+    assert snap["run_id"] != snap["worker_run_id"]
+    if owner_key:
+        tx.update(run_id=snap["run_id"], intent_id=snap["intent_id"])
+        tx[owner_key] = snap["worker_run_id"]
+    assert doc["summary"]["verifier_confirmed_findings"] == 2
+    bind_public_assurance(doc)
+    validate_public_assurance(doc)
+
+    # An explicit contradictory owner cannot fall back to the legacy run field.
+    tx[owner_key or "worker_run_id"] = "another-worker"
+    with pytest.raises(ValueError, match="tier summary"):
+        bind_public_assurance(doc)
+    doc["summary"]["verifier_confirmed_findings"] = 1
+    bind_public_assurance(doc)
+
+
+@pytest.mark.parametrize("changes", [
+    {"run_id": "foreign"}, {"intent_id": "foreign"}, {"worker_id": "foreign"},
+    {"transaction_id": "foreign"}, {"response": {}},
+])
+def test_published_confirmation_rejects_inconsistent_explicit_owner(changes) -> None:
+    doc = json.loads(render_report_json(_engine_result()))
+    snap = doc["evidence_snapshots"][0]
+    tx = snap["masked_transaction"]
+    tx.update(run_id=snap["run_id"], intent_id=snap["intent_id"], worker_run_id=WORKER)
+    tx.update(changes)
+    with pytest.raises(ValueError, match="tier summary"):
+        bind_public_assurance(doc)
+
+
 def test_publication_binds_assessments_and_policy_and_rejects_impossible_pairs() -> None:
     doc = json.loads(render_report_json(_engine_result()))
     for key in ("completed", "objective_outcome", "exit_code", "settlement"):

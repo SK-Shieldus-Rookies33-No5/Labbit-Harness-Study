@@ -1457,6 +1457,25 @@ def _finding_key(raw: Any) -> tuple[str, str, str, str]:
     )
 
 
+def _matches_snapshot_owner(tx: Mapping[str, Any], snap: Mapping[str, Any]) -> bool:
+    """A legacy inner run identifies the worker. Explicit owners bind the whole tuple."""
+    worker = snap.get("worker_run_id")
+    if not isinstance(worker, str) or not worker:
+        return False
+    if "worker_run_id" not in tx and "worker_id" not in tx:
+        return tx.get("run_id", worker) == worker and (
+            "intent_id" not in tx or tx["intent_id"] == snap.get("intent_id")
+        )
+    return (
+        bool(snap.get("run_id"))
+        and bool(snap.get("intent_id"))
+        and tx.get("run_id") == snap["run_id"]
+        and tx.get("intent_id") == snap["intent_id"]
+        and tx.get("worker_run_id", worker) == worker
+        and tx.get("worker_id", worker) == worker
+    )
+
+
 def _linked_http_row(doc: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
     """Whether a plain finding row has linked stored HTTP evidence in its own document.
 
@@ -1483,18 +1502,10 @@ def _linked_http_row(doc: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
             and snap.get("call_id") in cited
             and isinstance(tx, Mapping)
             and tx.get("transaction_id", transaction) == transaction
-            and (
-                tx.get("run_id", worker) == worker
-                or (
-                    tx.get("run_id") == snap.get("run_id")
-                    and tx.get("worker_run_id") == worker
-                    and tx.get("intent_id") == snap.get("intent_id")
-                )
-            )
+            and _matches_snapshot_owner(tx, snap)
             and sum(1 for s in snapshots if s.get("snapshot_id") == snap.get("snapshot_id")) == 1
             and isinstance(tx.get("response"), Mapping)
             and bool(tx["response"])
-            and tx.get("run_id", worker) == worker
         ):
             return True
     return False
