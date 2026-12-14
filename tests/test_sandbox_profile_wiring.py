@@ -670,3 +670,47 @@ def test_sandbox_input_with_a_run_secret_is_withheld(live) -> None:
     )
     with pytest.raises(code_sandbox_tool.InputRefRejected, match="run secret"):
         provide("tx", ToolContext("worker-a", "c"))
+
+
+def test_proxy_allow_sandbox_in_scope_post_enforces_domain_and_method(tmp_path):
+    from base_harness.traffic.proxy import HttpForwardProxy, ProxyConfig
+    from base_harness.traffic.store import TrafficStore
+
+    store = TrafficStore(tmp_path / "traffic.sqlite3")
+    try:
+        # Default config denies sandbox POST without PolicyGuard approval.
+        strict = HttpForwardProxy(
+            store=store, config=ProxyConfig(), allowed_hosts=("bank.example",), guard=None,
+        )
+        assert strict._state.check_target_allowed(
+            "POST", "https://bank.example/api/inquiries", "bank.example", 443,
+            session_label="sandbox",
+        ) is not None
+
+        # Opt-in config allows in-scope sandbox POST only, still blocking out-of-scope & DELETE.
+        enabled = HttpForwardProxy(
+            store=store,
+            config=ProxyConfig(allow_sandbox_in_scope_post=True),
+            allowed_hosts=("bank.example",),
+            guard=None,
+        )
+        assert enabled._state.check_target_allowed(
+            "POST", "https://bank.example/api/inquiries", "bank.example", 443,
+            session_label="sandbox",
+        ) is None
+        assert "outside proxy allowed_hosts" in (
+            enabled._state.check_target_allowed(
+                "POST", "https://evil.example/exfil", "evil.example", 443,
+                session_label="sandbox",
+            ) or ""
+        )
+        assert enabled._state.check_target_allowed(
+            "DELETE", "https://bank.example/api/inquiries/1", "bank.example", 443,
+            session_label="sandbox",
+        ) is not None
+        assert enabled._state.check_target_allowed(
+            "POST", "https://bank.example/api/inquiries", "bank.example", 443,
+            session_label="",
+        ) is not None
+    finally:
+        store.close()

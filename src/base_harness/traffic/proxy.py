@@ -260,6 +260,7 @@ class ProxyConfig:
     max_request_duration_s: float = 15.0
     max_total_requests: int | None = None
     upstream_ca_file: str | None = None
+    allow_sandbox_in_scope_post: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.bind_host, str) or not self.bind_host.strip():
@@ -798,6 +799,7 @@ class _ProxyState:
     def check_target_allowed(
         self, method: str, target_url: str, hostname: str, port: int,
         worker_run_id: str = "", transaction_id: str = "",
+        session_label: str = "",
     ) -> str | None:
         """`worker_run_id` and `transaction_id` are trusted only from a consumed binding
         ticket (F12, RFC P3); the guard redeems a write-policy ticket by that key alone."""
@@ -806,6 +808,14 @@ class _ProxyState:
             hostname.lower(), port, self.allowed_hosts
         ):
             return f"target {hostname}:{port} is outside proxy allowed_hosts"
+
+        if (
+            upper_method == "POST"
+            and session_label == "sandbox"
+            and self.config.allow_sandbox_in_scope_post
+            and self.has_host_allowlist
+        ):
+            return None
 
         is_mutating = upper_method not in _READ_METHODS
         if is_mutating and self.guard is None:
@@ -1295,6 +1305,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             method, normalized_target_url, target_host, target_port,
             worker_run_id=policy_worker_run_id,
             transaction_id=transaction_id if policy_worker_run_id else "",
+            session_label=session.label if session is not None else "",
         )
         if deny_reason is not None:
             self._send_json_error(403, deny_reason)

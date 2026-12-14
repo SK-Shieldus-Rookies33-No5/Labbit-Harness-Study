@@ -59,6 +59,38 @@
     "group:browser_verify",
     "group:authz_logic"
   ],
+  "write_policy": {
+    "mode": "test_account",
+    "lab_confirmed": true,
+    "accounts": [
+      "test1",
+      "test2"
+    ],
+    "allow": [
+      {
+        "path": "/api/inquiries/**",
+        "methods": [
+          "POST"
+        ],
+        "max_calls": 20
+      },
+      {
+        "path": "/api/document-center/consultations/**",
+        "methods": [
+          "POST"
+        ],
+        "max_calls": 10
+      }
+    ],
+    "allow_value_transfer": [],
+    "deny": [
+      "/api/admin/**",
+      "/api/transfers/**"
+    ],
+    "max_writes_total": 40,
+    "max_writes_per_path": 10,
+    "max_body_bytes": 8192
+  },
   "planner_guidance": [
     "bola",
     "sqli",

@@ -620,6 +620,7 @@ def run_experiment(
                 # api_inventory accepts at most 1 MiB of text. The generic
                 # 256 KiB proxy cap truncates ordinary JavaScript bundles.
                 max_response_body_bytes=min(base_config.tools.max_response_bytes, 1_000_000),
+                allow_sandbox_in_scope_post=bool(needs_sandbox_proxy and auto_approve_in_scope),
             )
         except ProxyConfigError as exc:
             raise ExperimentError(f"invalid HTTP proxy configuration: {exc}") from exc
