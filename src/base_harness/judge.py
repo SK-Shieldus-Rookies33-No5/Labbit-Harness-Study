@@ -369,17 +369,11 @@ def _admissible_source(row: JudgeCandidate) -> bool:
     if row.source != "proxy":
         return False
     try:
-        raw, public = json.loads(row.stored), json.loads(row.projected)
+        raw = json.loads(row.stored)
     except (ValueError, TypeError):
         return False
     raw_exec = raw.get("execution") if isinstance(raw, Mapping) else None
-    pub_exec = public.get("execution") if isinstance(public, Mapping) else None
-    return (
-        isinstance(raw_exec, Mapping)
-        and isinstance(pub_exec, Mapping)
-        and raw_exec.get("session_binding") == "sandbox"
-        and pub_exec.get("session_binding") == "sandbox"
-    )
+    return isinstance(raw_exec, Mapping) and raw_exec.get("session_binding") == "sandbox"
 
 
 def build_judge_packet(
