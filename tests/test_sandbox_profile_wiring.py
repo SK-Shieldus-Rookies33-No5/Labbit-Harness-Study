@@ -517,6 +517,30 @@ def test_sandbox_network_reaches_target_through_the_real_proxy_as_its_worker(liv
     assert len(report_out.findings) == 1
     assert report_out.findings[0].evidence[0].call_id == "call-1.http.0001"
 
+    # Iter71: bare-origin target is deterministically bound to cited same-origin endpoint URLs.
+    from base_harness import judge_cli
+
+    bare_out = report_spec.handler(
+        {
+            "check": "sandbox_probe_bare",
+            "verdict": "PASS",
+            "title": "Bare origin target normalized",
+            "target": live.url,
+            "rationale": "Observed 200 response via recording proxy.",
+            "evidence": [
+                {"call_id": "call-1.http.0001", "field": "/response/status", "quote": "200"}
+            ],
+        },
+        ToolContext(
+            "worker-a", "call-report-bare",
+            evidence_ids=frozenset(("call-1", *output.child_evidence_ids)),
+        ),
+    )
+    assert not bare_out.is_error, bare_out.content
+    assert bare_out.findings[0].target == live.url + "/page"
+    bindings = judge_cli._target_bindings(bare_out.findings[0].target)
+    assert judge_cli._bound(live.url + "/page", bindings)
+
     # Paired refusals at the proxy: a revoked session and a forged one are 407 and store
     # nothing; a request with no credential keeps the legacy unbound behaviour.
     user, password = live.proxy.register_session(

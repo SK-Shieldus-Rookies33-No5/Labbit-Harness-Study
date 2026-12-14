@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import replace
 from typing import Any
+from urllib.parse import urlsplit
 
 from base_harness.json_strings import iter_json_strings
 from base_harness.retry_requests import (
@@ -150,11 +151,14 @@ def report_finding_tool(
                     failure = store.persist_reference(context.run_id, item.call_id)
                     if failure:
                         return ToolOutput(failure, is_error=True)
+        resolved_target = _bind_bare_origin_target(
+            arguments["target"], evidence, context.run_id, store
+        )
         fields: dict[str, Any] = dict(
             check=arguments["check"],
             verdict=verdict,
             title=arguments["title"],
-            target=arguments["target"],
+            target=resolved_target,
             rationale=arguments["rationale"],
             confirmed_impact=arguments.get("confirmed_impact", ""),
             potential_impact=arguments.get("potential_impact", ""),
@@ -526,6 +530,65 @@ def _header_citation(quote: str, response: dict[str, Any]) -> tuple[str, str] | 
         ):
             return f"/response/headers/{index}/value", value
     return None
+
+
+_MAX_BOUND_TARGET_URLS = 20
+
+
+def _bind_bare_origin_target(
+    target: str,
+    evidence: tuple[EvidenceRef, ...],
+    run_id: str,
+    store: TransactionStore | None,
+) -> str:
+    """Expand a bare-origin target (`https://host` or `https://host/`) to cited same-origin URLs.
+
+    Workers batching observations often write the bare origin as `target` while citing specific
+    `/api/...` transactions. Binding `target` deterministically from the host's stored HTTP
+    records prevents downstream `target_mismatch` drops without trusting model-written paths
+    or widening across origins.
+    """
+    if store is None or not evidence or not isinstance(target, str):
+        return target
+    raw = target.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return target
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        return target
+    origin_key = (parsed.scheme.lower(), parsed.netloc.lower())
+    urls: list[str] = []
+    seen: set[str] = set()
+    has_non_root = False
+    for item in evidence:
+        record = _stored_record(store, run_id, item.call_id)
+        if not isinstance(record, dict):
+            continue
+        req = record.get("request")
+        req_url = req.get("url") if isinstance(req, dict) else None
+        if not isinstance(req_url, str) or not req_url:
+            continue
+        rp = urlsplit(req_url)
+        if (rp.scheme.lower(), rp.netloc.lower()) != origin_key:
+            continue
+        path = rp.path or "/"
+        if path != "/":
+            has_non_root = True
+        canonical_url = f"{rp.scheme.lower()}://{rp.netloc.lower()}{path}"
+        if canonical_url not in seen:
+            seen.add(canonical_url)
+            urls.append(canonical_url)
+            if len(urls) >= _MAX_BOUND_TARGET_URLS:
+                break
+    if not has_non_root or not urls:
+        return target
+    return ", ".join(urls)
 
 
 def _problem(
