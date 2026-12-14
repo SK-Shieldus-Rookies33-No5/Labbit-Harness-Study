@@ -865,8 +865,13 @@ def _load_worker_profiles(
         except ValueError as exc:
             raise r.fail(path, str(exc)) from None
         declaration = tuple(declared)
-    # A selection made only of opt-in comparison arms (sandbox_only) runs without general.
-    scan_only = "general" not in selected and not is_standalone_selection(selected)
+    # A selection made only of opt-in comparison arms (sandbox_only) or with sandbox_recon runs
+    # without general.
+    scan_only = (
+        "general" not in selected
+        and "sandbox_recon" not in selected
+        and not is_standalone_selection(selected)
+    )
     if scan_only:
         # Without general the run is a scan-only run over the scan families.
         try:

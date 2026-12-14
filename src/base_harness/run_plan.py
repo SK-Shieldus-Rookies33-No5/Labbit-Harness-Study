@@ -597,18 +597,11 @@ def run_experiment(
             dataclasses.replace(selections, judge=("disabled", None))
         )
     )
-    oracle_cfg = cfg.oracle_settings()
-    has_post_oracle = oracle_cfg is not None and any(
-        m.upper() != "GET" for m in oracle_cfg.methods
-    )
     needs_sandbox_proxy = (
-        cfg.worker_profiles is not None
-        and any(p in {"sandbox_only", "sandbox_recon"} for p in cfg.worker_profiles)
-    ) or (
-        not has_post_oracle
-        and (
-            cfg.worker_profiles is None
-            or any(p in {"general", "group:recon_auth"} for p in cfg.worker_profiles)
+        cfg.worker_profiles is None
+        or any(
+            p in {"sandbox_only", "sandbox_recon", "general", "group:recon_auth"}
+            for p in cfg.worker_profiles
         )
     )
     use_http_proxy = bola_use_http_proxy or needs_sandbox_proxy
@@ -621,6 +614,7 @@ def run_experiment(
                 # 256 KiB proxy cap truncates ordinary JavaScript bundles.
                 max_response_body_bytes=min(base_config.tools.max_response_bytes, 1_000_000),
                 allow_sandbox_in_scope_post=bool(needs_sandbox_proxy and auto_approve_in_scope),
+                sandbox_only=bool(needs_sandbox_proxy and not bola_use_http_proxy),
             )
         except ProxyConfigError as exc:
             raise ExperimentError(f"invalid HTTP proxy configuration: {exc}") from exc

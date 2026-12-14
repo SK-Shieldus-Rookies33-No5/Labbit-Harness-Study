@@ -989,7 +989,11 @@ class Harness:
         self._active_captures: list[ExchangeCapture] = []
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
-        if private_oracle is not None and self._use_http_proxy and any(
+        self._tool_use_http_proxy = bool(
+            self._use_http_proxy
+            and not (proxy_config is not None and proxy_config.sandbox_only)
+        )
+        if private_oracle is not None and self._tool_use_http_proxy and any(
             item.method != "GET" for item in oracle_approvals
         ):
             # Behind the forward proxy a state-changing oracle request needs an http_proxy
@@ -3252,6 +3256,13 @@ class Harness:
         def proxy_url_source() -> HttpForwardProxy | None:
             return active_proxy_url
 
+        sandbox_only_proxy = bool(
+            effective_proxy_cfg is not None and effective_proxy_cfg.sandbox_only
+        )
+
+        def tool_proxy_source() -> HttpForwardProxy | None:
+            return None if sandbox_only_proxy else active_proxy_url
+
         preview_sender_tool: ToolSpec | None = None
         post_preview_sender_tool: ToolSpec | None = None
         post_bundle_provider: PostBundleProvider | None = None
@@ -3274,7 +3285,7 @@ class Harness:
             preview_sender_tool = bola_send_normal_preview_tool(
                 run_store, run_auth_store, previews, scoped_policy, self._config.tools,
                 reviewer=self._operator_normal_preview_read_reviewer,
-                proxy=proxy_url_source,
+                proxy=tool_proxy_source,
                 require_proxy_receipt=True,
             )
         if (
@@ -3287,7 +3298,7 @@ class Harness:
                 post_review_book=run_post_book,
                 post_bundle_provider=post_bundle_provider,
                 trusted_principal_binder=trusted_principal_binder,
-                proxy=proxy_url_source,
+                proxy=tool_proxy_source,
             )
 
         # One write-policy ledger per engine run (L1), shared by every guard of this run and
@@ -3312,7 +3323,7 @@ class Harness:
         # write would also need an http_proxy approval, as for a POST oracle).
         stored_flow_enabled = (
             xss_browser is not None
-            and not self._use_http_proxy
+            and not (self._use_http_proxy and not sandbox_only_proxy)
             and any(item.tool == XSS_STORED_FLOW_TOOL for item in scoped_policy.approvals)
         )
         browser_sessions = (
@@ -3358,7 +3369,7 @@ class Harness:
                 xss_login_credentials=self._config.xss_login_credentials,
                 enable_labbit_e2e_login=self._config.enable_labbit_e2e_login,
                 secret_registrar=self._register_literal_secret,
-                proxy=proxy_url_source,
+                proxy=tool_proxy_source,
                 browser_login_policy=scoped_policy,
                 browser_e2e_guard=run_guard,
                 browser_login_local_signer_status=(
@@ -3470,7 +3481,7 @@ class Harness:
             ) | RESEARCH_TOOL_NAMES,
         )
         oracle = self._private_oracle_tool(
-            run_store, run_guard, run_dir, auth_store=run_auth_store, proxy=proxy_url_source,
+            run_store, run_guard, run_dir, auth_store=run_auth_store, proxy=tool_proxy_source,
         )
         oracle_tool, oracle_processes = oracle if oracle is not None else (None, None)
         proxy_guard: DefaultPolicyGuard | None = None

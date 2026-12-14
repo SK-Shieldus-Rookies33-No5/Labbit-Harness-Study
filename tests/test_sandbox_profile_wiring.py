@@ -348,7 +348,7 @@ def test_sandbox_only_alone_is_a_valid_selection_and_never_in_a_default_run(tmp_
 
     default = worker_profiles.restrict_snapshot(snapshot, None)
     assert "sandbox_only" not in default.profiles
-    assert set(default.profiles) == set(snapshot.profiles) - {"sandbox_only"}
+    assert set(default.profiles) == set(snapshot.profiles) - {"sandbox_only", "sandbox_recon"}
     default_field = decision_schema(ToolRegistry(), LoopLimits(), 3)["properties"]["intents"][
         "items"]["properties"]["profile_id"]
     assert "sandbox_only" not in default_field["enum"]
@@ -714,3 +714,24 @@ def test_proxy_allow_sandbox_in_scope_post_enforces_domain_and_method(tmp_path):
         ) is not None
     finally:
         store.close()
+
+
+def test_sandbox_recon_opt_in_only_and_hybrid_preset_loads():
+    from pathlib import Path
+
+    from base_harness.run_plan import load_experiment
+
+    default_profiles = worker_profiles.load_default_snapshot().profiles
+    assert "sandbox_recon" not in default_profiles
+    assert "sandbox_only" not in default_profiles
+
+    hybrid_path = (
+        Path(__file__).resolve().parents[1]
+        / "experiments"
+        / "bank-full-checklist-basalt-qwen4-hybrid.json"
+    )
+    cfg = load_experiment(hybrid_path)
+    assert cfg.worker_profiles is not None
+    assert "sandbox_recon" in cfg.worker_profiles
+    assert cfg.scan_profiles is None
+    assert len(cfg.objective) <= 4000

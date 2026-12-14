@@ -302,7 +302,9 @@ class ExperimentConfig:
         tool result for each of them.
         """
         if (
-            self.worker_profiles is None or "general" in self.worker_profiles
+            self.worker_profiles is None
+            or "general" in self.worker_profiles
+            or "sandbox_recon" in self.worker_profiles
             # A comparison-arm-only selection (sandbox_only) is a worker selection, not a scan.
             or is_standalone_selection(self.worker_profiles)
         ):

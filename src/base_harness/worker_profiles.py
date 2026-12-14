@@ -570,6 +570,8 @@ def verifier_requirements(
 # card list are unchanged. Selected on its own it is a valid run (no `general` required);
 # selected next to `general` it is one more card.
 STANDALONE_PROFILE_IDS = frozenset({"sandbox_only"})
+OPT_IN_PROFILE_IDS = frozenset({"sandbox_only", "sandbox_recon"})
+PRIMARY_RECON_PROFILE_IDS = frozenset({"general", "sandbox_recon"})
 
 
 def is_standalone_selection(profile_ids: Iterable[str] | None) -> bool:
@@ -582,13 +584,13 @@ def is_standalone_selection(profile_ids: Iterable[str] | None) -> bool:
 
 def default_snapshot(snapshot: CapabilitySnapshot) -> CapabilitySnapshot:
     """The profiles of a run with no selection: every profile except the opt-in arms."""
-    if not STANDALONE_PROFILE_IDS.intersection(snapshot.profiles):
+    if not OPT_IN_PROFILE_IDS.intersection(snapshot.profiles):
         return snapshot
     return replace(
         snapshot,
         profiles=MappingProxyType({
             pid: profile for pid, profile in snapshot.profiles.items()
-            if pid not in STANDALONE_PROFILE_IDS
+            if pid not in OPT_IN_PROFILE_IDS
         }),
     )
 
@@ -628,7 +630,9 @@ def profile_selection_problem(profile_ids: tuple[str, ...], known: Mapping[str, 
     unknown = sorted(set(profile_ids) - set(known))
     if unknown:
         return f"unknown worker profile: {', '.join(unknown)}; known: {', '.join(sorted(known))}"
-    if "general" not in profile_ids and not is_standalone_selection(profile_ids):
+    if not (PRIMARY_RECON_PROFILE_IDS & set(profile_ids)) and not is_standalone_selection(
+        profile_ids
+    ):
         return (
             "must include general, the profile for work no specialist profile covers "
             f"(or select only comparison arms: {', '.join(sorted(STANDALONE_PROFILE_IDS))})"

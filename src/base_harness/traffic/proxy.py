@@ -261,6 +261,7 @@ class ProxyConfig:
     max_total_requests: int | None = None
     upstream_ca_file: str | None = None
     allow_sandbox_in_scope_post: bool = False
+    sandbox_only: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.bind_host, str) or not self.bind_host.strip():

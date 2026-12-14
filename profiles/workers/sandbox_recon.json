@@ -5,6 +5,7 @@
   "allowed_tools": [
     "code_sandbox",
     "web_search",
+    "http_request",
     "record_discovery",
     "report_finding",
     "api_inventory",
