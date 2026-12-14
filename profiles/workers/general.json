@@ -38,11 +38,12 @@
     "verifier_baseline",
     "passive_http_verify",
     "auth_token_tamper_verify",
+    "code_sandbox",
     "web_search"
   ],
   "skill_paths": [],
   "selection": {
-    "purpose": "Discovery, authentication, crawling, API policy and passive header checks, one-call host verification of an observed download or a tampered test credential, and work no specialist covers.",
+    "purpose": "Primary exploration and analysis using isolated Python/JS code_sandbox and web_search alongside HTTP/browser recon, authentication, crawling, API policy and passive header checks, one-call host verification, and custom probing; hand off confirmed candidates to specialist verifiers.",
     "deliverable": "Observed pages, routes, inputs, auth contexts and blockers for later specialist workers, plus the host-graded verdicts of any one-call verifier it ran.",
     "prerequisites": "None beyond approved HTTP permissions. A one-call verifier also needs its own input: an observed same-origin download GET, or a declared tamper account's login context and its recorded GET.",
     "not_for": "Multi-step BOLA/IDOR, XSS, SQLi or host-oracle proofs when the matching specialist profile exists; summarizing supplied documents."

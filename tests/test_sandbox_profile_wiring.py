@@ -64,15 +64,15 @@ def test_sandbox_only_profile_exposes_exactly_the_comparison_tools() -> None:
     assert worker_profiles.effective_tools(profile, (), available) == SANDBOX_TOOLS
 
 
-def test_general_gains_web_search_but_never_the_sandbox() -> None:
+def test_general_includes_web_search_and_code_sandbox_by_default() -> None:
     snapshot = worker_profiles.load_snapshot()
     general = snapshot.profiles["general"].allowed_tools or ()
-    assert "web_search" in general and "code_sandbox" not in general
+    assert "web_search" in general and "code_sandbox" in general
     listing_sandbox = {
         pid for pid, p in snapshot.profiles.items()
         if p.allowed_tools is None or "code_sandbox" in p.allowed_tools
     }
-    assert listing_sandbox == {"sandbox_only"}
+    assert listing_sandbox == {"general", "sandbox_only"}
 
 
 # -------------------------------------------------------------------- engine run
@@ -150,10 +150,10 @@ def test_sandbox_only_worker_catalog_in_a_real_engine_run(tmp_path, monkeypatch,
     assert names[3:] == ([RECORD_RUN_NOTE_TOOL] if run_notes else [])
 
 
-def test_general_worker_receives_web_search_but_not_the_sandbox(tmp_path, monkeypatch):
+def test_general_worker_receives_web_search_and_code_sandbox(tmp_path, monkeypatch):
     worker, _, _ = _run(tmp_path, monkeypatch, [], profile_id="general")
     names = _tool_names(worker)
-    assert "web_search" in names and "code_sandbox" not in names
+    assert "web_search" in names and "code_sandbox" in names
 
 
 def test_engine_search_refuses_target_hosts_and_run_secrets_but_sends_public_queries(

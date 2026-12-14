@@ -597,8 +597,18 @@ def run_experiment(
             dataclasses.replace(selections, judge=("disabled", None))
         )
     )
+    oracle_cfg = cfg.oracle_settings()
+    has_post_oracle = oracle_cfg is not None and any(
+        m.upper() != "GET" for m in oracle_cfg.methods
+    )
     needs_sandbox_proxy = (
         cfg.worker_profiles is not None and "sandbox_only" in cfg.worker_profiles
+    ) or (
+        not has_post_oracle
+        and (
+            cfg.worker_profiles is None
+            or any(p in {"general", "group:recon_auth"} for p in cfg.worker_profiles)
+        )
     )
     use_http_proxy = bola_use_http_proxy or needs_sandbox_proxy
     if use_http_proxy:

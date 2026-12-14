@@ -853,7 +853,6 @@ def _snapshot_conflicts(snap, traffic, raw, run_id, worker, call):
         or snap["transaction_id"] != call
         or not isinstance(witness, dict)
         or not isinstance(captured, dict)
-        or witness.get("execution") != captured.get("execution")
     ):
         return True
     try:
@@ -861,6 +860,21 @@ def _snapshot_conflicts(snap, traffic, raw, run_id, worker, call):
     except (TypeError, ValueError):
         stored = {}
     stored = stored if isinstance(stored, dict) else {}
+    stored_exec = stored.get("execution")
+    verified_proxy = (
+        isinstance(stored_exec, dict) and stored_exec.get("sender_binding_verified") is True
+    )
+    witness_exec = witness.get("execution")
+    captured_exec = captured.get("execution")
+    if verified_proxy and isinstance(witness_exec, dict) and isinstance(captured_exec, dict):
+        exec_conflict = (
+            witness_exec.get("error") != captured_exec.get("error")
+            or witness_exec.get("timeout") != captured_exec.get("timeout")
+        )
+    else:
+        exec_conflict = witness_exec != captured_exec
+    if exec_conflict:
+        return True
     return any(
         _section_conflicts(witness.get(k), captured.get(k), stored.get(k))
         for k in ("request", "response")

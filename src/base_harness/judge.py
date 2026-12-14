@@ -373,7 +373,10 @@ def _admissible_source(row: JudgeCandidate) -> bool:
     except (ValueError, TypeError):
         return False
     raw_exec = raw.get("execution") if isinstance(raw, Mapping) else None
-    return isinstance(raw_exec, Mapping) and raw_exec.get("session_binding") == "sandbox"
+    return isinstance(raw_exec, Mapping) and (
+        raw_exec.get("session_binding") == "sandbox"
+        or raw_exec.get("sender_binding_verified") is True
+    )
 
 
 def build_judge_packet(
