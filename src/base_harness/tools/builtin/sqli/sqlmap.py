@@ -838,18 +838,21 @@ def _run_scan(
             raw_request = _raw_request(arguments, authority=gateway.authority)
             _validate_raw_request_scope(raw_request, parts, gateway.authority, segment_index)
             request_path.write_bytes(raw_request)
+            header_param = _header_parameter_name(arguments)
             command = [
                 sys.executable,
                 str(executable),
                 "-r",
                 str(request_path),
-                # A path-segment scan has no -p: the `*` marker in the request line is the
-                # only injection point. Without -p sqlmap would also test every body field,
-                # so the scan is confined to the URI place.
+                # A path-segment or explicit header scan places sqlmap's `*` marker on that
+                # single point so `-r` always parses it even without query/body params, and
+                # confines testing to URI or HEADER so other fields are never touched.
                 *(
-                    ["-p", arguments["parameter"]]
-                    if segment_index is None
-                    else ["--param-filter=URI"]
+                    ["--param-filter=URI"]
+                    if segment_index is not None
+                    else ["--param-filter=HEADER"]
+                    if header_param is not None
+                    else ["-p", arguments["parameter"]]
                 ),
                 f"--technique={_technique_letters(arguments['technique'])}",
                 f"--level={arguments.get('level', 1)}",
@@ -2226,6 +2229,10 @@ def _validate_arguments(arguments: dict[str, Any], parts: Any) -> None:
             "the named parameter must occur exactly once in the URL query, form body, JSON body, "
             "or request header names"
         )
+    if segment_index is None and _header_parameter_name(arguments) is not None:
+        _refuse_injection_marks(
+            arguments, "a header scan request must not contain '*' of its own"
+        )
 
 
 def _text_option_schema(name: str, description: str) -> dict[str, Any]:
@@ -2557,8 +2564,25 @@ def _json_cut_short(text: str, error: json.JSONDecodeError) -> bool:
     return False
 
 
+def _header_parameter_name(arguments: dict[str, Any]) -> str | None:
+    """Header key targeted by `parameter`, when this scan targets an explicit request header."""
+    if arguments.get("path_segment_index") is not None:
+        return None
+    parameter = arguments.get("parameter")
+    if not isinstance(parameter, str) or not parameter:
+        return None
+    lowered = parameter.lower()
+    if lowered in _UNTESTABLE_HEADERS:
+        return None
+    for name in arguments.get("headers", {}):
+        if name.lower() == lowered:
+            return name
+    return None
+
+
 def _raw_request(arguments: dict[str, Any], *, authority: str) -> bytes:
     path = _request_target(urlsplit(arguments["url"]), arguments.get("path_segment_index"))
+    header_param = _header_parameter_name(arguments)
     headers = {
         name: value
         for name, value in arguments.get("headers", {}).items()
@@ -2571,7 +2595,11 @@ def _raw_request(arguments: dict[str, Any], *, authority: str) -> bytes:
     ):
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     lines = [f"{arguments['method']} {path} HTTP/1.1", f"Host: {authority}"]
-    lines.extend(f"{name}: {value}" for name, value in headers.items())
+    for name, value in headers.items():
+        if header_param is not None and name.lower() == header_param.lower():
+            lines.append(f"{name}: {value}*")
+        else:
+            lines.append(f"{name}: {value}")
     lines.extend(["Connection: close", "", arguments.get("body", "")])
     return "\r\n".join(lines).encode("utf-8")
 

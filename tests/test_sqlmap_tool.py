@@ -1427,6 +1427,32 @@ def test_path_segment_scan_is_confined_to_the_uri_place(tmp_path):
     assert "-p" in argv and not any(option.startswith("--param-filter") for option in argv)
 
 
+def test_custom_header_scan_marks_header_and_uses_header_param_filter(tmp_path):
+    tool = sqlmap_scan_tool(
+        TransactionStore(), executable=recording_scanner(tmp_path),
+        artifact_root=tmp_path / "artifacts",
+    )
+    header_args = {
+        **ARGS,
+        "method": "GET",
+        "url": "http://127.0.0.1:9/api/branches/featured",
+        "body": "",
+        "headers": {"X-Preferred-Region": "seoul"},
+        "parameter": "X-Preferred-Region",
+    }
+    tool.handler(header_args, ToolContext("run", "hdr", timeout_s=3))
+    recorded = seen(tmp_path)
+    argv = recorded["argv"]
+    assert "--param-filter=HEADER" in argv and "-p" not in argv
+    assert "X-Preferred-Region: seoul*\r\n" in recorded["request"]
+    # Existing '*' in another header or value must be refused so only the target header is marked.
+    with pytest.raises(ValueError, match="must not contain '\\*'"):
+        _validate_arguments(
+            {**header_args, "headers": {"X-Preferred-Region": "seoul", "X-Other": "a*"}},
+            urlsplit(header_args["url"]),
+        )
+
+
 @pytest.mark.parametrize(
     ("text", "empty"),
     [
