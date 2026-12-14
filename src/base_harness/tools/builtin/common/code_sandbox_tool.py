@@ -35,6 +35,15 @@ _CLEANUP_MARGIN_S = 2.0
 _ERROR_STATUSES = frozenset({SandboxStatus.REJECTED, SandboxStatus.ERROR, SandboxStatus.TIMEOUT})
 
 
+class InputRefRejected(Exception):  # noqa: N818 - a refusal, not a crash
+    """Raised by an `input_provider` callable to refuse one ref with a model-safe reason.
+
+    Returning None reports `unknown input_ref`; raising this states why a ref that may exist
+    (another worker's capture, an unscreenable one) is not mounted. The message must not
+    carry the ref's content.
+    """
+
+
 def _rejection(language: str, message: str) -> ToolOutput:
     result = SandboxResult(
         status=SandboxStatus.REJECTED, language=language,
@@ -48,6 +57,7 @@ def make_code_sandbox_tool(
     input_provider: InputProvider | None = None,
     proxy_url: str | None = None,
     proxy_ca_file: str | os.PathLike[str] | None = None,
+    proxy_credentials: tuple[str, str] | None = None,
     known_secrets: Sequence[str] = (),
     secret_index: SecretIndex | None = None,
     limits: SandboxLimits = DEFAULT_LIMITS,
@@ -59,8 +69,10 @@ def make_code_sandbox_tool(
     `input_provider` resolves the model's `input_refs` to host-held bytes (a mapping of ref to
     content, or a callable returning None for an unknown ref); each ref is mounted read-only
     as `inputs/<ref>`. `proxy_url` is the host's loopback recording proxy; without it every
-    `allow_network=true` call is refused. `known_secrets` and `secret_index` redact or withhold
-    output that would reveal run credentials.
+    `allow_network=true` call is refused. `proxy_credentials` is the host's per-call proxy
+    session (never model input; masked in output). `known_secrets` and `secret_index` redact
+    or withhold output that would reveal run credentials. An `input_provider` callable may
+    raise `InputRefRejected` to refuse a ref with a stated reason.
     """
 
     def resolve(ref: str, context: ToolContext) -> str | bytes | None:
@@ -74,7 +86,10 @@ def make_code_sandbox_tool(
         language = arguments["language"]
         inputs: dict[str, str | bytes] = {}
         for ref in arguments.get("input_refs", []):
-            content = resolve(ref, context)
+            try:
+                content = resolve(ref, context)
+            except InputRefRejected as exc:
+                return _rejection(language, f"input_ref {ref!r} refused: {exc}")
             if content is None:
                 return _rejection(language, f"unknown input_ref: {ref!r}")
             inputs[ref] = content
@@ -84,7 +99,8 @@ def make_code_sandbox_tool(
         result = run_code(
             language, arguments["code"],
             allow_network=bool(arguments.get("allow_network", False)), proxy_url=proxy_url,
-            proxy_ca_file=proxy_ca_file, input_files=inputs, timeout_s=budget, limits=limits,
+            proxy_ca_file=proxy_ca_file, proxy_credentials=proxy_credentials,
+            input_files=inputs, timeout_s=budget, limits=limits,
             known_secrets=known_secrets, secret_index=secret_index,
             python_executable=python_executable, node_executable=node_executable,
         )

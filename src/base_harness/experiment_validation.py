@@ -109,6 +109,7 @@ from base_harness.worker_profiles import (
     expand_group_provider_files,
     expand_worker_profile_selectors,
     has_group_selector,
+    is_standalone_selection,
 )
 
 MAX_WORKER_PROFILE_PROVIDERS = 32
@@ -864,7 +865,8 @@ def _load_worker_profiles(
         except ValueError as exc:
             raise r.fail(path, str(exc)) from None
         declaration = tuple(declared)
-    scan_only = "general" not in selected
+    # A selection made only of opt-in comparison arms (sandbox_only) runs without general.
+    scan_only = "general" not in selected and not is_standalone_selection(selected)
     if scan_only:
         # Without general the run is a scan-only run over the scan families.
         try:

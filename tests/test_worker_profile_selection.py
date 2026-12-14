@@ -38,7 +38,10 @@ def test_omitted_field_keeps_every_profile(tmp_path):
     assert cfg.worker_profiles is None
     assert "worker_profiles" not in cfg.to_dict()
     snapshot = load_snapshot()
-    assert restrict_snapshot(snapshot, None) is snapshot
+    # Iter67: every profile except the opt-in comparison arms; the digest is unchanged.
+    default = restrict_snapshot(snapshot, None)
+    assert set(default.profiles) == set(snapshot.profiles) - {"sandbox_only"}
+    assert default.digest == snapshot.digest
 
 
 def test_selected_profiles_are_loaded_and_recorded(tmp_path):
@@ -84,6 +87,8 @@ def test_restricted_snapshot_limits_planner_cards_and_choices():
     [
         (("general", "no_such_profile"), "unknown worker profile: no_such_profile"),
         (("sqli_proof",), "must include general"),
+        # A comparison arm runs alone or next to general, never as a scan-only partner.
+        (("sandbox_only", "sqli_proof"), "must include general"),
         ((), "must list at least one profile"),
     ],
 )

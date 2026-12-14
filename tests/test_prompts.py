@@ -211,7 +211,7 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
         "xss_proof",
         "pentest_oracle",
         "auth_tamper",
-        "sandbox_only",  # Iter66 comparison arm
+        # Iter67: the sandbox_only comparison arm is opt-in, never in a default run's cards.
     }
     assert schema_data == baseline_data
     assert schema[schema_end:] == baseline_schema[baseline_end:]

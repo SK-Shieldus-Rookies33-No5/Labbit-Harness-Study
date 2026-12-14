@@ -1657,3 +1657,92 @@ def test_https_inspection_and_certificate_verification(tmp_path: Path) -> None:
         server.server_close()
         thread.join()
         tls.close()
+
+
+def test_session_credential_attributes_http_and_https_captures_to_its_worker(
+    tmp_path: Path,
+) -> None:
+    """Iter67 contract (owner: HttpForwardProxy sessions): a host-issued `bh-session-*`
+    credential files the capture under its worker, run and intent (over plain HTTP and inside
+    a CONNECT tunnel), overrides client correlation headers, never makes a verified sender,
+    and a revoked or wrong one is 407 with nothing stored or sent upstream."""
+    from base_harness.traffic.tls import ProxyTLS
+
+    tls = ProxyTLS()
+    tls_state = _FixtureState()
+    tls_server = _LocalUpstreamServer(tls_state)
+    tls_server.socket = tls.server_context("127.0.0.1").wrap_socket(
+        tls_server.socket, server_side=True,
+    )
+    tls_thread = threading.Thread(target=tls_server.serve_forever, daemon=True)
+    tls_thread.start()
+    tls_authority = f"127.0.0.1:{tls_server.server_port}"
+    try:
+        with (
+            _local_upstream() as (authority, upstream),
+            TrafficStore(tmp_path / "session.sqlite3") as sink,
+            HttpForwardProxy(
+                sink, allowed_hosts=(authority, tls_authority),
+                config=ProxyConfig(upstream_ca_file=tls.ca_file),
+            ) as proxy,
+        ):
+            user, password = proxy.register_session(
+                worker_run_id="worker-a", parent_run_id="run", intent_id="intent-a",
+                label="sandbox",
+            )
+            host = proxy.proxy_url.removeprefix("http://")
+            spoof = {
+                CORRELATION_HEADER_WORKER_RUN_ID: "worker-b",
+                CORRELATION_HEADER_TRANSACTION_ID: "tx-spoof",
+            }
+            with httpx.Client(
+                proxy=f"http://{user}:{password}@{host}", verify=proxy.client_ssl_context(),
+                timeout=5.0,
+            ) as client:
+                assert client.get(f"http://{authority}/plain", headers=spoof).status_code == 200
+                assert client.get(f"https://{tls_authority}/tunnel").status_code == 200
+                # Another run's header is refused, not re-attributed.
+                assert client.get(
+                    f"http://{authority}/x", headers={CORRELATION_HEADER_RUN_ID: "other"},
+                ).status_code == 403
+            entries = sink.search(run_id="run", worker_run_id="worker-a")
+            assert [e.url for e in entries] == [
+                f"http://{authority}/plain", f"https://{tls_authority}/tunnel",
+            ]
+            for entry in entries:
+                assert entry.intent_id == "intent-a"
+                assert entry.transaction_id.startswith("sandbox-")
+                assert entry.record["execution"]["session_binding"] == "sandbox"
+                assert entry.record["execution"]["sender_binding_verified"] is False
+                assert not any(
+                    h["name"].lower() == "proxy-authorization"
+                    for h in entry.record["request"]["headers"]
+                )
+            assert all(
+                name.lower() != "proxy-authorization"
+                for request in upstream.requests for name, _ in request.headers
+            )
+            assert sink.search(run_id="run", worker_run_id="worker-b") == ()
+
+            proxy.revoke_session(user)
+            for credential in (f"{user}:{password}", f"{user}:wrong", "bh-session-x:y"):
+                with httpx.Client(proxy=f"http://{credential}@{host}", timeout=5.0) as client:
+                    assert client.get(f"http://{authority}/denied").status_code == 407
+            with (
+                httpx.Client(
+                    proxy=f"http://{user}:{password}@{host}",
+                    verify=proxy.client_ssl_context(), timeout=5.0,
+                ) as client,
+                pytest.raises(httpx.ProxyError),
+            ):
+                client.get(f"https://{tls_authority}/denied")
+            assert len(sink.search(run_id="run")) == 2
+            assert [r.path for r in upstream.requests] == ["/plain"]
+            assert [r.path for r in tls_state.requests] == ["/tunnel"]
+            with pytest.raises(ValueError):
+                proxy.register_session(worker_run_id="w", parent_run_id="run", label="Bad-Label")
+    finally:
+        tls_server.shutdown()
+        tls_server.server_close()
+        tls_thread.join()
+        tls.close()

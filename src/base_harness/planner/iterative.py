@@ -142,7 +142,8 @@ from base_harness.worker_profiles import (
     PENTEST_ORACLE_TOOL,
     CapabilitySnapshot,
     effective_tools,
-    load_snapshot,
+    is_standalone_selection,
+    load_default_snapshot,
     planner_profile_field,
     tool_free,
 )
@@ -1060,7 +1061,7 @@ def decision_schema(
         else {"type": "string", "pattern": REQUIREMENT_ID_PATTERN}
     )
     del max_intents
-    profile_snapshot = snapshot or load_snapshot()
+    profile_snapshot = snapshot or load_default_snapshot()
     lineage = lineage_mode(context_mode)
     profile_field = _planner_profile_field_with_tools(profile_snapshot, catalog)
     if lineage:
@@ -1751,7 +1752,7 @@ def build_decision_messages(
     permission_names = (
         tuple(permission_enum["enum"]) if isinstance(permission_enum, dict) else ()
     )
-    capability = snapshot or load_snapshot()
+    capability = snapshot or load_default_snapshot()
     credential_ids = configured_credential_ids(catalog, capability)
     passive_checks = enabled_passive_checks(catalog, capability)
     tamper_accounts = configured_tamper_accounts(catalog, capability)
@@ -1799,7 +1800,11 @@ def build_decision_messages(
     )
     if not permission_names and not compact:
         system_prompt = _without_permission_tools_bullet(system_prompt)
-    if snapshot is not None and "general" not in snapshot.profiles:
+    # A comparison-arm-only run (Iter67, e.g. sandbox_only) is not a scan-only run.
+    if (
+        snapshot is not None and "general" not in snapshot.profiles
+        and not is_standalone_selection(snapshot.profiles)
+    ):
         selected = ", ".join(sorted(snapshot.profiles))
         system_prompt = (
             f"This run permits only these specialist worker profiles: {selected}. "

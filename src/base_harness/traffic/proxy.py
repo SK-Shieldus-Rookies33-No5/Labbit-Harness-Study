@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hmac
 import http.client
 import http.server
 import io
@@ -9,6 +12,7 @@ import ipaddress
 import json
 import logging
 import math
+import re
 import socket
 import sqlite3
 import ssl
@@ -57,6 +61,38 @@ CORRELATION_HEADER_BINDING_TICKET = "X-Harness-Binding-Ticket"
 
 _INTERNAL_CORRELATION_HEADERS = CORRELATION_HEADERS
 _INTERNAL_HEADER_PREFIX = "x-base-harness-"
+# Iter67: at most this many live session credentials (one per running sandbox call).
+_MAX_SESSIONS = 64
+_SESSION_USER_PREFIX = "bh-session-"
+_SESSION_LABEL_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+
+@dataclass(frozen=True, slots=True)
+class ProxySessionBinding:
+    """Correlation a host-issued proxy session credential stands for.
+
+    A session attributes captures to one worker (`traffic_entries.worker_run_id`) but never
+    makes it a trusted sender: no binding ticket, BOLA gate or write-policy approval can be
+    claimed with it, so policy sees the request exactly as an unbound proxy client.
+    """
+
+    worker_run_id: str
+    parent_run_id: str
+    intent_id: str
+    label: str
+
+
+def _session_from_header(value: str) -> tuple[str, str] | None:
+    """(user, password) of a `Basic` Proxy-Authorization value; None when malformed."""
+    scheme, _, token = value.strip().partition(" ")
+    if scheme.lower() != "basic" or not token.strip():
+        return None
+    try:
+        decoded = base64.b64decode(token.strip(), validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        return None
+    user, sep, password = decoded.partition(":")
+    return (user, password) if sep and user and password else None
 
 
 class _NetworkRequestBudget(Protocol):
@@ -551,6 +587,8 @@ class _ProxyState:
         self._binding_tickets: dict[
             str, tuple[str, str, str, str, str, str, str, float]
         ] = {}
+        # user -> (password, binding, expiry); see `register_session`.
+        self._sessions: dict[str, tuple[str, ProxySessionBinding, float]] = {}
         self._read_spec = ToolSpec(
             name="http_proxy",
             description="Policy-scoped read-only HTTP forward proxy",
@@ -669,6 +707,48 @@ class _ProxyState:
     def revoke_binding_ticket(self, ticket: str) -> None:
         with self._lock:
             self._binding_tickets.pop(ticket, None)
+
+    def register_session(
+        self, binding: ProxySessionBinding, ttl_s: float,
+    ) -> tuple[str, str]:
+        """Issue a (user, password) Basic proxy credential standing for `binding`."""
+        if (
+            not binding.worker_run_id or not binding.parent_run_id
+            or not _SESSION_LABEL_RE.fullmatch(binding.label)
+            or not 0 < ttl_s <= 3600
+        ):
+            raise ValueError("invalid proxy session binding")
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("proxy is closing")
+            now = time.monotonic()
+            self._sessions = {
+                user: item for user, item in self._sessions.items() if item[2] > now
+            }
+            if len(self._sessions) >= _MAX_SESSIONS:
+                raise RuntimeError("proxy session capacity exhausted")
+            user = _SESSION_USER_PREFIX + token_urlsafe(12)
+            password = token_urlsafe(32)
+            self._sessions[user] = (password, binding, now + ttl_s)
+            return user, password
+
+    def revoke_session(self, user: str) -> None:
+        with self._lock:
+            self._sessions.pop(user, None)
+
+    def resolve_session(self, header_value: str) -> ProxySessionBinding | None:
+        """The live binding of a Proxy-Authorization value; None for any mismatch."""
+        parsed = _session_from_header(header_value)
+        if parsed is None:
+            return None
+        user, password = parsed
+        with self._lock:
+            item = self._sessions.get(user)
+        if item is None or item[2] <= time.monotonic():
+            return None
+        if not hmac.compare_digest(item[0].encode(), password.encode()):
+            return None
+        return item[1]
 
     def get_correlation_defaults(self) -> tuple[str, str, str]:
         with self._lock:
@@ -840,6 +920,8 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(400, "invalid CONNECT authority")
             return
         state = self.server.state
+        if not self._resolve_session(state, self.headers.get("Proxy-Authorization", "")):
+            return
         if state.has_host_allowlist and not _host_covered_by(host, port, state.allowed_hosts):
             self._send_json_error(403, "CONNECT target is outside proxy allowed_hosts")
             return
@@ -902,6 +984,39 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header(
                 CORRELATION_HEADER_TRANSACTION_ID, quote(details["transaction_id"], safe=""),
             )
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if getattr(self, "command", "") != "HEAD":
+            self.wfile.write(payload)
+
+    def _resolve_session(self, state: _ProxyState, header_value: str) -> bool:
+        """Bind `_session_binding` from Proxy-Authorization; False after a 407 reply.
+
+        A request without a session claim keeps the legacy unbound behaviour: no header, or
+        a Proxy-Authorization that is not a `Basic bh-session-*` credential (it is hop-by-hop
+        and stripped as before). A session claim that names no live session (revoked,
+        expired, wrong password) is refused with 407 rather than downgraded.
+        """
+        self._session_binding: ProxySessionBinding | None = None
+        parsed = _session_from_header(header_value) if header_value.strip() else None
+        if parsed is None or not parsed[0].startswith(_SESSION_USER_PREFIX):
+            return True
+        binding = state.resolve_session(header_value)
+        if binding is None:
+            self._send_proxy_auth_required()
+            return False
+        self._session_binding = binding
+        return True
+
+    def _send_proxy_auth_required(self) -> None:
+        self.close_connection = True
+        payload = json.dumps(
+            {"error": "invalid or expired proxy session credential", "status": 407},
+        ).encode("utf-8")
+        self.send_response_only(407, "Proxy Authentication Required")
+        self.send_header("Proxy-Authenticate", 'Basic realm="base-harness"')
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
@@ -1028,13 +1143,29 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         # and durable capture check.  The path and query remain untouched.
         normalized_target_url = _canonical_target_url(parsed, target_port)
         header_lookup = {name.lower(): value.strip() for name, value in raw_headers}
+        # A tunnelled request inherits the session its CONNECT presented; a plain one
+        # presents its own (an inner Proxy-Authorization is hop-by-hop and never forwarded).
+        if not tls_target and not self._resolve_session(
+            state, header_lookup.get("proxy-authorization", "")
+        ):
+            return
+        session: ProxySessionBinding | None = getattr(self, "_session_binding", None)
         pinned_run_id, default_intent_id, default_worker_run_id = state.get_correlation_defaults()
         effective_worker_run_id = (
             header_lookup.get(CORRELATION_HEADER_WORKER_RUN_ID.lower()) or default_worker_run_id
         )
 
         header_run_id = header_lookup.get(CORRELATION_HEADER_RUN_ID.lower(), "")
-        if pinned_run_id:
+        if session is not None:
+            # The host-issued session, not client headers, names run, worker and intent.
+            if (
+                header_run_id and header_run_id != session.parent_run_id
+                or pinned_run_id and pinned_run_id != session.parent_run_id
+            ):
+                self._send_json_error(403, "proxy session does not belong to this run")
+                return
+            effective_run_id = session.parent_run_id
+        elif pinned_run_id:
             if header_run_id and header_run_id != pinned_run_id:
                 self._send_json_error(
                     403, f"{CORRELATION_HEADER_RUN_ID} does not match proxy's pinned run_id"
@@ -1058,6 +1189,11 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             or ""
         )
         transaction_id = explicit_tx_id or f"proxy-{uuid4().hex}"
+        if session is not None:
+            effective_worker_run_id = session.worker_run_id
+            effective_intent_id = session.intent_id
+            # Never a client-chosen ID: it cannot collide with or shadow a tool call's capture.
+            transaction_id = f"{session.label}-{uuid4().hex}"
 
         if self.headers.get("Transfer-Encoding"):
             self._send_json_error(400, "Transfer-Encoding on request body is not supported")
@@ -1098,7 +1234,13 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         binding_ticket = header_lookup.get(
             CORRELATION_HEADER_BINDING_TICKET.lower(), ""
         )
-        if binding_ticket:
+        if session is not None:
+            if binding_ticket:
+                self._send_json_error(403, "a proxy session cannot redeem a binding ticket")
+                return
+            # Attributed to the session's worker, but policy sees an unbound sender.
+            policy_worker_run_id = ""
+        elif binding_ticket:
             if not state.consume_binding_ticket(
                 binding_ticket, effective_worker_run_id, transaction_id,
                 method, normalized_target_url, request_digest,
@@ -1200,6 +1342,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "sent_at": datetime.now(UTC).isoformat(),
                 "proxy_request_sha256": request_digest,
                 "sender_binding_verified": bool(policy_worker_run_id),
+                **({"session_binding": session.label} if session is not None else {}),
                 "upstream_dispatched": False,
                 "redirects": [],
                 "error": None,
@@ -1604,6 +1747,23 @@ class HttpForwardProxy:
 
     def revoke_binding_ticket(self, ticket: str) -> None:
         self._state.revoke_binding_ticket(ticket)
+
+    def register_session(
+        self, *, worker_run_id: str, parent_run_id: str, intent_id: str = "",
+        label: str = "session", ttl_s: float = 120.0,
+    ) -> tuple[str, str]:
+        """Issue a revocable Basic proxy credential that attributes captures to one worker.
+
+        Returns (user, password); pass them as `http://user:password@host:port`. Captures
+        made with it are stored under `worker_run_id` with a `<label>-<uuid>` transaction ID
+        and `execution.session_binding=<label>`; they never count as a verified sender.
+        """
+        return self._state.register_session(
+            ProxySessionBinding(worker_run_id, parent_run_id, intent_id, label), ttl_s,
+        )
+
+    def revoke_session(self, user: str) -> None:
+        self._state.revoke_session(user)
 
     def start(self) -> HttpForwardProxy:
         """Bind the listening socket and start the proxy server thread."""

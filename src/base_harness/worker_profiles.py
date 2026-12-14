@@ -565,15 +565,49 @@ def verifier_requirements(
     )
 
 
+# Opt-in comparison arms (Iter67). An arm is never part of a default run (no run-level
+# selection): its card stays out of the planner's profile list, so the default prompt and
+# card list are unchanged. Selected on its own it is a valid run (no `general` required);
+# selected next to `general` it is one more card.
+STANDALONE_PROFILE_IDS = frozenset({"sandbox_only"})
+
+
+def is_standalone_selection(profile_ids: Iterable[str] | None) -> bool:
+    """True for a run-level selection made only of opt-in comparison arms."""
+    if profile_ids is None:
+        return False
+    selected = tuple(profile_ids)
+    return bool(selected) and set(selected) <= STANDALONE_PROFILE_IDS
+
+
+def default_snapshot(snapshot: CapabilitySnapshot) -> CapabilitySnapshot:
+    """The profiles of a run with no selection: every profile except the opt-in arms."""
+    if not STANDALONE_PROFILE_IDS.intersection(snapshot.profiles):
+        return snapshot
+    return replace(
+        snapshot,
+        profiles=MappingProxyType({
+            pid: profile for pid, profile in snapshot.profiles.items()
+            if pid not in STANDALONE_PROFILE_IDS
+        }),
+    )
+
+
+def load_default_snapshot() -> CapabilitySnapshot:
+    """`load_snapshot()` as a run with no profile selection sees it."""
+    return default_snapshot(load_snapshot())
+
+
 def restrict_snapshot(
     snapshot: CapabilitySnapshot, profile_ids: tuple[str, ...] | None
 ) -> CapabilitySnapshot:
-    """Keep only the named profiles for one run; None keeps every profile.
+    """Keep only the named profiles for one run; None keeps every default profile.
 
+    None (no selection) leaves out the opt-in comparison arms (`STANDALONE_PROFILE_IDS`).
     The digest still identifies the capability files on disk, not this selection.
     """
     if profile_ids is None:
-        return snapshot
+        return default_snapshot(snapshot)
     problem = profile_selection_problem(profile_ids, snapshot.profiles)
     if problem:
         raise ValueError(problem)
@@ -594,8 +628,11 @@ def profile_selection_problem(profile_ids: tuple[str, ...], known: Mapping[str, 
     unknown = sorted(set(profile_ids) - set(known))
     if unknown:
         return f"unknown worker profile: {', '.join(unknown)}; known: {', '.join(sorted(known))}"
-    if "general" not in profile_ids:
-        return "must include general, the profile for work no specialist profile covers"
+    if "general" not in profile_ids and not is_standalone_selection(profile_ids):
+        return (
+            "must include general, the profile for work no specialist profile covers "
+            f"(or select only comparison arms: {', '.join(sorted(STANDALONE_PROFILE_IDS))})"
+        )
     return ""
 
 

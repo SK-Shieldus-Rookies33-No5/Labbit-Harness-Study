@@ -79,7 +79,7 @@ from base_harness.types import (
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
     disallowed_tools_message,
-    load_snapshot,
+    load_default_snapshot,
     planner_profile_field,
     profile_disallowed_tools,
 )
@@ -640,7 +640,7 @@ class Planner:
         self._checklist_status = checklist_status
         # Optional prompt-injection detector for planner tool output (same as workers).
         self._output_guard = output_guard
-        self.snapshot = snapshot if snapshot is not None else load_snapshot()
+        self.snapshot = snapshot if snapshot is not None else load_default_snapshot()
         self._catalog = catalog
         self._limits = limits if limits is not None else PlannerLimits()
         loop_limits = loop_limits if loop_limits is not None else LoopLimits()

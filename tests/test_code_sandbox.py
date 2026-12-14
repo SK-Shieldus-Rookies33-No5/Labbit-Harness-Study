@@ -131,6 +131,32 @@ def test_python_parses_read_only_input_offline():
     assert not os.path.exists(result.workdir)
 
 
+@pytest.mark.parametrize("isolation", ["guard", "auto"])
+def test_python_inputs_stay_read_only_in_every_isolation_mode(isolation):
+    """Iter67: `inputs/` is read-only even where file modes alone would not hold (namespace
+    root under `--map-root-user`, or the owner chmod-ing its own file back to writable)."""
+    code = (
+        "import os\n"
+        "out = []\n"
+        "for name, act in [\n"
+        "    ('append', lambda: open('inputs/r.txt', 'a').write('x')),\n"
+        "    ('chmod', lambda: os.chmod('inputs/r.txt', 0o600)),\n"
+        "    ('remove', lambda: os.remove('inputs/r.txt')),\n"
+        "    ('create', lambda: open('inputs/new.txt', 'w').write('x')),\n"
+        "]:\n"
+        "    try:\n        act()\n        out.append(name + ':allowed')\n"
+        "    except OSError:\n        out.append(name + ':refused')\n"
+        "print(' '.join(out), open('inputs/r.txt').read())\n"
+    )
+    result = run_code(
+        "python", code, input_files={"r.txt": "orig"}, network_isolation=isolation,
+    )
+    assert result.status is SandboxStatus.OK, result.stderr
+    assert result.stdout.split() == [
+        "append:refused", "chmod:refused", "remove:refused", "create:refused", "orig",
+    ]
+
+
 @needs_node
 def test_node_parses_read_only_input_offline_and_is_confined():
     code = (

@@ -39,6 +39,7 @@ from base_harness.worker_profiles import (
     AUTH_TOKEN_TAMPER_TOOL,
     HOST_VERIFIER_TOOLS,
     PENTEST_ORACLE_TOOL,
+    is_standalone_selection,
 )
 
 SCHEMA_VERSION = "experiment-1"
@@ -300,7 +301,11 @@ class ExperimentConfig:
         One without general also scopes tools to the selected families and requires a scan
         tool result for each of them.
         """
-        if self.worker_profiles is None or "general" in self.worker_profiles:
+        if (
+            self.worker_profiles is None or "general" in self.worker_profiles
+            # A comparison-arm-only selection (sandbox_only) is a worker selection, not a scan.
+            or is_standalone_selection(self.worker_profiles)
+        ):
             return None
         return self.worker_profiles
 

@@ -272,7 +272,8 @@ def test_run_reaches_planner_with_expected_profile_scope(
     cfg = _load(tmp_path, selection, include=selection is not None)
     result = run_experiment(cfg, model=model, capture_model_exchanges=False)
     assert model.profile_enums
-    expected = {"xss_proof"} if selection else set(load_snapshot().profiles)
+    # Iter67: an unselected run offers every profile except the opt-in comparison arms.
+    expected = {"xss_proof"} if selection else set(load_snapshot().profiles) - {"sandbox_only"}
     assert all(profiles == expected for profiles in model.profile_enums)
     if selection is None:
         assert all("scan_profiles" not in item for item in model.metadata)

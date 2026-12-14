@@ -45,6 +45,7 @@ from base_harness.app_research import (
     RunSecretIndexView,
     research_blocked_hosts,
     run_code_sandbox_tool,
+    run_sandbox_input_provider,
     run_secret_matcher,
     run_web_search_tool,
 )
@@ -3436,10 +3437,17 @@ class Harness:
                     scoped_policy.allowed_hosts,
                 ),
             ),
+            # Iter67: networked calls get a per-call proxy session bound to the calling
+            # worker; input_refs mount only that worker's own masked captures.
             run_code_sandbox_tool(
                 proxy_source=proxy_url_source,
                 known_secrets=research_secrets,
                 secret_index=RunSecretIndexView(run_store, run_dir.name),
+                worker_binding=run_store.get_worker_binding,
+                input_provider=run_sandbox_input_provider(
+                    run_store, known_secrets=research_secrets,
+                    secret_index=RunSecretIndexView(run_store, run_dir.name),
+                ),
             ),
         ))
         assert_session_boundary(snapshot, run_registry.names())

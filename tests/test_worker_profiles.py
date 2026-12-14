@@ -51,7 +51,10 @@ def test_planners_share_selection_cards():
     intent = decision_schema(registry, LoopLimits(), 1)["properties"]["intents"]["items"]
     field = task["properties"]["profile_id"]
     iterative = intent["properties"]["profile_id"]
-    snapshot = worker_profiles.load_snapshot()
+    # A planner without a run-level selection sees the default catalog (Iter67: no opt-in
+    # comparison arm such as sandbox_only).
+    snapshot = worker_profiles.load_default_snapshot()
+    assert "sandbox_only" not in snapshot.profiles
     # The one-shot field is the shared field itself; the iterative field adds what each
     # profile's worker has in this run to the same cards (and a note saying so).
     assert field == worker_profiles.planner_profile_field(snapshot)

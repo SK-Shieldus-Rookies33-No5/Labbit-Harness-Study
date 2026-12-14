@@ -33,6 +33,7 @@ prompt-injection signals before it is returned.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import functools
 import ipaddress
@@ -53,7 +54,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from base_harness.redaction import (
     MASK,
@@ -228,21 +229,38 @@ def _parse_proxy(proxy_url: str, *, require_loopback: bool) -> _Proxy:
     )
 
 
+# Preferred first: mapping the caller to itself keeps the child an ordinary user inside the
+# namespace, so file modes (the `0400` inputs) still bind it. `--map-root-user` (older
+# util-linux) makes it namespace root, which bypasses those modes; the Python guard's
+# read-only `inputs/` rule then remains the enforcing layer.
+_NETNS_USER_MAPS = ("--map-current-user", "--map-root-user")
+
+
 @functools.cache
-def netns_available() -> str | None:
-    """Absolute `unshare` path when an unprivileged empty network namespace works, else None."""
+def _netns_prefix() -> tuple[str, ...] | None:
+    """`unshare` argv prefix for an unprivileged empty network namespace, or None."""
     unshare = shutil.which("unshare")
     if unshare is None or not sys.platform.startswith("linux"):
         return None
-    try:
-        probe = subprocess.run(
-            [unshare, "--user", "--map-root-user", "--net", "--", "/bin/true"],
-            env={"PATH": SANDBOX_PATH}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=5, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return unshare if probe.returncode == 0 else None
+    for user_map in _NETNS_USER_MAPS:
+        prefix = (unshare, "--user", user_map, "--net", "--")
+        try:
+            probe = subprocess.run(
+                [*prefix, "/bin/true"],
+                env={"PATH": SANDBOX_PATH}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode == 0:
+            return prefix
+    return None
+
+
+def netns_available() -> str | None:
+    """Absolute `unshare` path when an unprivileged empty network namespace works, else None."""
+    prefix = _netns_prefix()
+    return prefix[0] if prefix is not None else None
 
 
 # ----------------------------------------------------------------------- child guards
@@ -292,6 +310,7 @@ def _install():
         frozenset(("ctypes", "_ctypes")),
         write_flags,
         _install.__code__.co_filename,
+        workdir + sep + "inputs",
     )
 
     deps = (realpath, _os.fspath, sep, _os.PathLike, isinstance, tuple, str, int, bytes, len,
@@ -301,7 +320,8 @@ def _install():
         (realpath, fspath, sep, pathlike, isinstance, tuple_, str_, int_, bytes_, len, any,
          repr, getattr, PermissionError) = deps
         (hosts, endpoints, allow_processes, workdir, read_roots, any_roots, devices,
-         process_events, mutate_events, blocked_modules, write_flags, guard_file) = config
+         process_events, mutate_events, blocked_modules, write_flags, guard_file,
+         inputs) = config
 
         def deny(what):
             raise PermissionError("sandbox: " + what + " is not permitted")
@@ -349,9 +369,12 @@ def _install():
                 return
             mode = args[1] if isinstance(args[1], str_) else ""
             flags = args[2] if isinstance(args[2], int_) and args[2] > 0 else 0
+            writing = any(c in mode for c in "wax+") or flags & write_flags
+            if writing and under(path, (inputs,)):
+                deny("writing a read-only input")
             if under(path, (workdir,)):
                 return
-            if any(c in mode for c in "wax+") or flags & write_flags:
+            if writing:
                 deny("writing outside the sandbox")
             if not under(path, read_roots):
                 deny("file access outside the sandbox")
@@ -365,6 +388,8 @@ def _install():
                     path = resolve(item)
                     if path is not None and not under(path, (workdir,)):
                         deny(event + " outside the sandbox")
+                    if path is not None and under(path, (inputs,)):
+                        deny(event + " on a read-only input")
 
     # partial's func and args are read-only, and replacing hook.__code__ is denied below.
     _sys.addaudithook(_functools.partial(hook, config, deps))
@@ -550,9 +575,19 @@ def _mount_inputs(inputs_dir: Path, input_files: Mapping[str, str | bytes]) -> N
     os.chmod(inputs_dir, 0o500)
 
 
+def _proxy_env_url(proxy: _Proxy, credentials: tuple[str, str] | None) -> str:
+    """The proxy URL the child sees; host-issued session credentials ride in its userinfo."""
+    if credentials is None:
+        return proxy.url
+    scheme, _, netloc = proxy.url.partition("://")
+    user, password = (quote(part, safe="") for part in credentials)
+    return f"{scheme}://{user}:{password}@{netloc}"
+
+
 def _environment(
     *, tmpdir: Path, language: str, proxy: _Proxy | None,
     ca_file: Path | None, guard_dir: Path | None,
+    proxy_credentials: tuple[str, str] | None = None,
 ) -> dict[str, str]:
     env = {
         "PATH": SANDBOX_PATH,
@@ -569,7 +604,7 @@ def _environment(
     if language == "python" and guard_dir is not None:
         env["PYTHONPATH"] = str(guard_dir)
     for name in _PROXY_ENV_NAMES:
-        env[name] = proxy.url if proxy else ""
+        env[name] = _proxy_env_url(proxy, proxy_credentials) if proxy else ""
     if proxy is not None and language == "javascript":
         env["NODE_USE_ENV_PROXY"] = "1"
     if proxy is not None and ca_file is not None:
@@ -684,12 +719,18 @@ def run_code(
     network_isolation: NetworkIsolation = "auto",
     require_loopback_proxy: bool = True,
     allow_subprocess: bool = False,
+    proxy_credentials: tuple[str, str] | None = None,
 ) -> SandboxResult:
     """Run `code` once in an isolated child and return its redacted, bounded result.
 
     Never raises for caller mistakes: validation failures return `status=rejected` with an
     `error_code`, and nothing is spawned. `allow_subprocess` is a host-only switch (tests,
     trusted tooling); the model-facing tool never sets it.
+
+    `proxy_credentials` is a host-issued, per-call (user, password) proxy session (Iter67:
+    it attributes the child's captures to one worker). `proxy_url` itself must still carry
+    no userinfo; the pair is added only to the child's proxy variables, and both values are
+    masked in every returned stream and message.
     """
     started = time.monotonic()
     language = "javascript" if language in {"js", "node"} else language
@@ -730,9 +771,9 @@ def run_code(
         runtime = node_executable or shutil.which("node") or ""
         if not runtime:
             return rejected(SandboxErrorCode.RUNTIME_UNAVAILABLE, "node is not installed")
-    unshare: str | None = None
+    unshare: tuple[str, ...] | None = None
     if proxy is None and network_isolation != "guard":
-        unshare = netns_available()
+        unshare = _netns_prefix()
         if unshare is None and network_isolation == "netns":
             return rejected(SandboxErrorCode.NETNS_UNAVAILABLE, "network namespace unavailable")
     if proxy is not None:
@@ -740,7 +781,18 @@ def run_code(
     else:
         network_mode = NetworkMode.OFFLINE_NETNS if unshare else NetworkMode.OFFLINE_GUARD
 
-    secrets = expand_literal_secrets(known_secrets)
+    if proxy_credentials is not None and (
+        len(proxy_credentials) != 2
+        or not all(isinstance(part, str) and part for part in proxy_credentials)
+    ):
+        return rejected(SandboxErrorCode.INVALID_PROXY_URL, "invalid proxy session credentials")
+    session_secrets: tuple[str, ...] = ()
+    if proxy is not None and proxy_credentials is not None:
+        user, password = proxy_credentials
+        # Raw, percent-encoded and the Basic header token: any form the child could print.
+        basic = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        session_secrets = (password, quote(password, safe=""), user, basic)
+    secrets = expand_literal_secrets((*known_secrets, *session_secrets))
     cap = max(1, int(limits.max_output_bytes))
     tempdir = tempfile.TemporaryDirectory(prefix="bh-sandbox-", ignore_cleanup_errors=True)
     workdir = tempdir.name
@@ -797,11 +849,12 @@ def run_code(
             address_space = False
         os.chmod(guard_dir, 0o500)
         if unshare:
-            argv = [unshare, "--user", "--map-root-user", "--net", "--", *argv]
+            argv = [*unshare, *argv]
 
         env = _environment(
             tmpdir=tmpdir, language=language, proxy=proxy, ca_file=ca_path,
             guard_dir=guard_dir,
+            proxy_credentials=proxy_credentials if proxy is not None else None,
         )
         cpu_s = int(timeout_s) + 1
         try:
