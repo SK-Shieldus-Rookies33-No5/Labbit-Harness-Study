@@ -30,6 +30,7 @@ from base_harness.types import (
     EventType,
     IntentExecutionSummary,
     IntentTask,
+    InventoryApiEndpoint,
     LoginResult,
     RunResult,
     SqliChainRecord,
@@ -626,6 +627,133 @@ def _inventory_record_origin(record: dict[str, Any]) -> tuple[str, str, int] | N
     return _xss_source_origin(str((record.get("request") or {}).get("url", "")))
 
 
+_INVENTORY_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+# Sources that declare a request rather than mention a path (JS request calls, API specs).
+_INVENTORY_REQUEST_SOURCES = frozenset({"javascript", "js_bundle", "openapi"})
+_INVENTORY_VISIT_SOURCES = frozenset({"observed_request", "http"})
+_INVENTORY_PARAMETER = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z")
+_INVENTORY_ENDPOINT_LIMIT = 500
+# api_inventory issues that mean it released no URL (capture or run-wide secret coverage).
+_INVENTORY_WITHHELD_PREFIX = "endpoint candidates withheld"
+
+
+def _api_shaped_path(path: str) -> bool:
+    lowered = path.lower()
+    return (
+        lowered == "/api" or lowered.startswith("/api/") or "/api/" in lowered
+        or "graphql" in lowered
+    )
+
+
+def _inventory_api_endpoints(
+    api_inventories: Sequence[tuple[str, dict[str, Any]]],
+    run_api_inventory_pages: Sequence[tuple[str, dict[str, Any]]],
+    policy: PolicyConfig | None,
+) -> tuple[InventoryApiEndpoint, ...]:
+    """API routes the inventory tools released, for the live frontier (Iter64b).
+
+    Fail closed: an inventory document that withheld its URLs (incomplete capture or run-wide
+    secret coverage, or the run-wide withheld form) contributes nothing, even if it lists rows.
+    A row is kept when its URL is at the document origin, unchanged by masking, inside the
+    policy scope, and either API-shaped or declared as a request by JavaScript or a spec.
+    The frontier normalizes every URL again (`frontier.normalize`) before it becomes a node.
+    """
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def keep(
+        tool: str, origin: object, method: object, url: object, sources: set[str],
+        parameters: Sequence[object], visited: bool,
+    ) -> None:
+        if not isinstance(method, str) or not isinstance(url, str) or not isinstance(origin, str):
+            return
+        origin_key = _xss_candidate_origin(origin)
+        if origin_key is None or _xss_source_origin(url) != origin_key:
+            return
+        parts = urlsplit(url)
+        if parts.query or parts.fragment or mask_text(url) != url:
+            return
+        if policy is not None and policy.url_scope_error("inventory endpoint", url) is not None:
+            return
+        method = method.upper()
+        api_path = _api_shaped_path(parts.path)
+        if method == "UNKNOWN":
+            if not api_path:
+                return
+            method = ""  # resolved below: a concrete method of the same URL, else GET
+        elif method not in _INVENTORY_HTTP_METHODS or (
+            not api_path and not sources & _INVENTORY_REQUEST_SOURCES
+        ):
+            return
+        item = found.setdefault((method, url), {
+            "tool": tool, "params": set(), "visited": False,
+        })
+        item["params"].update(
+            name for name in parameters
+            if isinstance(name, str) and _INVENTORY_PARAMETER.match(name)
+            and not is_sensitive_name(name) and mask_text(name) == name
+        )
+        item["visited"] |= visited
+
+    for _call_id, document in api_inventories:
+        issues = document.get("issues")
+        rows = document.get("endpoints")
+        if (
+            not isinstance(issues, list) or not isinstance(rows, list) or len(rows) > 500
+            or any(
+                not isinstance(issue, str) or issue.startswith(_INVENTORY_WITHHELD_PREFIX)
+                or "secret_coverage_incomplete" in issue
+                for issue in issues
+            )
+        ):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("sources"), list):
+                continue
+            sources = {
+                str(source.get("kind")) for source in row["sources"] if isinstance(source, dict)
+            }
+            keep(
+                "api_inventory", document.get("origin"), row.get("method"), row.get("url"),
+                sources, (), bool(sources & _INVENTORY_VISIT_SOURCES),
+            )
+    for _call_id, document in run_api_inventory_pages:
+        rows = document.get("endpoints")
+        issues = document.get("issues")
+        origin = document.get("origin")
+        if (
+            "withheld_reason" in document or not isinstance(rows, list)
+            or not isinstance(origin, str) or not isinstance(issues, list)
+            or any("secret_coverage_incomplete" in str(issue) for issue in issues)
+        ):
+            continue
+        for row in rows:
+            if (
+                not isinstance(row, dict) or not isinstance(row.get("path"), str)
+                or not row["path"].startswith("/") or row["path"].startswith("//")
+                or not isinstance(row.get("sources"), list)
+                or not isinstance(row.get("query_params"), list)
+            ):
+                continue
+            keep(
+                "run_api_inventory", origin, row.get("method"), origin + row["path"],
+                {str(source) for source in row["sources"]}, row["query_params"],
+                row.get("visited") is True,
+            )
+    concrete = {url for method, url in found if method}
+    # An unknown-method mention of a URL with a concrete method adds nothing; otherwise GET.
+    return tuple(
+        InventoryApiEndpoint(
+            method=method or "GET",
+            url=url,
+            source_tool=item["tool"],
+            parameters=tuple(sorted(item["params"]))[:8],
+            visited=item["visited"],
+        )
+        for (method, url), item in sorted(found.items(), key=lambda pair: (pair[0][1], pair[0][0]))
+        if method or url not in concrete
+    )[:_INVENTORY_ENDPOINT_LIMIT]
+
+
 def _completed_js_inventories(
     inventories: Sequence[tuple[str, dict[str, Any]]],
     masked_transactions: dict[str, dict[str, Any]],
@@ -1005,6 +1133,7 @@ def _summarize_worker(
     api_inventory_failures: Sequence[tuple[str, frozenset[str]]] = (),
     api_inventory_attempts: Sequence[tuple[str, int]] = (),
     api_inventory_omitted_count: int = 0,
+    run_api_inventory_pages: Sequence[tuple[str, dict[str, Any]]] = (),
     e2e_observations: Sequence[E2EObservation] = (),
     candidate_policy: PolicyConfig | None = None,
     login_results: Sequence[LoginResult] = (),
@@ -1284,6 +1413,9 @@ def _summarize_worker(
         inventoried_html_omitted_count=inventoried_html_omitted,
         login_results=tuple(login_results)[:50],
         discoveries=discoveries,
+        discovered_api_endpoints=_inventory_api_endpoints(
+            api_inventories, run_api_inventory_pages, candidate_policy
+        ),
         error=result.error,
         progressed=progressed,
         sqli_chain_records=sqli_chain_records,

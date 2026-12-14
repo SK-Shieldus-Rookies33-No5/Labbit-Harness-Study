@@ -2408,6 +2408,8 @@ _PLANNER_SUMMARY_WITHHELD = frozenset({
     "discoveries", "sqli_chain_records", "sqli_review_records", *_LEDGER_SUMMARY_FIELDS,
     # Iter51: worker proposals reach the planner only as host-screened `pending_proposals`.
     "proposals",
+    # Iter64b: inventory API routes reach the planner only through `frontier_summary`.
+    "discovered_api_endpoints",
 })
 _PLANNER_FINAL_TEXT_CHARS = 1200
 _PLANNER_ERROR_CHARS = 300

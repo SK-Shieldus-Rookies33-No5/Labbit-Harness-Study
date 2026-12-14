@@ -10,9 +10,9 @@ module, so the few normalization rules are restated here.
 Differences from the archive review, on purpose. The live frontier is a work queue rather than
 an evidence ledger: it groups every numeric, UUID and 32/40/64-digit hexadecimal path segment as
 `{id}`, it leaves static assets out, and its states come from planner-visible worker summaries
-(tool activity, captured HTML documents, inventories, verifier records and findings) instead of
-archived responses. A tool activity carries no HTTP status, so a received response counts as a
-visit and only a policy refusal counts as blocked.
+(tool activity, captured HTML documents, inventories and their released API routes, verifier
+records and findings) instead of archived responses. A tool activity carries no HTTP status, so
+a received response counts as a visit and only a policy refusal counts as blocked.
 
 Only a compact projection ever reaches a model: disjoint state counts plus a prioritized top-K of
 unvisited and unassessed templates (`frontier_summary`).
@@ -437,6 +437,15 @@ def build_frontier(
             add(context, "GET", lead.document_url, "discovered")
         for candidate in summary.discovered_bola_candidates:
             add(context, candidate.method, candidate.url, "discovered", "api_endpoint")
+        # Iter64b: routes an inventory tool released. Query names travel as a bare query so
+        # `normalize` applies scope, static-asset, marker and `safe_parameter_name` filters.
+        for endpoint in summary.discovered_api_endpoints:
+            url = endpoint.url
+            if endpoint.parameters:
+                url += "?" + "&".join(endpoint.parameters)
+            add(context, endpoint.method, url, "discovered", "api_endpoint")
+            if endpoint.visited:
+                add(context, endpoint.method, url, "visited", "api_endpoint")
         for document in (*summary.observed_html_documents, *summary.inventoried_html_documents):
             add(context, "GET", document.url, "visited", "page_route")
         for activity in summary.tool_activities:

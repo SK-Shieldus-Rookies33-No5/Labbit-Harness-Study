@@ -1808,6 +1808,22 @@ class BolaHtmlDocument:
 
 
 @dataclass(frozen=True, slots=True)
+class InventoryApiEndpoint:
+    """One in-scope API route an inventory tool released (Iter64b frontier input).
+
+    `url` is `scheme://host/path` without query or fragment; `parameters` holds query parameter
+    names only. `visited` is True when the inventory saw a captured request for the route.
+    `source_tool` is `api_inventory` or `run_api_inventory`.
+    """
+
+    method: str
+    url: str
+    source_tool: str
+    parameters: tuple[str, ...] = ()
+    visited: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class LoginResult:
     """Outcome of one browser login. The account is an opaque hash of origin and user."""
 
@@ -2003,6 +2019,12 @@ class IntentExecutionSummary:
     inventoried_html_omitted_count: int = 0
     login_results: tuple[LoginResult, ...] = ()
     discoveries: tuple[Discovery, ...] = ()
+    # Iter64b: API routes released by api_inventory/run_api_inventory, folded into the live
+    # frontier only (never the planner's prior_summaries). Omitted from serialized output at its
+    # default, so summaries without inventory routes keep their stored and published bytes.
+    discovered_api_endpoints: tuple[InventoryApiEndpoint, ...] = dc_field(
+        default=(), metadata={"omit_default": True}
+    )
     # coverage_sqli inputs: built only from loop attestations of the trusted verifier spec.
     sqli_chain_records: tuple[SqliChainRecord, ...] = ()
     sqli_review_records: tuple[SqliReviewRecord, ...] = ()

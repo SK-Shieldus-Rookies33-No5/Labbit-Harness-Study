@@ -1014,6 +1014,7 @@ class _LoopIntentWorker:
             api_inventory_failures=sink.api_inventory_failures,
             api_inventory_attempts=sink.api_inventory_attempts,
             api_inventory_omitted_count=sink.api_inventory_omitted_count,
+            run_api_inventory_pages=sink.run_api_inventory_pages,
             e2e_observations=sink.e2e_observations,
             candidate_policy=self._candidate_policy,
             login_results=sink.login_results,

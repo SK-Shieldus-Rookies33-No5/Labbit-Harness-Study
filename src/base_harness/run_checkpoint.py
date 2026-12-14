@@ -131,7 +131,7 @@ FIELD_TABLE: dict[str, tuple[str, str]] = {
         "completed_js_inventories bola_read_verifications bola_post_verifications "
         "bola_inventory_pending_fetches bola_completed_script_urls e2e_observations "
         "observed_html_documents inventoried_html_documents login_results discoveries "
-        "sqli_chain_records sqli_review_records proposals",
+        "sqli_chain_records sqli_review_records proposals discovered_api_endpoints",
     ),
     "ToolActivitySummary": (
         "status",
@@ -197,6 +197,10 @@ FIELD_TABLE: dict[str, tuple[str, str]] = {
     "LoginResult": (
         "ok",
         "account_ref",
+    ),
+    "InventoryApiEndpoint": (
+        "visited source_tool",
+        "method url parameters",
     ),
     "Discovery": (
         "in_scope",
@@ -307,7 +311,8 @@ OMITTED_AT_DEFAULT: dict[str, frozenset[str]] = {
     "PlannerDecision": frozenset({"requirement_closures", "proposal_reviews"}),
     "IntentTask": frozenset({"requirement_ids"}),
     # Iter51 core_compat worker proposals.
-    "IntentExecutionSummary": frozenset({"proposals"}),
+    # Iter64b inventory API routes for the live frontier.
+    "IntentExecutionSummary": frozenset({"proposals", "discovered_api_endpoints"}),
 }
 _DATACLASSES: dict[str, type] = {name: getattr(_types, name) for name in FIELD_TABLE}
 _ENUMS: dict[str, type[enum.Enum]] = {
