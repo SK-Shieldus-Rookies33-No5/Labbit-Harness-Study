@@ -92,8 +92,7 @@
       "ptai_version": "1.6.2",
       "approval_url": "https://bank.ctype.cloud/*",
       "methods": [
-        "GET",
-        "POST"
+        "GET"
       ],
       "bundles": [
         "sqli",
