@@ -97,12 +97,12 @@ def load_receipts(receipts_path: Path) -> list[Receipt]:
     if not path.exists():
         return []
     receipts: list[Receipt] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        data = json.loads(stripped)
-        receipts.append(Receipt(**data))
+    # JSON strings can contain Unicode separators such as U+2028. Only physical
+    # newlines delimit JSONL records.
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                receipts.append(Receipt(**json.loads(line)))
     return receipts
 
 

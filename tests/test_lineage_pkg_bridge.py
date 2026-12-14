@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -341,36 +343,6 @@ def test_iter78_p1_p2_regressions(tmp_path: Path):
     with pytest.raises(ValueError, match="scope mismatch"):
         LineageArchiveSink.open_or_restore("run-other", run_dir)
 
-    # 3. Receipt tampering (empty, truncated, reordered) fails closed.
-    t2 = _make_task("r2_extra", intent="e", task="extra")
-    s2 = _make_summary("r2_extra", task="extra")
-    state2 = ExplorationState(
-        run_id="run-topo",
-        decisions=(
-            *state.decisions,
-            PlannerDecision(
-                round_index=2, action=PlannerAction.CONTINUE, summary="r2", intents=(t2,),
-            ),
-        ),
-        summaries=(*state.summaries, s2),
-    )
-    sink.checkpoint_state(state2)
-    assert verify_lineage_archive(run_dir)["ok"] is True
-    orig_lines = sink.receipts_path.read_text(encoding="utf-8").splitlines()
-    assert len(orig_lines) == 2
-
-    # Truncated (2 -> 1)
-    sink.receipts_path.write_text(orig_lines[0] + "\n", encoding="utf-8")
-    assert verify_lineage_archive(run_dir)["ok"] is False
-
-    # Reordered (2, 1)
-    sink.receipts_path.write_text("\n".join(reversed(orig_lines)) + "\n", encoding="utf-8")
-    assert verify_lineage_archive(run_dir)["ok"] is False
-
-    # Empty receipts file
-    sink.receipts_path.write_text("", encoding="utf-8")
-    assert verify_lineage_archive(run_dir)["ok"] is False
-
     # 4. Overview strict final serialized byte limit + projector threshold budget guard.
     many_ledger = [
         {
@@ -452,3 +424,77 @@ def test_iter78_p1_p2_regressions(tmp_path: Path):
     omitted = _cap_tail(assets_payload, "discovered_assets", "discovered_assets_omitted_count", 12)
     assert omitted == 68
     assert assets_payload["discovered_assets_omitted_count"] == 68
+
+
+@pytest.fixture
+def three_editions(tmp_path):
+    sink = LineageArchiveSink("audit", tmp_path)
+    state = ExplorationState(run_id="audit")
+    for rnd in range(1, 4):
+        key = f"item-{rnd}"
+        decision = PlannerDecision(rnd, PlannerAction.CONTINUE, key, (_make_task(key),))
+        state = replace(
+            state,
+            decisions=(*state.decisions, decision),
+            summaries=(*state.summaries, _make_summary(key)),
+        )
+        assert sink.checkpoint_state(state) is not None
+    audit = verify_lineage_archive(tmp_path)
+    assert audit["ok"] is True and audit["receipt_count"] == 3
+    return sink
+
+
+@pytest.mark.parametrize(
+    ("editions", "error"),
+    [
+        (None, "missing or empty"),
+        ((), "missing or empty"),
+        ((1,), "do not match SQLite"),
+        ((2, 1), "not strictly increasing"),
+        ((1, 2, 2, 3), "not strictly increasing"),
+        ((1, 3), "do not match SQLite"),  # latest still matches, middle edition missing
+    ],
+    ids=["missing", "empty", "truncated", "reversed", "duplicate", "gap"],
+)
+def test_verify_requires_all_editions_in_order(three_editions, editions, error):
+    path = three_editions.receipts_path
+    lines = path.read_bytes().splitlines(keepends=True)
+    if editions is None:
+        path.unlink()
+    else:
+        path.write_bytes(b"".join(lines[i - 1] for i in editions))
+    audit = verify_lineage_archive(three_editions.run_dir)
+    assert audit["present"] and audit["ok"] is False
+    assert error in audit["error"]
+
+
+@pytest.mark.parametrize("field", ["scope", "sha256", "count"])
+def test_verify_rejects_forged_middle_receipt(three_editions, field):
+    path = three_editions.receipts_path
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    rows[1][field] = {"scope": "another", "sha256": "0" * 64, "count": 3}[field]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    audit = verify_lineage_archive(three_editions.run_dir)
+    assert audit["present"] and audit["ok"] is False
+    if field == "scope":
+        assert "scope mismatch" in audit["error"]
+    else:
+        assert "unknown receipt" in audit["error"]
+
+
+@pytest.mark.parametrize("scope", ["실행📚", "실행\u2028📚"])
+def test_unicode_archive_survives_detached_restore(tmp_path, scope):
+    key, description = "카드🔎", "색인 café 🌐"
+    sink = LineageArchiveSink(scope, tmp_path / "live")
+    sink.bridge.declare_intent(_make_task(key, task=description))
+    sink.bridge.record_summary(_make_summary(key, evidence_ids=("증거🧾",), transaction_ids=()))
+    expected = sink.bridge.export_history()
+    receipt = sink.checkpoint_state(ExplorationState(run_id=scope))
+    isolated = tmp_path / "copy"
+    shutil.copytree(sink.run_dir, isolated)
+    assert load_receipts(isolated / "private/lineage_receipts.jsonl") == [receipt]
+    restored = LineageArchiveSink.open_or_restore(scope, isolated)
+    assert restored.bridge.export_history() == expected
+    assert restored.bridge.state(key).goal.description == description
+    assert restored.bridge.state(key).current.evidence == ("증거🧾",)
+    assert verify_lineage_archive(isolated)["ok"] is True
