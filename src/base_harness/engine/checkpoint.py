@@ -1158,6 +1158,19 @@ def _classify_tail(
                     raise CheckpointCorrupt("decision")
         except (ValueError, KeyError, TypeError, CheckpointCorrupt) as exc:
             raise RecoveryRefused("checkpoint_corrupt", "dispatch body") from exc
+    # H86/H90/H92a (f1985a1 + 66cab4a): reject duplicate intent IDs across historical
+    # decisions or colliding with pending dispatches before restoring accumulator state.
+    prior_intent_ids: set[str] = set()
+    for prior_decision in states[ACCUMULATOR].collections.get("decisions", ()):
+        if not isinstance(prior_decision, PlannerDecision):
+            continue
+        for prior_intent in prior_decision.intents:
+            if not prior_intent.id or prior_intent.id in prior_intent_ids:
+                raise RecoveryRefused("checkpoint_corrupt", "duplicate intent id")
+            prior_intent_ids.add(prior_intent.id)
+    if prior_intent_ids.intersection(named):
+        raise RecoveryRefused("checkpoint_corrupt", "duplicate intent id")
+
     try:
         compat = json.loads(bytes(meta["compat_json"]))
     except ValueError as exc:

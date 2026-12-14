@@ -296,3 +296,41 @@ def test_environment_requires_configuration_and_never_falls_back_from_pinned_bac
     assert isinstance(build_search_provider_from_env(), SearxngSearchProvider)
     with pytest.raises(ValueError):
         SearxngSearchProvider("file:///tmp")
+
+
+def test_supplement_unresolved_hints_screens_secrets_and_target_hosts():
+    from base_harness.app_research import supplement_unresolved_hints
+    from base_harness.tools.web_search import SearchResult
+
+    seen_queries: list[str] = []
+
+    class FakeProvider:
+        name = "fake"
+
+        def search(self, query: str, *, max_results: int, timeout_s: float):
+            seen_queries.append(query)
+            return [
+                SearchResult(
+                    title="OWASP Reference",
+                    url="https://owasp.org/ref",
+                    snippet="Generic guidance.",
+                    source="fake",
+                )
+            ][:max_results]
+
+    entries = supplement_unresolved_hints(
+        [
+            "bank.ctype.cloud sql error",  # blocked target host
+            "secret-token-xyz header",     # blocked secret
+            "HTTP Strict-Transport-Security header guidance",
+            "HTTP Strict-Transport-Security header guidance",  # duplicate skipped
+        ],
+        secret_matcher=lambda text: "secret-token-xyz" in text,
+        blocked_hosts=("bank.ctype.cloud",),
+        provider=FakeProvider(),
+    )
+    assert seen_queries == ["HTTP Strict-Transport-Security header guidance"]
+    assert len(entries) == 1
+    assert entries[0]["evidence_eligible"] is False
+    assert entries[0]["query"] == "HTTP Strict-Transport-Security header guidance"
+    assert len(entries[0]["results"]) == 1

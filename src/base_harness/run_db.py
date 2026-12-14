@@ -1554,44 +1554,54 @@ class RunDB:
             )
 
     def append_events(self, events):
+        # H94 (e5c2bfc): snapshot and serialize caller-owned event dicts before acquiring the
+        # SQLite write lock so concurrent caller mutation during busy waits cannot alter rows.
+        staged = []
+        for raw_event in events:
+            seq = raw_event.get("seq")
+            if type(seq) is not int or not 0 < seq <= 2**63 - 1:
+                raise ValueError("event seq must be a strictly increasing positive integer")
+            event = raw_event
+            if event["event"] == "worker_event":
+                worker = event.get("data", {}).get("worker_event", {})
+                event = {
+                    **event,
+                    "data": {
+                        "worker_event": {
+                            k: worker[k]
+                            for k in ("seq", "event", "ts", "run_id")
+                            if k in worker
+                        }
+                    },
+                }
+            data = _bounded(json.dumps(event, ensure_ascii=False).encode(), MAX_EVENT)
+            staged.append((
+                seq,
+                event["run_id"],
+                event.get("intent_id", ""),
+                event["event"],
+                event.get("ts"),
+                data.decode(),
+            ))
         with self._v2_write() as db:
             run = self.identity(db)
             db.execute("SAVEPOINT append_events")
             try:
                 (last,) = db.execute("SELECT coalesce(max(seq),0) FROM public_events").fetchone()
-                for event in events:
-                    seq = event.get("seq")
-                    if type(seq) is not int or not 0 < seq <= 2**63 - 1 or seq <= last:
+                for seq, event_run, intent_id, event_name, ts, payload_text in staged:
+                    if seq <= last:
                         raise ValueError("event seq must be a strictly increasing positive integer")
                     last = seq
-                    if event["run_id"] != run:
+                    if event_run != run:
                         raise ValueError("wrong event run")
-                    if event["event"] == "worker_event":
-                        worker = event.get("data", {}).get("worker_event", {})
-                        event = {
-                            **event,
-                            "data": {
-                                "worker_event": {
-                                    k: worker[k]
-                                    for k in ("seq", "event", "ts", "run_id")
-                                    if k in worker
-                                }
-                            },
-                        }
-                    data = _bounded(json.dumps(event, ensure_ascii=False).encode(), MAX_EVENT)
                     db.execute(
                         "INSERT INTO public_events VALUES(?,?,?,?)",
-                        (
-                            event["seq"],
-                            event.get("intent_id", ""),
-                            event["event"],
-                            data.decode(),
-                        ),
+                        (seq, intent_id, event_name, payload_text),
                     )
-                    if event["event"] in ("engine_run_started", "engine_run_finished"):
-                        finished = event["event"] == "engine_run_finished"
+                    if event_name in ("engine_run_started", "engine_run_finished"):
+                        finished = event_name == "engine_run_finished"
                         column = "ended_at" if finished else "started_at"
-                        db.execute(f"UPDATE archive SET {column}=?", (event["ts"],))
+                        db.execute(f"UPDATE archive SET {column}=?", (ts,))
             except BaseException:
                 db.execute("ROLLBACK TO append_events")
                 raise

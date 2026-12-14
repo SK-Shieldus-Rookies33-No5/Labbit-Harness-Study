@@ -378,6 +378,75 @@ def run_sandbox_input_provider(
     return provide
 
 
+_MAX_UNRESOLVED_SEARCH_QUERIES = 5
+_MAX_UNRESOLVED_SEARCH_RESULTS = 3
+
+
+def supplement_unresolved_hints(
+    queries: Sequence[str],
+    *,
+    output_guard: OutputGuard | None = None,
+    secret_matcher: SecretMatcher,
+    blocked_hosts: Sequence[str],
+    provider: WebSearchProvider | None = None,
+    max_queries: int = _MAX_UNRESOLVED_SEARCH_QUERIES,
+    max_results: int = _MAX_UNRESOLVED_SEARCH_RESULTS,
+) -> tuple[dict[str, Any], ...]:
+    """H77 (2a17a63): host-mediated, read-only public search supplement at the unresolved boundary.
+
+    Runs each bounded query through the run's fail-closed `web_search` tool spec (rejecting
+    secrets, target hosts, private IPs, or an unconfigured provider). Every returned entry is
+    explicitly marked `evidence_eligible=False` and never enters findings, evidence, or verdicts.
+    """
+    if not queries or max_queries < 1 or max_results < 1:
+        return ()
+    if output_guard is None:
+        from base_harness.safety import PatternOutputGuard
+
+        output_guard = PatternOutputGuard()
+    capped_queries = min(max_queries, _MAX_UNRESOLVED_SEARCH_QUERIES)
+    capped_results = min(max_results, _MAX_UNRESOLVED_SEARCH_RESULTS)
+    spec = run_web_search_tool(
+        output_guard=output_guard,
+        secret_matcher=secret_matcher,
+        blocked_hosts=blocked_hosts,
+        provider_factory=(
+            (lambda: provider) if provider is not None else build_search_provider_from_env
+        ),
+    )
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    ctx = ToolContext("unresolved-search", "unresolved-search")
+    for raw_query in queries:
+        if len(entries) >= capped_queries:
+            break
+        if not isinstance(raw_query, str):
+            continue
+        query = " ".join(raw_query.split()).strip()
+        if not query or query.lower() in seen:
+            continue
+        seen.add(query.lower())
+        out = spec.handler({"query": query, "max_results": capped_results}, ctx)
+        if isinstance(out, ToolOutput) and out.is_error:
+            continue
+        content = out.content if isinstance(out, ToolOutput) else str(out)
+        try:
+            payload = json.loads(content)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict) or payload.get("error"):
+            continue
+        results = payload.get("results")
+        if not isinstance(results, list) or not results:
+            continue
+        entries.append({
+            "query": query,
+            "evidence_eligible": False,
+            "results": results[:capped_results],
+        })
+    return tuple(entries)
+
+
 __all__ = [
     "CODE_SANDBOX_TOOL",
     "RESEARCH_TOOL_NAMES",
@@ -389,4 +458,5 @@ __all__ = [
     "run_sandbox_input_provider",
     "run_secret_matcher",
     "run_web_search_tool",
+    "supplement_unresolved_hints",
 ]
