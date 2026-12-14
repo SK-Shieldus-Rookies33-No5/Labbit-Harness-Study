@@ -380,10 +380,8 @@ class StablePrefixProjector:
             if not ids:
                 continue
             if len(ids) == 2 and ids[0] != ids[1]:
-                r0 = intent_to_round.get(ids[0])
-                r1 = intent_to_round.get(ids[1])
-                if r0 is None or r1 is None or r0 != r1:
-                    continue
+                # Sharing a round does not resolve conflicting ownership.
+                continue
             owner_id = ids[0]
             if owner_id not in intent_to_round:
                 continue

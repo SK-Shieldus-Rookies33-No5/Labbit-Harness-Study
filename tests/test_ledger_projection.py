@@ -46,8 +46,9 @@ from test_planner_context_folding import (
     unfolded,
 )
 
-from base_harness.context_compaction import compact_planner_payload
+from base_harness.context_compaction import _cap_tail, _hard_bound, compact_planner_payload
 from base_harness.engine import ExplorationEngine
+from base_harness.lineage_pkg_bridge import build_planner_overview
 from base_harness.planner import Planner
 from base_harness.planner.ledger_folding import FOLDED_SUMMARY_KEY, fold_planner_ledger
 from base_harness.planner.projection import (
@@ -695,3 +696,170 @@ def test_stable_prefix_projector_fold_history_sections_bounds_floor_and_keeps_pr
     )
     assert getattr(ledger_projector_for(spec_on), "fold_history_sections", False) is True
     assert getattr(ledger_projector_for(spec_off), "fold_history_sections", True) is False
+
+
+def _overview_payload(count=40):
+    return {
+        "run_id": "실행🌐",
+        "intent_ledger": [
+            {"id": f"작업🚀{i:02d}", "subject": "긴 제목📖", "round": 1}
+            for i in range(count)
+        ],
+    }
+
+
+@pytest.mark.parametrize("budget", [16, 64, 256, 512, 1024, 2048, 8192, 16000])
+def test_overview_budget_covers_final_utf8_including_wrapper(budget):
+    payload = _overview_payload()
+    overview = build_planner_overview(payload, max_bytes=budget)
+    if budget <= 256:
+        # Even the first page cannot fit. PageTooSmall must not escape to the planner.
+        assert overview is None
+        return
+    assert overview["max_bytes"] == budget
+    assert len(wire(overview)) <= budget
+    keys = [row["key"] for row in overview["rows"]]
+    assert keys and keys == [item["id"] for item in payload["intent_ledger"][:len(keys)]]
+    assert overview["truncated"] is (budget < 16000)
+    assert (len(keys) < 40) == overview["truncated"]
+
+
+def test_overview_one_row_exact_wire_boundary():
+    payload = _overview_payload(1)
+    # Three digits in max_bytes on both sides of the boundary.
+    full = build_planner_overview(payload, max_bytes=999)
+    boundary = len(wire(full))
+    assert 100 < boundary < 999
+    assert build_planner_overview(payload, max_bytes=boundary - 1) is None
+    exact = build_planner_overview(payload, max_bytes=boundary)
+    assert len(wire(exact)) == boundary and exact["truncated"] is False
+
+
+@pytest.mark.parametrize("remaining", [0, 32, 128, 512, 1024, 16_000])
+def test_overview_shares_threshold_with_system_and_payload(remaining):
+    payload = _overview_payload()
+    system = len("시스템 문맥🧭".encode()) * 70
+    threshold = system + len(wire(payload)) + remaining
+    projector = StablePrefixProjector(
+        attach_lineage_overview=True, overview_max_bytes=16_000, threshold_bytes=threshold,
+    )
+    out = projector.project(payload, current_round=2, system_bytes=system)
+    assert system + len(wire(out)) <= threshold
+    if remaining <= 128:
+        assert wire(out) == wire(payload)
+    else:
+        overview = out["lineage_working_overview"]
+        assert overview["rows"] and overview["truncated"] is (remaining < 16_000)
+        assert len(wire(overview)) <= overview["max_bytes"] <= remaining
+
+
+def _history(planning):
+    payload = unfolded(long_run(planning - 1), planning)
+    payload["findings"] = [
+        {"intent_id": f"s{rnd}_0", "verdict": "PASS", "check": f"item-{i}",
+         "title": "긴 제목📚" * 45}
+        for rnd in range(1, planning) for i in range(8)
+    ]
+    payload["prior_decisions"] = [
+        {"round_index": rnd, "intent_ids": [c["id"] for c in full_cards(payload, rnd)],
+         "action": "continue", "summary": "요약🔎" * 80}
+        for rnd in range(1, planning)
+    ]
+    payload["discovered_assets"] = [
+        f"https://example.test/긴-경로/{i}" for i in range(73 + planning)
+    ]
+    return payload
+
+
+def test_all_four_section_prefixes_survive_rounds_between_folds_and_recall():
+    projector = StablePrefixProjector(fold_history_sections=True, attach_lineage_overview=True)
+    sections = ("intent_ledger", "findings", "prior_decisions", "discovered_assets")
+    previous = {}
+    for planning in range(5, 10):
+        payload = _history(planning)
+        original = wire(payload)
+        # Only turn 7 crosses the limit. The savings also leave room for an overview.
+        limit = len(original) - 1 if planning == 7 else 1_000_000
+        out = projector.project(payload, current_round=planning, threshold_bytes=limit)
+        assert wire(payload) == original
+        assert len(wire(out)) <= limit
+        assert out["lineage_working_overview"]["counts"]["current"] == 5 * (planning - 1)
+        for section in sections:
+            if previous and planning != 7:
+                prefix = previous[section]
+                assert wire(out[section][:len(prefix)]) == wire(prefix), (section, planning)
+            if planning < 7:
+                assert wire(out[section]) == wire(payload[section])
+        if planning >= 7:
+            assert out["intent_ledger"][0]["folded_round"] == 1
+            assert out["findings"][0]["folded_findings_round"] == 1
+            assert out["prior_decisions"][0]["folded_decision_round"] == 1
+            assert out["discovered_assets"][0]["range"] == [0, 32]
+            recalled = projector.recall(out, payload, 1)
+            assert wire(recalled[RECALLED_KEY]["cards"]) == wire(full_cards(payload, 1))
+            assert wire({k: v for k, v in recalled.items() if k != RECALLED_KEY}) == wire(out)
+        previous = out
+
+
+@pytest.mark.parametrize("section,field", [
+    ("intent_ledger", "subject"), ("findings", "title"),
+    ("prior_decisions", "summary"), ("discovered_assets", None),
+])
+def test_changed_history_invalidates_cached_marker_until_original_returns(section, field):
+    payload = _history(7)
+    projector = StablePrefixProjector(fold_history_sections=True, threshold_bytes=1)
+    first = projector.project(payload, current_round=7)
+    assert wire(first[section][0]) != wire(payload[section][0])
+    changed = copy.deepcopy(payload)
+    if field is None:
+        changed[section][0] = "edited"
+    else:
+        changed[section][0][field] = "edited"
+    after = projector.project(changed, current_round=8, threshold_bytes=1_000_000)
+    assert wire(after[section]) == wire(changed[section])
+    if section == "intent_ledger":
+        for dependent in ("findings", "prior_decisions"):
+            assert wire(after[dependent]) == wire(changed[dependent])
+    restored = projector.project(payload, current_round=9, threshold_bytes=1_000_000)
+    assert wire(restored[section]) == wire(first[section])
+
+
+@pytest.mark.parametrize("verdict,source", [
+    ("FAIL", "s1_0"), ("PASS", "s1_1"), ("PASS", "s5_0"), ("PASS", "unknown"),
+])
+def test_fail_or_conflicting_owner_stays_live_beside_foldable_findings(verdict, source):
+    payload = _history(7)
+    guarded = dict(payload["findings"][0], verdict=verdict, source_intent_id=source)
+    payload["findings"][0]["source_intent_id"] = "s1_0"  # agreeing owners still fold
+    payload["findings"].insert(1, guarded)
+    projector = StablePrefixProjector(fold_history_sections=True, threshold_bytes=1)
+    out = projector.project(payload, current_round=7)
+    marker, live = out["findings"][:2]
+    assert marker["folded_findings_round"] == 1 and marker["count"] == 8
+    assert wire(live) == wire(guarded)
+
+
+def test_compaction_counts_original_items_when_dropping_real_markers():
+    payload = _history(7)
+    projector = StablePrefixProjector(fold_history_sections=True, threshold_bytes=1)
+    out = projector.project(payload, current_round=7)
+    assert out["discovered_assets"][0]["count"] == 32
+    assert out["findings"][0]["count"] == 8
+    # 80 assets and 48 non-FAIL findings, with some omissions from an earlier pass.
+    out.update(discovered_assets_omitted_count=3, findings_omitted_count=2)
+    direct = copy.deepcopy(out)
+    assert _cap_tail(direct, "discovered_assets", "discovered_assets_omitted_count", 12) == 68
+    assert direct["discovered_assets_omitted_count"] == 71
+    assert _hard_bound(direct) == 28
+    assert direct["findings_omitted_count"] == 30
+    assert sum(g["count"] for g in direct["findings_omitted_summary"]) == 28
+    assert _hard_bound(direct) == 0
+
+    compacted = compact_planner_payload(out, target_tokens=1)
+    assert compacted.strategy == "hard_bound"
+    final = compacted.payload
+    assert final["discovered_assets"] == payload["discovered_assets"][-12:]
+    assert final["discovered_assets_omitted_count"] == 71
+    assert len(final["findings"]) == 20
+    assert final["findings_omitted_count"] == 30
+    assert sum(g["count"] for g in final["findings_omitted_summary"]) == 28
