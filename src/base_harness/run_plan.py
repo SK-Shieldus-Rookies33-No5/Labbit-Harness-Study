@@ -577,7 +577,11 @@ def run_experiment(
             dataclasses.replace(selections, judge=("disabled", None))
         )
     )
-    if bola_use_http_proxy:
+    needs_sandbox_proxy = (
+        cfg.worker_profiles is not None and "sandbox_only" in cfg.worker_profiles
+    )
+    use_http_proxy = bola_use_http_proxy or needs_sandbox_proxy
+    if use_http_proxy:
         try:
             proxy_config = ProxyConfig(
                 bind_host="127.0.0.1", bind_port=0, allow_non_loopback=False,
@@ -587,7 +591,7 @@ def run_experiment(
                 max_response_body_bytes=min(base_config.tools.max_response_bytes, 1_000_000),
             )
         except ProxyConfigError as exc:
-            raise ExperimentError(f"invalid BOLA proxy configuration: {exc}") from exc
+            raise ExperimentError(f"invalid HTTP proxy configuration: {exc}") from exc
     if capture_model_exchanges is not None:
         base_config = dataclasses.replace(
             base_config, capture_model_exchanges=capture_model_exchanges
@@ -630,6 +634,10 @@ def run_experiment(
         record["bola_proxy"] = {
             "bind_host": "127.0.0.1", "bind_port": "ephemeral",
             "upstream_ca_file": proxy_config.upstream_ca_file if proxy_config else None,
+        }
+    elif needs_sandbox_proxy:
+        record["sandbox_proxy"] = {
+            "bind_host": "127.0.0.1", "bind_port": "ephemeral",
         }
     if auto_approve_in_scope:
         record["permission_approval"] = "auto_in_scope"
@@ -706,7 +714,7 @@ def run_experiment(
     )
     harness = Harness(
         harness_config, model=model,
-        use_http_proxy=bola_use_http_proxy,
+        use_http_proxy=use_http_proxy,
         proxy_config=proxy_config,
         private_sqlmap=(
             (cfg.private_sqlmap.executable, cfg.private_sqlmap.max_requests,
