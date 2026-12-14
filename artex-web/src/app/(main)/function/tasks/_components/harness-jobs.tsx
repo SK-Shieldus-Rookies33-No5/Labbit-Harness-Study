@@ -46,6 +46,13 @@ import {
   remainingRunSeconds,
   resetForExplicitNewRun,
   type StartFlowState,
+  coverageUnlockLabels,
+  type HarnessServerOptions,
+  parseServerOptions,
+  runOptionLabels,
+  serverOptionLabels,
+  startNoticeLines,
+  startRefusalLines,
   verificationOptionLabels,
 } from "@/lib/harness-jobs";
 import { workerScopeDisplay, xssCredentialsAvailable } from "@/lib/scan-profiles";
@@ -106,6 +113,7 @@ export function HarnessJobsPanel({
 }) {
   const [jobs, setJobs] = React.useState<HarnessJobSummary[]>([]);
   const [invalidJobs, setInvalidJobs] = React.useState<HarnessInvalidJob[]>([]);
+  const [serverOptions, setServerOptions] = React.useState<HarnessServerOptions | null>(null);
   const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
   const [providersUnavailable, setProvidersUnavailable] = React.useState(false);
   const [workerProfiles, setWorkerProfiles] = React.useState<WorkerProfile[] | null>(null);
@@ -173,7 +181,7 @@ export function HarnessJobsPanel({
         setLoadError("하네스 작업 서버에 연결할 수 없습니다.");
         return;
       }
-      const jobsJson = (await jobsRes.json()) as { jobs?: unknown[]; invalid_jobs?: unknown };
+      const jobsJson = (await jobsRes.json()) as { jobs?: unknown[]; invalid_jobs?: unknown; server_options?: unknown };
       const runsJson = (await runsRes.json()) as { runs?: unknown[] };
       const providerCatalog = parseProviderCatalog(provRes.ok, provRes.ok ? await provRes.json().catch(() => null) : null);
       if (!isLatest()) return;
@@ -181,6 +189,7 @@ export function HarnessJobsPanel({
       const validRuns = Array.isArray(runsJson.runs) ? runsJson.runs.filter(isHarnessRunSnapshot) : [];
       setJobs(validJobs);
       setInvalidJobs(parseInvalidJobs(jobsJson.invalid_jobs));
+      setServerOptions(parseServerOptions(jobsJson.server_options));
       setRuns(validRuns);
       // A transient failed refresh keeps the catalog already loaded (an open sheet keeps its options).
       setProviders((previous) => nextProviderCatalog(previous, providerCatalog));
@@ -230,6 +239,8 @@ export function HarnessJobsPanel({
 
   const selectedJob = jobs.find((item) => item.job_id === selectedJobId) ?? null;
   const canEditAttachments = Boolean(selectedJob && !readingAttachments && !analysis.busy && canSubmitNewStart(flow));
+  // The jobs server refuses these starts (write_policy, checklist_pdf, contract_checks): run-plan only.
+  const startRefusals = selectedJob ? startRefusalLines(selectedJob) : [];
 
   async function handleAttachFiles(event: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.currentTarget.files ?? []);
@@ -541,6 +552,42 @@ export function HarnessJobsPanel({
                         <dd className="inline font-mono">{profileOverrideSummary(selectedJob)}</dd>
                       </div>
                     )}
+                    {runOptionLabels(selectedJob).length > 0 && (
+                      <div className="sm:col-span-2">
+                        <dt className="inline font-medium">실행 옵션 (파일 전용): </dt>
+                        <dd className="inline-flex flex-wrap gap-1 align-middle">
+                          {runOptionLabels(selectedJob).map((label) => (
+                            <Badge key={label} variant="outline" className="font-normal">
+                              {label}
+                            </Badge>
+                          ))}
+                        </dd>
+                      </div>
+                    )}
+                    {coverageUnlockLabels(selectedJob).length > 0 && (
+                      <div className="sm:col-span-2">
+                        <dt className="inline font-medium">Coverage Unlock: </dt>
+                        <dd className="inline-flex flex-wrap gap-1 align-middle">
+                          {coverageUnlockLabels(selectedJob).map((label) => (
+                            <Badge key={label} variant="outline" className="font-normal">
+                              {label}
+                            </Badge>
+                          ))}
+                        </dd>
+                      </div>
+                    )}
+                    {serverOptionLabels(serverOptions).length > 0 && (
+                      <div className="sm:col-span-2">
+                        <dt className="inline font-medium">작업 서버 실행 방식: </dt>
+                        <dd className="inline-flex flex-wrap gap-1 align-middle">
+                          {serverOptionLabels(serverOptions).map((label) => (
+                            <Badge key={label} variant="secondary" className="font-normal">
+                              {label}
+                            </Badge>
+                          ))}
+                        </dd>
+                      </div>
+                    )}
                     {verificationOptionLabels(selectedJob).length > 0 && (
                       <div className="sm:col-span-2">
                         <dt className="inline font-medium">검증 옵션: </dt>
@@ -562,6 +609,16 @@ export function HarnessJobsPanel({
                       </div>
                     )}
                   </dl>
+                  {startRefusals.map((line) => (
+                    <p key={line} role="alert" className="text-destructive text-xs">
+                      {line}
+                    </p>
+                  ))}
+                  {startNoticeLines(selectedJob).map((line) => (
+                    <p key={line} className="text-muted-foreground text-xs">
+                      {line}
+                    </p>
+                  ))}
                 </div>
               )}
 
@@ -570,7 +627,7 @@ export function HarnessJobsPanel({
                   <Button
                     type="button"
                     onClick={() => void handleStartNewRun()}
-                    disabled={!canEditAttachments}
+                    disabled={!canEditAttachments || startRefusals.length > 0}
                   >
                     <PlayIcon />
                     {flow.phase === "submitting" ? "시작 요청 전송 중…" : "선택한 설정으로 점검 시작"}
@@ -618,7 +675,7 @@ export function HarnessJobsPanel({
               <PdfAnalysisControls
                 documents={attachments.flatMap((file, index) => "media_type" in file ?
                   [{ id: documentIdAt(index), name: file.name, position: index + 1 }] : [])}
-                disabled={!canEditAttachments}
+                disabled={!canEditAttachments || startRefusals.length > 0}
                 onAnalyze={(selection) => void handleStartNewRun(selection)}
                 start
               />

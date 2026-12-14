@@ -16,6 +16,7 @@ export const PROMPT_LAYER_IDS = [
   "sqli_core",
   "sqli_source_review",
   "sqli_live",
+  "oracle_live",
 ] as const;
 export type PromptLayerId = (typeof PROMPT_LAYER_IDS)[number];
 export type PromptLayers = typeof LEGACY_FULL | PromptLayerId[];
@@ -45,6 +46,16 @@ export type WorkerProfile = {
   selection: Selection | null;
   deletable: boolean;
   editable: boolean;
+  /**
+   * Opt-in comparison arm (backend `STANDALONE_PROFILE_IDS`, e.g. sandbox_only): left out of a
+   * run that omits worker_profiles, and valid when selected alone. False on older servers.
+   */
+  comparison_arm: boolean;
+  /**
+   * Sandbox-first profile (backend `SANDBOX_PROXY_PROFILE_IDS`): its code_sandbox network needs
+   * run-plan's recording proxy, which the jobs server never starts. False on older servers.
+   */
+  requires_recording_proxy: boolean;
 };
 
 export type LayerMode = "legacy_full" | "custom";
@@ -131,6 +142,9 @@ export function parseWorkerProfile(value: unknown): WorkerProfile | null {
   // Older servers omit the key; their profiles are all ungrouped.
   if (!(p.group === undefined || p.group === null || (typeof p.group === "string" && PROFILE_ID.test(p.group))))
     return null;
+  // Older servers omit both flags.
+  if (![p.comparison_arm, p.requires_recording_proxy].every((flag) => flag === undefined || typeof flag === "boolean"))
+    return null;
   return {
     id: p.id,
     group: typeof p.group === "string" ? p.group : null,
@@ -141,6 +155,8 @@ export function parseWorkerProfile(value: unknown): WorkerProfile | null {
     selection,
     deletable: p.deletable,
     editable: p.editable,
+    comparison_arm: p.comparison_arm === true,
+    requires_recording_proxy: p.requires_recording_proxy === true,
   };
 }
 

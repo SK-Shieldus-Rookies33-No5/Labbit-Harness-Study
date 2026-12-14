@@ -242,14 +242,154 @@ export function verificationOptionLabels(
   return labels;
 }
 
-/** `budgets.context_mode` values (RFC v6 section 8); the server refuses any other value. */
-export const CONTEXT_MODES = ["legacy", "intent_lineage"] as const;
+/**
+ * `budgets.context_mode` values (backend `types.CONTEXT_MODES`: RFC v6 section 8 and the Iter53
+ * pi_compaction A/B baseline); the server refuses any other value. A mode missing here would
+ * open as "legacy" in the editor and silently switch the stored job back on save.
+ */
+export const CONTEXT_MODES = ["legacy", "intent_lineage", "pi_compaction"] as const;
 export type ContextMode = (typeof CONTEXT_MODES)[number];
 
 export const CONTEXT_MODE_LABELS: Record<ContextMode, string> = {
   legacy: "레거시 (legacy)",
   intent_lineage: "인텐트 리니지 (intent_lineage)",
+  pi_compaction: "Pi 압축 비교군 (pi_compaction)",
 };
+
+/**
+ * 실험 파일 전용 플래너·실행 옵션(Iter49-54). 서버가 실제 적용값을 항상 보낸다. 읽기 전용 표시이며
+ * 편집 저장 때 보내지 않는다(서버가 저장본 값을 유지한다).
+ */
+export interface HarnessRunOptions {
+  /** `sliding_window`(기본) | `stable_prefix`. */
+  ledger_projection: string;
+  ledger_fold_threshold_bytes: number | null;
+  core_compat: boolean;
+  /** `default`(기본) | `compact_schema`. */
+  planner_prompt_mode: string;
+  run_notes: boolean;
+  /** `pi_compaction` 설정 블록이 선언되었는지(값은 파일에만 있다). */
+  pi_compaction: boolean;
+  /** `requirements`(U1..Un) 개수. */
+  requirements: number;
+}
+
+/** Coverage Unlock 선언 요약. 계정·경로는 서버가 보내지 않는다. */
+export interface HarnessCoverageUnlock {
+  passive_http_verify: boolean;
+  auth_token_tamper_verify: boolean;
+  write_policy: {
+    mode: string;
+    lab_confirmed: boolean;
+    allow_rules: number;
+    value_transfer_rules: number;
+    max_writes_total: number;
+  } | null;
+}
+
+/** 작업 서버 프로세스의 시작 플래그(작업 설정이 아니다). `/jobs` 목록 응답의 `server_options`. */
+export interface HarnessServerOptions {
+  /** 각 실행의 effective 기록에 남는 값: `auto_in_scope` | `interactive` | `none`. */
+  permission_approval: string;
+  /** `--judge-on-cancel`: 취소된 실행도 증거가 있으면 Judge 를 실행한다. */
+  judge_on_cancel: boolean;
+  /** 작업 서버는 녹화 프록시를 띄우지 않는다(항상 false). */
+  recording_proxy: boolean;
+}
+
+const LEDGER_PROJECTION_DEFAULT = "sliding_window";
+const PLANNER_PROMPT_MODE_DEFAULT = "default";
+
+/** 기본값이 아닌 실행 옵션만 표시 문구로. 기본값만 쓰는 작업은 빈 배열. */
+export function runOptionLabels(job: Pick<HarnessJobSummary, "run_options">): string[] {
+  const options = job.run_options;
+  if (!options) return [];
+  const labels: string[] = [];
+  if (options.ledger_projection !== LEDGER_PROJECTION_DEFAULT) {
+    const threshold = options.ledger_fold_threshold_bytes;
+    labels.push(
+      `원장 투영: ${options.ledger_projection}${threshold != null ? ` (접기 ${threshold}바이트)` : ""}`,
+    );
+  }
+  if (options.core_compat) labels.push("코어 호환 (core_compat)");
+  if (options.planner_prompt_mode !== PLANNER_PROMPT_MODE_DEFAULT) {
+    labels.push(`플래너 프롬프트: ${options.planner_prompt_mode}`);
+  }
+  if (options.run_notes) labels.push("워커 공유 노트 (run_notes)");
+  if (options.pi_compaction) labels.push("Pi 압축 설정 (pi_compaction)");
+  if (options.requirements > 0) labels.push(`실행 요구사항 ${options.requirements}개 (requirements)`);
+  return labels;
+}
+
+/** 켜진 Coverage Unlock 선언의 표시 문구. */
+export function coverageUnlockLabels(job: Pick<HarnessJobSummary, "coverage_unlock">): string[] {
+  const unlock = job.coverage_unlock;
+  if (!unlock) return [];
+  const labels: string[] = [];
+  if (unlock.passive_http_verify) labels.push("수동 HTTP 검증 (passive_http_verify)");
+  if (unlock.auth_token_tamper_verify) labels.push("인증 토큰 변조 검증 (auth_token_tamper_verify)");
+  const policy = unlock.write_policy;
+  if (policy) {
+    labels.push(
+      `쓰기 정책: ${policy.mode}${policy.lab_confirmed ? " · 랩 확인" : ""} (허용 규칙 ${policy.allow_rules}개, 총 ${policy.max_writes_total}회)`,
+    );
+  }
+  return labels;
+}
+
+const START_REFUSAL_TEXT: Record<string, string> = {
+  contract_checks_unsupported: "contract_checks 를 선언한 작업은 run-plan 으로만 시작합니다.",
+  checklist_pdf_unsupported: "checklist_pdf 를 선언한 작업은 run-plan 으로만 시작합니다.",
+  write_policy_unsupported: "write_policy 를 선언한 작업은 run-plan 으로만 시작합니다.",
+};
+const START_NOTICE_TEXT: Record<string, string> = {
+  sandbox_proxy_unavailable:
+    "샌드박스 우선 프로필(sandbox_only·sandbox_recon)을 선택했지만 작업 서버는 녹화 프록시를 띄우지 않습니다. " +
+    "code_sandbox 네트워크 호출은 proxy_required 로 거부되고, 범위 내 POST 허용은 run-plan --auto-approve-in-scope 실행에서만 적용됩니다.",
+};
+
+/** 작업 서버가 이 작업의 시작을 거부할 사유(서버 예측). 비어 있으면 시작할 수 있다. */
+export function startRefusalLines(job: Pick<HarnessJobSummary, "start_refusals">): string[] {
+  return (job.start_refusals ?? []).map((code) => START_REFUSAL_TEXT[code] ?? `작업 서버에서 시작할 수 없습니다 (${code}).`);
+}
+
+/** 시작은 되지만 run-plan 보다 기능이 줄어드는 경우의 안내. */
+export function startNoticeLines(job: Pick<HarnessJobSummary, "start_notices">): string[] {
+  return (job.start_notices ?? []).map((code) => START_NOTICE_TEXT[code] ?? code);
+}
+
+const PERMISSION_APPROVAL_LABEL: Record<string, string> = {
+  auto_in_scope: "범위 내 자동 승인 (--auto-approve-in-scope)",
+  interactive: "대화형 승인",
+  none: "승인 없음",
+};
+
+/** `/jobs` 응답의 `server_options`; 형태가 맞지 않거나 없으면(구 서버) null. */
+export function parseServerOptions(value: unknown): HarnessServerOptions | null {
+  const options = plainRecord(value);
+  if (
+    !options ||
+    typeof options.permission_approval !== "string" ||
+    typeof options.judge_on_cancel !== "boolean" ||
+    typeof options.recording_proxy !== "boolean"
+  )
+    return null;
+  return {
+    permission_approval: options.permission_approval,
+    judge_on_cancel: options.judge_on_cancel,
+    recording_proxy: options.recording_proxy,
+  };
+}
+
+/** 작업 서버의 시작 플래그 표시 문구. */
+export function serverOptionLabels(options: HarnessServerOptions | null): string[] {
+  if (!options) return [];
+  return [
+    `권한 승인: ${PERMISSION_APPROVAL_LABEL[options.permission_approval] ?? options.permission_approval}`,
+    options.judge_on_cancel ? "취소 시 Judge 실행 (--judge-on-cancel)" : "취소 시 Judge 미실행",
+    options.recording_proxy ? "녹화 프록시 사용" : "녹화 프록시 없음 (샌드박스 네트워크·범위 내 POST 는 run-plan 전용)",
+  ];
+}
 
 export function isContextMode(value: unknown): value is ContextMode {
   return typeof value === "string" && (CONTEXT_MODES as readonly string[]).includes(value);
@@ -352,6 +492,14 @@ export interface HarnessJobSummary {
   verification_options?: HarnessVerificationOptions | null;
   /** 호스트 검증기가 확인하지 않은 모델 판정의 수용 방식(admit/review_only). */
   llm_admission?: string;
+  /** 실험 파일 전용 플래너·실행 옵션(읽기 전용). 구 서버는 생략한다. */
+  run_options?: HarnessRunOptions;
+  /** Coverage Unlock 선언 요약(읽기 전용). 구 서버는 생략한다. */
+  coverage_unlock?: HarnessCoverageUnlock;
+  /** 작업 서버 시작이 거부될 사유 코드(예: `write_policy_unsupported`). */
+  start_refusals?: string[];
+  /** 시작은 되지만 기능이 줄어드는 사유 코드(예: `sandbox_proxy_unavailable`). */
+  start_notices?: string[];
   /** 저장본과 현재 제공자 카탈로그에서 서버가 계산한 편집 가능 여부. */
   edit_guards?: HarnessJobEditGuards;
 }
@@ -795,6 +943,33 @@ function validVerificationOptions(value: unknown): boolean {
   );
 }
 
+function validRunOptions(value: unknown): boolean {
+  const options = plainRecord(value);
+  return (
+    !!options &&
+    typeof options.ledger_projection === "string" &&
+    (options.ledger_fold_threshold_bytes === null || Number.isInteger(options.ledger_fold_threshold_bytes)) &&
+    typeof options.planner_prompt_mode === "string" &&
+    [options.core_compat, options.run_notes, options.pi_compaction].every((flag) => typeof flag === "boolean") &&
+    Number.isInteger(options.requirements)
+  );
+}
+
+function validCoverageUnlock(value: unknown): boolean {
+  const unlock = plainRecord(value);
+  if (!unlock) return false;
+  const policy = plainRecord(unlock.write_policy);
+  return (
+    typeof unlock.passive_http_verify === "boolean" &&
+    typeof unlock.auth_token_tamper_verify === "boolean" &&
+    (unlock.write_policy === null ||
+      (!!policy &&
+        typeof policy.mode === "string" &&
+        typeof policy.lab_confirmed === "boolean" &&
+        [policy.allow_rules, policy.value_transfer_rules, policy.max_writes_total].every(Number.isInteger)))
+  );
+}
+
 export function isHarnessJobSummary(value: unknown): value is HarnessJobSummary {
   const item = plainRecord(value);
   if (!item) return false;
@@ -824,7 +999,15 @@ export function isHarnessJobSummary(value: unknown): value is HarnessJobSummary 
     (item.edit_guards === undefined || validEditGuards(item.edit_guards)) &&
     (item.xss_browser == null || validBrowser(item.xss_browser)) &&
     (item.verification_options == null || validVerificationOptions(item.verification_options)) &&
-    [item.worker_profiles, item.worker_profiles_resolved, item.planner_guidance].every(
+    (item.run_options === undefined || validRunOptions(item.run_options)) &&
+    (item.coverage_unlock === undefined || validCoverageUnlock(item.coverage_unlock)) &&
+    [
+      item.worker_profiles,
+      item.worker_profiles_resolved,
+      item.planner_guidance,
+      item.start_refusals,
+      item.start_notices,
+    ].every(
       (v) => v === undefined || stringList(v),
     ) &&
     [item.revision, item.llm_admission].every((v) => v === undefined || typeof v === "string") &&

@@ -14,6 +14,7 @@ import {
   sectionKey,
 } from "./worker-profiles.ts";
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 const card = {
@@ -34,7 +35,20 @@ const profile = (overrides = {}) => ({
   ...overrides,
 });
 
-test("seven canonical prompt layers with base first", () => {
+// The backend is the source of truth: `base_harness/prompts.py` LAYER_ORDER and the shipped
+// `profiles/workers/*.json`. A layer missing here makes the whole catalog unparseable (Iter81:
+// pentest_oracle's `oracle_live` broke the Worker Profiles page and the job sheet's catalog).
+const repoRoot = new URL("../../../", import.meta.url);
+
+function backendLayerOrder() {
+  const source = readFileSync(new URL("src/base_harness/prompts.py", repoRoot), "utf-8");
+  const block = /^LAYER_ORDER: tuple\[str, \.\.\.\] = \(([\s\S]*?)^\)/m.exec(source);
+  assert.ok(block, "LAYER_ORDER not found in prompts.py");
+  return [...block[1].matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
+}
+
+test("canonical prompt layers match the backend LAYER_ORDER with base first", () => {
+  assert.deepEqual(PROMPT_LAYER_IDS, backendLayerOrder());
   assert.deepEqual(PROMPT_LAYER_IDS, [
     "base",
     "web_common",
@@ -43,6 +57,7 @@ test("seven canonical prompt layers with base first", () => {
     "sqli_core",
     "sqli_source_review",
     "sqli_live",
+    "oracle_live",
   ]);
   assert.deepEqual(canonicalLayers(["sqli_live", "xss"]), ["base", "xss", "sqli_live"]);
   assert.deepEqual(canonicalLayers(["unknown"]), ["base"]);
@@ -186,4 +201,37 @@ test("section keys and DOM ids never collide with a group named like the fallbac
   assert.equal(new Set(ids).size, ids.length);
   assert.equal(sectionKey({ id: "ungrouped" }), "group:ungrouped");
   assert.equal(sectionDomId(null), "section-ungrouped");
+});
+
+test("every shipped worker profile parses as the server lists it", () => {
+  const dir = new URL("profiles/workers/", repoRoot);
+  const files = readdirSync(dir).filter((name) => name.endsWith(".json"));
+  assert.ok(files.length > 0);
+  for (const name of files) {
+    const raw = JSON.parse(readFileSync(new URL(name, dir), "utf-8"));
+    // The shape `list_worker_profiles` sends for a file (prompt_layers absent = legacy_full).
+    const listed = {
+      id: raw.id,
+      group: raw.group ?? null,
+      allowed_tools: raw.allowed_tools ?? null,
+      private_tools: raw.private_tools ?? [],
+      skill_paths: raw.skill_paths ?? [],
+      prompt_layers: raw.prompt_layers ?? LEGACY_FULL,
+      selection: raw.selection ?? null,
+      deletable: false,
+      editable: true,
+    };
+    assert.notEqual(parseWorkerProfile(listed), null, name);
+  }
+});
+
+test("comparison-arm and recording-proxy flags default to false for older servers", () => {
+  const parsed = parseWorkerProfile(profile());
+  assert.equal(parsed?.comparison_arm, false);
+  assert.equal(parsed?.requires_recording_proxy, false);
+  const arm = parseWorkerProfile(profile({ id: "sandbox_only", comparison_arm: true, requires_recording_proxy: true }));
+  assert.equal(arm?.comparison_arm, true);
+  assert.equal(arm?.requires_recording_proxy, true);
+  assert.equal(parseWorkerProfile(profile({ comparison_arm: "yes" })), null);
+  assert.equal(parseWorkerProfile(profile({ requires_recording_proxy: 1 })), null);
 });
