@@ -160,9 +160,9 @@ def test_lineage_direct_reference_and_locked_git_revision():
     root = Path(__file__).resolve().parents[1]
     config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     url = "https://github.com/ctype-lab/intent-lineage.git"
-    assert f"intent-lineage @ git+{url}@v0.5.0" in config["project"]["dependencies"]
+    assert f"intent-lineage @ git+{url}@v0.7.1" in config["project"]["dependencies"]
     assert config["tool"]["hatch"]["metadata"]["allow-direct-references"] is True
     lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
     package, = [p for p in lock["package"] if p["name"] == "intent-lineage"]
-    assert package["version"] == "0.5.0"
-    assert package["source"]["git"] == f"{url}?tag=v0.5.0#8282f19866c21c9d752853560981feca7057ed89"
+    assert package["version"] == "0.7.1"
+    assert package["source"]["git"] == f"{url}?tag=v0.7.1#d924b6ed0414c17d26f4b79a017d7ff66eed8b6e"
