@@ -8,7 +8,9 @@ independent `intent_lineage` package (`Lineage`, `Overview`, `Receipt`, `save`, 
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -59,15 +61,13 @@ def _clean_text(value: str | None, fallback: str) -> str:
 
 def _clean_evidence(values: Iterable[str]) -> tuple[str, ...]:
     seen: set[str] = set()
-    out: list[str] = []
     for raw in values:
         if not isinstance(raw, str):
             continue
         item = raw.strip()
-        if item and item not in seen:
+        if item:
             seen.add(item)
-            out.append(item)
-    return tuple(out)
+    return tuple(sorted(seen))
 
 
 def _summary_payload(summary: IntentExecutionSummary) -> dict[str, Any]:
@@ -112,13 +112,14 @@ class LineagePackageBridge:
     def __init__(self, scope: str, *, lineage: Lineage | None = None) -> None:
         self._lineage = lineage if lineage is not None else Lineage(scope)
         self._tickets: dict[str, Ticket] = {}
+        self._active_keys: set[str] = {row.key for row in self._lineage.overview().rows}
 
     @property
     def lineage(self) -> Lineage:
         return self._lineage
 
     def known_keys(self) -> set[str]:
-        return {row.key for row in self._lineage.overview().rows}
+        return set(self._active_keys)
 
     def state(self, intent_id: str) -> State:
         return self._lineage.state(intent_id)
@@ -144,7 +145,9 @@ class LineagePackageBridge:
             if dep_key and dep_key != key and dep_key in known and dep_key not in seen:
                 seen.add(dep_key)
                 needs.append(dep_key)
-        return self._lineage.set_goal(key, description, needs=needs)
+        goal = self._lineage.set_goal(key, description, needs=needs)
+        self._active_keys.add(key)
+        return goal
 
     def begin_intent(self, intent_id: str) -> Ticket:
         """Issue and cache a `Ticket` for an active worker intent."""
@@ -155,9 +158,10 @@ class LineagePackageBridge:
     def record_summary(self, summary: IntentExecutionSummary) -> Result:
         """Record a completed `IntentExecutionSummary` into `Lineage`."""
         key = _clean_text(summary.intent_id, "intent")
-        if key not in self.known_keys():
+        if key not in self._active_keys:
             description = _clean_text(summary.intent, key)
             self._lineage.set_goal(key, description)
+            self._active_keys.add(key)
         ticket = self._tickets.pop(key, None)
         if ticket is None:
             ticket = self._lineage.begin(key)
@@ -169,13 +173,46 @@ class LineagePackageBridge:
     def withdraw_intent(self, intent_id: str) -> Goal:
         """Withdraw an intent from active working memory while preserving history."""
         self._tickets.pop(intent_id, None)
-        return self._lineage.withdraw(intent_id)
+        goal = self._lineage.withdraw(intent_id)
+        self._active_keys.discard(intent_id)
+        return goal
+
+    @staticmethod
+    def _topo_order_tasks(tasks: Sequence[IntentTask]) -> list[IntentTask]:
+        by_key: dict[str, IntentTask] = {}
+        order: list[str] = []
+        for task in tasks:
+            key = _clean_text(task.id, "intent")
+            if key not in by_key:
+                order.append(key)
+            by_key[key] = task
+        visited: set[str] = set()
+        visiting: set[str] = set()
+        result: list[IntentTask] = []
+
+        def visit(key: str) -> None:
+            if key in visited or key in visiting:
+                return
+            visiting.add(key)
+            task = by_key[key]
+            for dep in (*task.depends_on, *task.prior_intent_refs):
+                if isinstance(dep, str):
+                    dep_key = dep.strip()
+                    if dep_key in by_key and dep_key != key:
+                        visit(dep_key)
+            visiting.remove(key)
+            visited.add(key)
+            result.append(task)
+
+        for key in order:
+            visit(key)
+        return result
 
     def sync_state(self, state: ExplorationState) -> int:
         """Idempotently mirror `state.decisions` and `state.summaries` into `Lineage`."""
-        for decision in state.decisions:
-            for task in decision.intents:
-                self.declare_intent(task)
+        all_tasks = [task for decision in state.decisions for task in decision.intents]
+        for task in self._topo_order_tasks(all_tasks):
+            self.declare_intent(task)
         recorded = 0
         for summary in state.summaries:
             key = _clean_text(summary.intent_id, "intent")
@@ -183,7 +220,7 @@ class LineagePackageBridge:
             evidence = _clean_evidence((*summary.evidence_ids, *summary.transaction_ids))
             if not evidence:
                 evidence = (f"worker:{summary.worker_run_id or key}",)
-            if key in self.known_keys():
+            if key in self._active_keys:
                 current = self._lineage.state(key).current
                 if (
                     current is not None
@@ -307,14 +344,26 @@ def build_planner_overview(
     if not seen:
         return None
     view = lineage.overview()
-    try:
-        page = view.page(max_bytes=max_bytes, offset=0)
-    except PageTooSmall:
-        return None
-    decoded = json.loads(page.data.decode("utf-8"))
-    decoded["truncated"] = page.next_offset is not None
-    decoded["max_bytes"] = max_bytes
-    return decoded
+    # Reserve space for pretty-JSON separators and wrapper fields (`truncated`, `max_bytes`)
+    # so the final serialized bytes inside the planner request never exceed `max_bytes`.
+    budget = max_bytes
+    while budget >= 64:
+        try:
+            page = view.page(max_bytes=budget, offset=0)
+        except PageTooSmall:
+            return None
+        decoded = json.loads(page.data.decode("utf-8"))
+        decoded["truncated"] = page.next_offset is not None
+        decoded["max_bytes"] = max_bytes
+        encoded_size = len(json.dumps(decoded, ensure_ascii=False).encode("utf-8"))
+        if encoded_size <= max_bytes:
+            return decoded
+        overflow = encoded_size - max_bytes
+        next_budget = budget - max(overflow, 64)
+        if next_budget >= budget:
+            return None
+        budget = next_budget
+    return None
 
 
 class LineageArchiveSink:
@@ -345,9 +394,16 @@ class LineageArchiveSink:
     @classmethod
     def open_or_restore(cls, run_id: str, run_dir: Path) -> LineageArchiveSink:
         """Open an existing `lineage_core.sqlite3` archive on resume, or start a new one."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a non-empty string")
         db_path = Path(run_dir) / "private" / LINEAGE_ARCHIVE_FILENAME
         if db_path.exists():
             restored = LineagePackageBridge.from_archive(db_path)
+            if restored.lineage.scope != run_id:
+                raise ValueError(
+                    f"lineage archive scope mismatch: expected {run_id!r}, "
+                    f"got {restored.lineage.scope!r}"
+                )
             sink = cls(run_id, run_dir, bridge=restored)
             sink._last_saved_history = restored.export_history()
             return sink
@@ -373,14 +429,47 @@ def verify_lineage_archive(run_dir: Path) -> dict[str, Any]:
         return {"present": False, "ok": True, "receipt_count": 0}
     try:
         receipts = load_receipts(receipts_path)
-        for receipt in receipts:
-            read_overview(db_path, receipt)
+        if not receipts:
+            return {
+                "present": True,
+                "ok": False,
+                "receipt_count": 0,
+                "error": "missing or empty receipts file",
+            }
         latest = read_overview(db_path)
+        prev_count = -1
+        for receipt in receipts:
+            if receipt.scope != latest.scope:
+                return {
+                    "present": True,
+                    "ok": False,
+                    "error": f"receipt scope mismatch: {receipt.scope!r} != {latest.scope!r}",
+                }
+            if receipt.count <= prev_count:
+                return {
+                    "present": True,
+                    "ok": False,
+                    "error": "receipts are not strictly increasing by event count",
+                }
+            prev_count = receipt.count
+            read_overview(db_path, receipt)
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+            editions = conn.execute(
+                "SELECT event_count, checksum FROM editions ORDER BY serial"
+            ).fetchall()
+        expected_editions = [(r.count, r.sha256) for r in receipts]
+        if editions != expected_editions:
+            return {
+                "present": True,
+                "ok": False,
+                "receipt_count": len(receipts),
+                "error": "receipts do not match SQLite archive editions",
+            }
         return {
             "present": True,
             "ok": True,
             "receipt_count": len(receipts),
-            "latest_receipt": asdict(receipts[-1]) if receipts else None,
+            "latest_receipt": asdict(receipts[-1]),
             "scope": latest.scope,
             "active_count": len(latest.rows),
             "counts": dict(latest.counts),

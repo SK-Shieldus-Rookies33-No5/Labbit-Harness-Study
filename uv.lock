@@ -42,6 +42,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "httpx" },
     { name = "httpx2" },
+    { name = "intent-lineage" },
     { name = "jsonschema" },
     { name = "openai" },
     { name = "playwright" },
@@ -61,6 +62,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.2" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx2", specifier = ">=2.16.0,<3" },
+    { name = "intent-lineage", git = "https://github.com/ctype-lab/intent-lineage.git?tag=v0.5.0" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "openai", specifier = ">=3.50.0" },
     { name = "playwright", specifier = ">=1.56,<2" },
@@ -409,6 +411,11 @@ sdist = { url = "https://files.pythonhosted.org/packages/01/e1/2069291243c926a2f
 wheels = [
     { url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7", size = 7552, upload-time = "2026-10-06T22:48:36.959Z" },
 ]
+
+[[package]]
+name = "intent-lineage"
+version = "0.5.0"
+source = { git = "https://github.com/ctype-lab/intent-lineage.git?tag=v0.5.0#8282f19866c21c9d752853560981feca7057ed89" }
 
 [[package]]
 name = "jiter"

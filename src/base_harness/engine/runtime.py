@@ -458,6 +458,7 @@ class ExplorationEngine:
     checkpoint_support: CheckpointSupport | None = None
     # Iter76/77: run directory for `intent-lineage` SQLite archive + receipt persistence.
     lineage_archive_dir: Path | None = None
+    last_lineage_archive_error: str | None = None
 
     def __init__(
         self,
@@ -1000,16 +1001,23 @@ class ExplorationEngine:
             round_checkpoint.record_dispatch if round_checkpoint is not None else None
         )
         lineage_archive = None
+        self.last_lineage_archive_error = None
         if self.lineage_archive_dir is not None and (
             objective_spec.core_compat or lineage_mode
         ):
+            import logging
+
             from base_harness.lineage_pkg_bridge import LineageArchiveSink
 
             try:
                 lineage_archive = LineageArchiveSink.open_or_restore(
-                    run_id, self.lineage_archive_dir
+                    acc.run_id, self.lineage_archive_dir
                 )
-            except Exception:
+            except Exception as exc:
+                self.last_lineage_archive_error = f"open_or_restore: {exc}"
+                logging.getLogger(__name__).warning(
+                    "lineage archive disabled for run %s: %s", acc.run_id, exc
+                )
                 lineage_archive = None
         rounds = (
             count(first_round) if constraints.max_rounds == 0
@@ -1022,8 +1030,16 @@ class ExplorationEngine:
                 # round and a parked run has its last round on disk.
                 round_checkpoint.commit(round_index)
             if lineage_archive is not None and (acc.decisions or acc.summaries):
-                with suppress(Exception):
+                try:
                     lineage_archive.checkpoint_state(acc.build_state())
+                except Exception as exc:
+                    import logging
+
+                    self.last_lineage_archive_error = f"checkpoint_round_{round_index}: {exc}"
+                    logging.getLogger(__name__).warning(
+                        "lineage archive checkpoint failed for run %s round %s: %s",
+                        acc.run_id, round_index, exc,
+                    )
             # A recoverable planner error retries the same round after a cooldown (bounded by
             # max_consecutive_planner_errors); every other path leaves this loop to stop the run.
             planner_retry: dict[str, Any] | None = None
@@ -2436,8 +2452,15 @@ class ExplorationEngine:
             checkpoint.close(CloseReason.LOOP_EXIT)
             checkpoint.finish_close()
         if lineage_archive is not None and (acc.decisions or acc.summaries):
-            with suppress(Exception):
+            try:
                 lineage_archive.checkpoint_state(acc.build_state())
+            except Exception as exc:
+                import logging
+
+                self.last_lineage_archive_error = f"checkpoint_exit: {exc}"
+                logging.getLogger(__name__).warning(
+                    "lineage archive final checkpoint failed for run %s: %s", acc.run_id, exc
+                )
         # A sweep the loop left open: its last round ran (max_rounds reached) or the run
         # stopped inside it.
         end_sweep(

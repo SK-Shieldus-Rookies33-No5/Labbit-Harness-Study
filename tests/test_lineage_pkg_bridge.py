@@ -302,3 +302,153 @@ def test_phase3_archive_sink_resume_and_verify(tmp_path: Path):
     bad = verify_lineage_archive(run_dir)
     assert bad["present"] is True
     assert bad["ok"] is False
+
+
+def test_iter78_p1_p2_regressions(tmp_path: Path):
+    from base_harness.context_compaction import _cap_tail
+    from base_harness.planner.projection import StablePrefixProjector
+
+    # 1. Child-before-parent topological declaration + unsorted evidence idempotency.
+    child = _make_task("r1_child", intent="c", task="child", depends_on=("r1_parent",))
+    parent = _make_task("r1_parent", intent="p", task="parent")
+    s_parent = _make_summary(
+        "r1_parent", task="parent", evidence_ids=("ev-z", "ev-a"), transaction_ids=("tx-2", "tx-1")
+    )
+    s_child = _make_summary("r1_child", task="child", evidence_ids=("ev-c",), transaction_ids=())
+    state = ExplorationState(
+        run_id="run-topo",
+        decisions=(
+            PlannerDecision(
+                round_index=1,
+                action=PlannerAction.CONTINUE,
+                summary="r1",
+                intents=(child, parent),
+            ),
+        ),
+        summaries=(s_parent, s_child),
+    )
+    bridge = LineagePackageBridge("run-topo")
+    assert bridge.sync_state(state) == 2
+    assert bridge.state("r1_child").goal.needs == ("r1_parent",)
+    history_len = len(bridge.lineage.history())
+    assert bridge.sync_state(state) == 0
+    assert len(bridge.lineage.history()) == history_len
+
+    # 2. Scope mismatch on resume fails closed.
+    run_dir = tmp_path / "run-scope"
+    sink = LineageArchiveSink.open_or_restore("run-topo", run_dir)
+    sink.checkpoint_state(state)
+    with pytest.raises(ValueError, match="scope mismatch"):
+        LineageArchiveSink.open_or_restore("run-other", run_dir)
+
+    # 3. Receipt tampering (empty, truncated, reordered) fails closed.
+    t2 = _make_task("r2_extra", intent="e", task="extra")
+    s2 = _make_summary("r2_extra", task="extra")
+    state2 = ExplorationState(
+        run_id="run-topo",
+        decisions=(
+            *state.decisions,
+            PlannerDecision(
+                round_index=2, action=PlannerAction.CONTINUE, summary="r2", intents=(t2,),
+            ),
+        ),
+        summaries=(*state.summaries, s2),
+    )
+    sink.checkpoint_state(state2)
+    assert verify_lineage_archive(run_dir)["ok"] is True
+    orig_lines = sink.receipts_path.read_text(encoding="utf-8").splitlines()
+    assert len(orig_lines) == 2
+
+    # Truncated (2 -> 1)
+    sink.receipts_path.write_text(orig_lines[0] + "\n", encoding="utf-8")
+    assert verify_lineage_archive(run_dir)["ok"] is False
+
+    # Reordered (2, 1)
+    sink.receipts_path.write_text("\n".join(reversed(orig_lines)) + "\n", encoding="utf-8")
+    assert verify_lineage_archive(run_dir)["ok"] is False
+
+    # Empty receipts file
+    sink.receipts_path.write_text("", encoding="utf-8")
+    assert verify_lineage_archive(run_dir)["ok"] is False
+
+    # 4. Overview strict final serialized byte limit + projector threshold budget guard.
+    many_ledger = [
+        {
+            "id": f"r1_i{i}",
+            "round": 1,
+            "subject": f"endpoint-{i}",
+            "end": "completed",
+            "clean": True,
+            "vis": "shareable",
+            "skip": "",
+            "outcomes": [["chk", "PASS"]],
+        }
+        for i in range(40)
+    ]
+    big_payload = {"run_id": "run-budget", "intent_ledger": many_ledger}
+    ov = build_planner_overview(big_payload, max_bytes=1024)
+    assert ov is not None
+    assert len(json.dumps(ov, ensure_ascii=False).encode("utf-8")) <= 1024
+
+    base_bytes = len(json.dumps(big_payload, ensure_ascii=False).encode("utf-8"))
+    proj_tight = StablePrefixProjector(
+        threshold_bytes=base_bytes + 32, attach_lineage_overview=True, overview_max_bytes=4096,
+    )
+    out_tight = proj_tight.project(big_payload, current_round=2)
+    assert "lineage_working_overview" not in out_tight
+
+    # 5. Conflicting owner IDs (intent_id vs source_intent_id) must NOT fold.
+    conflict_payload = {
+        "run_id": "run-conflict",
+        "intent_ledger": [
+            {
+                "id": "r1_a",
+                "round": 1,
+                "profile": "general",
+                "subject": "s1",
+                "end": "completed",
+                "clean": True,
+                "vis": "shareable",
+                "skip": "",
+                "blockers": [],
+                "outcomes": [["chk", "PASS"]],
+                "extra_pad": "x" * 400,
+            },
+            {
+                "id": "r4_b",
+                "round": 4,
+                "profile": "general",
+                "subject": "s4",
+                "end": "completed",
+                "clean": True,
+                "vis": "shareable",
+                "skip": "",
+                "blockers": [],
+                "outcomes": [["chk", "PASS"]],
+            },
+        ],
+        "findings": [
+            {
+                "check": "chk",
+                "verdict": "PASS",
+                "title": "conflict " + ("y" * 200),
+                "target": "https://example.test/a",
+                "intent_id": "r1_a",
+                "source_intent_id": "r4_b",
+            },
+        ],
+    }
+    proj_conf = StablePrefixProjector(threshold_bytes=1, fold_history_sections=True)
+    out_conf = proj_conf.project(conflict_payload, current_round=5)
+    assert all("folded_findings_round" not in f for f in out_conf["findings"])
+
+    # 6. Compaction marker count accounting: 32-item batch + 48 live -> keep 12 omits 68 (not 37).
+    assets_payload = {
+        "discovered_assets": [
+            {"folded_assets_batch": 0, "range": [0, 32], "count": 32, "sha256": "0" * 64}
+        ]
+        + [f"https://example.test/r/{i}" for i in range(32, 80)]
+    }
+    omitted = _cap_tail(assets_payload, "discovered_assets", "discovered_assets_omitted_count", 12)
+    assert omitted == 68
+    assert assets_payload["discovered_assets_omitted_count"] == 68

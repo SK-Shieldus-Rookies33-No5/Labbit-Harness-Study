@@ -1302,13 +1302,27 @@ def _project_history(payload: dict[str, Any], list_cap: int) -> int:
                 if order == "ranked"
                 else _keep_chronological(entries, list_cap, references)
             )
-            count = len(entries) - len(kept)
+            count = sum(_folded_entry_count(e) for e in entries) - sum(
+                _folded_entry_count(e) for e in kept
+            )
             payload[key] = kept
             if count > 0:
                 _add_omissions(payload, count_key, count)
                 payload[count_key.removesuffix("_count") + "_from"] = _OMITTED_FROM[order]
                 omitted += count
     return omitted
+
+
+def _folded_entry_count(entry: Any) -> int:
+    """Original item count represented by a folded history marker, or 1 for a plain row."""
+    if (
+        isinstance(entry, dict)
+        and ("folded_assets_batch" in entry or "folded_findings_round" in entry)
+        and type(entry.get("count")) is int
+        and entry["count"] > 0
+    ):
+        return entry["count"]
+    return 1
 
 
 def _string_values(value: Any) -> set[str]:
@@ -1746,7 +1760,8 @@ def _cap_tail(payload: dict[str, Any], key: str, count_key: str, cap: int) -> in
     entries = payload.get(key)
     if not isinstance(entries, list) or len(entries) <= cap:
         return 0
-    omitted = len(entries) - cap
+    dropped = entries[:-cap] if cap else entries
+    omitted = sum(_folded_entry_count(e) for e in dropped)
     payload[key] = entries[-cap:] if cap else []
     _add_omissions(payload, count_key, omitted)
     payload[count_key.removesuffix("_count") + "_from"] = "oldest"
@@ -1769,9 +1784,13 @@ def _hard_bound(payload: dict[str, Any]) -> int:
             if index in keep:
                 continue
             record = finding if isinstance(finding, dict) else {}
-            groups[(str(record.get("verdict", "")), str(record.get("reason_code", "")))] += 1
+            groups[(str(record.get("verdict", "")), str(record.get("reason_code", "")))] += (
+                _folded_entry_count(finding)
+            )
         payload["findings"] = [findings[i] for i in sorted(keep)]
-        dropped = len(findings) - len(keep)
+        dropped = sum(
+            _folded_entry_count(findings[i]) for i in range(len(findings)) if i not in keep
+        )
         _add_omissions(payload, "findings_omitted_count", dropped)
         ranked = sorted(groups.items(), key=lambda item: (-item[1], item[0]))
         summary = payload.get("findings_omitted_summary")
