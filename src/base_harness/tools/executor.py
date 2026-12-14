@@ -406,6 +406,7 @@ class DefaultToolExecutor:
                 verifier_subject=output.verifier_subject,
                 approval_ref=output.approval_ref if self_authorizing else "",
                 approval_remaining=output.approval_remaining if self_authorizing else None,
+                child_evidence_ids=output.child_evidence_ids,
             ), output.public_bound
         else:
             status = ToolStatus.ERROR

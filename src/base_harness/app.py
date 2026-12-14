@@ -3448,6 +3448,7 @@ class Harness:
                     run_store, known_secrets=research_secrets,
                     secret_index=RunSecretIndexView(run_store, run_dir.name),
                 ),
+                ingest_transaction=run_store.ingest_proxy_transaction,
             ),
         ))
         assert_session_boundary(snapshot, run_registry.names())

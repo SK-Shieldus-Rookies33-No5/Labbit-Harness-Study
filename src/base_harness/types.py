@@ -264,6 +264,8 @@ class ToolOutput:
     public_bound: PublicBound | None = dc_field(
         default=None, repr=False, compare=False, metadata={"serialize": False}
     )
+    # Proxy-recorded HTTP subtransaction IDs (<call_id>.http.<seq>) owned by this call.
+    child_evidence_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +388,9 @@ class ToolResult:
         default=None, repr=False, compare=False, metadata={"serialize": False}
     )
     # ToolOutput.verifier_artifact_sha256 of a real handler execution (the executor copies it).
+    child_evidence_ids: tuple[str, ...] = dc_field(
+        default=(), repr=False, compare=False, metadata={"serialize": False}
+    )
     # Not serialized with the result: the loop writes it to the worker's tool-result audit
     # event when it is set, so existing event bytes do not change.
     verifier_artifact_sha256: str = dc_field(

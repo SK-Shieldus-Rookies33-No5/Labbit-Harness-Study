@@ -115,8 +115,10 @@ def make_code_sandbox_tool(
             "Run a short Python or JavaScript (Node) program in an isolated sandbox to parse "
             "captured data (JS bundles, JSON, HTML). input_refs are mounted read-only under "
             "inputs/<ref>. No network unless allow_network=true, and then only through the "
-            "harness recording proxy. Only preinstalled packages; no pip/npm install, no "
-            "subprocesses. stdout/stderr are capped and redacted."
+            "harness recording proxy; recorded HTTP calls are returned in recorded_transactions "
+            "(call_id, method, url, status) and can be cited directly in report_finding.evidence. "
+            "Only preinstalled packages; no pip/npm install, no subprocesses. stdout/stderr are "
+            "capped and redacted."
         ),
         parameters={
             "type": "object",

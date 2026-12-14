@@ -435,6 +435,7 @@ def _live_sandbox(live, **kwargs):
         input_provider=app_research.run_sandbox_input_provider(
             live.store, known_secrets=lambda: (SECRET,), secret_index=index,
         ),
+        ingest_transaction=live.store.ingest_proxy_transaction,
         **kwargs,
     )
 
@@ -471,11 +472,50 @@ def test_sandbox_network_reaches_target_through_the_real_proxy_as_its_worker(liv
     (entry,) = live.sink.search(run_id="run", worker_run_id="worker-a")
     assert entry.source == "proxy" and entry.status_code == 200
     assert entry.intent_id == "intent-a"
-    assert entry.transaction_id.startswith(app_research.SANDBOX_SESSION_LABEL + "-")
+    assert entry.transaction_id == "call-1.http.0001"
     assert entry.record["execution"]["session_binding"] == "sandbox"
     assert entry.record["execution"]["sender_binding_verified"] is False
+    assert output.child_evidence_ids == ("call-1.http.0001",)
+    assert body["recorded_transaction_count"] == 1
+    assert body["recorded_transactions"] == [
+        {"call_id": "call-1.http.0001", "method": "GET", "url": live.url + "/page", "status": 200}
+    ]
+    assert live.store.get("worker-a", "call-1.http.0001") is not None
     assert live.sink.search(run_id="run", worker_run_id="worker-b") == ()
     assert live.proxy._state._sessions == {}  # revoked when the call returned
+
+    # Iter68: report_finding can cite the proxy-recorded child transaction with quotes.
+    from base_harness.tools.builtin.common.findings import report_finding_tool
+
+    report_spec = report_finding_tool(live.store)
+    report_out = report_spec.handler(
+        {
+            "check": "sandbox_probe",
+            "verdict": "PASS",
+            "title": "Page observed",
+            "target": live.url + "/page",
+            "rationale": "Observed 200 response via recording proxy.",
+            "evidence": [
+                {
+                    "call_id": "call-1.http.0001",
+                    "field": "/response/status",
+                    "quote": "200",
+                },
+                {
+                    "call_id": "call-1.http.0001",
+                    "field": "/response/body/text",
+                    "quote": "hello /page",
+                },
+            ],
+        },
+        ToolContext(
+            "worker-a", "call-report",
+            evidence_ids=frozenset(("call-1", *output.child_evidence_ids)),
+        ),
+    )
+    assert not report_out.is_error, report_out.content
+    assert len(report_out.findings) == 1
+    assert report_out.findings[0].evidence[0].call_id == "call-1.http.0001"
 
     # Paired refusals at the proxy: a revoked session and a forged one are 407 and store
     # nothing; a request with no credential keeps the legacy unbound behaviour.
@@ -541,7 +581,7 @@ def test_sandbox_mounts_only_the_calling_workers_own_captures(live) -> None:
     )
     sandbox_tx = next(
         e.transaction_id for e in live.sink.search(run_id="run", worker_run_id="worker-a")
-        if e.transaction_id.startswith("sandbox-")
+        if e.transaction_id == "call-net.http.0001"
     )
 
     for ref, path in (("tx-a", "/worker-a"), (sandbox_tx, "/sandboxed")):

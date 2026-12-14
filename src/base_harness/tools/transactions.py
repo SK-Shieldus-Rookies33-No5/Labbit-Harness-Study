@@ -999,6 +999,36 @@ class TransactionStore:
         with self._lock:
             return self._runs.get(run_id, {}).get(transaction_id)
 
+    def ingest_proxy_transaction(self, run_id: str, transaction_id: str) -> bool:
+        """Promote an already-persisted proxy capture into this worker's in-memory store.
+
+        Allows `report_finding` and `app_summary` to bind quotes and build snapshots
+        against proxy-recorded HTTP requests (such as `code_sandbox` traffic) without
+        writing a duplicate row to the durable traffic store.
+        """
+        if not run_id or not transaction_id:
+            return False
+        with self._lock:
+            existing = self._runs.get(run_id, {}).get(transaction_id)
+            if existing is not None:
+                return True
+            sink = self._durable_sink
+            binding = self._worker_bindings.get(run_id)
+        if sink is None:
+            return False
+        parent_run_id = binding[0] if binding is not None else run_id
+        try:
+            entry = sink.get(parent_run_id, run_id, transaction_id)
+        except Exception:
+            return False
+        if entry is None or entry.source != "proxy" or not isinstance(entry.record, dict):
+            return False
+        with self._lock:
+            self._runs.setdefault(run_id, {}).setdefault(
+                transaction_id, deepcopy(dict(entry.record)),
+            )
+        return True
+
     def raw_request_body(self, run_id: str, transaction_id: str) -> bytes | None:
         """Return private bytes only for a local capture, never a prior-worker reference."""
         with self._lock:

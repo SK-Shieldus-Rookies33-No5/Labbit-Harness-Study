@@ -1194,6 +1194,13 @@ def _summarize_worker(
         ):
             # A record call is not an observation (Iter43 4.4), matching the loop.
             evidence_ids.append(call_id)
+            prefix = f"{call_id}.http."
+            for tx_id, tx in masked_transactions.items():
+                if (
+                    tx_id.startswith(prefix)
+                    and (tx.get("execution") or {}).get("session_binding") == "sandbox"
+                ):
+                    evidence_ids.append(tx_id)
             if target:
                 add_asset(target)
 

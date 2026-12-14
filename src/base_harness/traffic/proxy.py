@@ -63,6 +63,7 @@ _INTERNAL_CORRELATION_HEADERS = CORRELATION_HEADERS
 _INTERNAL_HEADER_PREFIX = "x-base-harness-"
 # Iter67: at most this many live session credentials (one per running sandbox call).
 _MAX_SESSIONS = 64
+_MAX_SESSION_TRANSACTIONS = 200
 _SESSION_USER_PREFIX = "bh-session-"
 _SESSION_LABEL_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
@@ -80,6 +81,7 @@ class ProxySessionBinding:
     parent_run_id: str
     intent_id: str
     label: str
+    parent_call_id: str = ""
 
 
 def _session_from_header(value: str) -> tuple[str, str] | None:
@@ -589,6 +591,8 @@ class _ProxyState:
         ] = {}
         # user -> (password, binding, expiry); see `register_session`.
         self._sessions: dict[str, tuple[str, ProxySessionBinding, float]] = {}
+        self._session_counters: dict[str, int] = {}
+        self._session_transactions: dict[str, list[tuple[str, str, str, int]]] = {}
         self._read_spec = ToolSpec(
             name="http_proxy",
             description="Policy-scoped read-only HTTP forward proxy",
@@ -722,19 +726,46 @@ class _ProxyState:
             if self._closing:
                 raise RuntimeError("proxy is closing")
             now = time.monotonic()
-            self._sessions = {
-                user: item for user, item in self._sessions.items() if item[2] > now
-            }
+            expired = [user for user, item in self._sessions.items() if item[2] <= now]
+            for dead_user in expired:
+                self._sessions.pop(dead_user, None)
+                self._session_counters.pop(dead_user, None)
+                self._session_transactions.pop(dead_user, None)
             if len(self._sessions) >= _MAX_SESSIONS:
                 raise RuntimeError("proxy session capacity exhausted")
             user = _SESSION_USER_PREFIX + token_urlsafe(12)
             password = token_urlsafe(32)
             self._sessions[user] = (password, binding, now + ttl_s)
+            self._session_counters[user] = 0
+            self._session_transactions[user] = []
             return user, password
 
-    def revoke_session(self, user: str) -> None:
+    def close_session(self, user: str) -> tuple[tuple[str, str, str, int], ...]:
         with self._lock:
             self._sessions.pop(user, None)
+            self._session_counters.pop(user, None)
+            return tuple(self._session_transactions.pop(user, ()))
+
+    def revoke_session(self, user: str) -> None:
+        self.close_session(user)
+
+    def next_session_transaction_id(
+        self, user: str | None, binding: ProxySessionBinding,
+    ) -> str:
+        if binding.parent_call_id and user is not None:
+            with self._lock:
+                seq = self._session_counters.get(user, 0) + 1
+                self._session_counters[user] = seq
+            return f"{binding.parent_call_id}.http.{seq:04d}"
+        return f"{binding.label}-{uuid4().hex}"
+
+    def record_session_transaction(
+        self, user: str, transaction_id: str, method: str, url: str, status: int,
+    ) -> None:
+        with self._lock:
+            items = self._session_transactions.get(user)
+            if items is not None and len(items) < _MAX_SESSION_TRANSACTIONS:
+                items.append((transaction_id, method, url, status))
 
     def resolve_session(self, header_value: str) -> ProxySessionBinding | None:
         """The live binding of a Proxy-Authorization value; None for any mismatch."""
@@ -1000,6 +1031,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         expired, wrong password) is refused with 407 rather than downgraded.
         """
         self._session_binding: ProxySessionBinding | None = None
+        self._session_user: str | None = None
         parsed = _session_from_header(header_value) if header_value.strip() else None
         if parsed is None or not parsed[0].startswith(_SESSION_USER_PREFIX):
             return True
@@ -1008,6 +1040,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_proxy_auth_required()
             return False
         self._session_binding = binding
+        self._session_user = parsed[0]
         return True
 
     def _send_proxy_auth_required(self) -> None:
@@ -1189,11 +1222,12 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             or ""
         )
         transaction_id = explicit_tx_id or f"proxy-{uuid4().hex}"
+        session_user: str | None = getattr(self, "_session_user", None)
         if session is not None:
             effective_worker_run_id = session.worker_run_id
             effective_intent_id = session.intent_id
             # Never a client-chosen ID: it cannot collide with or shadow a tool call's capture.
-            transaction_id = f"{session.label}-{uuid4().hex}"
+            transaction_id = state.next_session_transaction_id(session_user, session)
 
         if self.headers.get("Transfer-Encoding"):
             self._send_json_error(400, "Transfer-Encoding on request body is not supported")
@@ -1538,6 +1572,10 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         stack.close()
+        if session is not None and session_user is not None:
+            state.record_session_transaction(
+                session_user, transaction_id, method, normalized_target_url, upstream_status,
+            )
         # The durable row is redacted. Fingerprint raw values while they still
         # exist in this handler; a missing callback keeps inventory fail-closed.
         if state.secret_capture_observer is not None:
@@ -1750,17 +1788,25 @@ class HttpForwardProxy:
 
     def register_session(
         self, *, worker_run_id: str, parent_run_id: str, intent_id: str = "",
-        label: str = "session", ttl_s: float = 120.0,
+        label: str = "session", parent_call_id: str = "", ttl_s: float = 120.0,
     ) -> tuple[str, str]:
         """Issue a revocable Basic proxy credential that attributes captures to one worker.
 
         Returns (user, password); pass them as `http://user:password@host:port`. Captures
-        made with it are stored under `worker_run_id` with a `<label>-<uuid>` transaction ID
+        made with it are stored under `worker_run_id` with `<parent_call_id>.http.<seq>`
+        (when `parent_call_id` is set, matching judge-selection-8) or `<label>-<uuid>`
         and `execution.session_binding=<label>`; they never count as a verified sender.
         """
         return self._state.register_session(
-            ProxySessionBinding(worker_run_id, parent_run_id, intent_id, label), ttl_s,
+            ProxySessionBinding(
+                worker_run_id, parent_run_id, intent_id, label, parent_call_id,
+            ),
+            ttl_s,
         )
+
+    def close_session(self, user: str) -> tuple[tuple[str, str, str, int], ...]:
+        """Revoke a session credential and return its recorded `(tx_id, method, url, status)`s."""
+        return self._state.close_session(user)
 
     def revoke_session(self, user: str) -> None:
         self._state.revoke_session(user)

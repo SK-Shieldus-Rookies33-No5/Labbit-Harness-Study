@@ -27,6 +27,7 @@ one engine run here, never to the model:
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
@@ -34,7 +35,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from base_harness.protocols import OutputGuard
-from base_harness.redaction import expand_literal_secrets, mask_record
+from base_harness.redaction import expand_literal_secrets, mask_record, mask_text
 from base_harness.run_notes import screen_note_text
 from base_harness.tools.builtin.common.code_sandbox_tool import (
     InputRefRejected,
@@ -211,6 +212,9 @@ def _correlation(
     return binding if binding is not None else (worker_run_id, "")
 
 
+_MAX_REPORTED_TRANSACTIONS = 50
+
+
 def run_code_sandbox_tool(
     *,
     proxy_source: Callable[[], RecordingProxy | None],
@@ -218,6 +222,7 @@ def run_code_sandbox_tool(
     secret_index: RunSecretIndexView | None,
     worker_binding: WorkerBinding | None = None,
     input_provider: Callable[[str, ToolContext], str | bytes | None] | None = None,
+    ingest_transaction: Callable[[str, str], bool] | None = None,
     factory: Callable[..., ToolSpec] = make_code_sandbox_tool,
 ) -> ToolSpec:
     """The run's `code_sandbox` spec, bound per call to the live recording proxy and secrets.
@@ -234,32 +239,82 @@ def run_code_sandbox_tool(
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput | str:
         live = _live_proxy(proxy_source) if arguments.get("allow_network") else None
         session: tuple[str, str] | None = None
+        close_fn: Callable[[str], tuple[tuple[str, str, str, int], ...]] | None = None
         revoke: Callable[[str], None] | None = None
         if live is not None:
             register = getattr(live[0], "register_session", None)
             if callable(register):
                 parent_run_id, intent_id = _correlation(worker_binding, context.run_id)
+                reg_kwargs: dict[str, Any] = {
+                    "worker_run_id": context.run_id,
+                    "parent_run_id": parent_run_id,
+                    "intent_id": intent_id,
+                    "label": SANDBOX_SESSION_LABEL,
+                    "ttl_s": _SESSION_TTL_S,
+                }
+                if "parent_call_id" in inspect.signature(register).parameters:
+                    reg_kwargs["parent_call_id"] = context.call_id
                 try:
-                    session = register(
-                        worker_run_id=context.run_id, parent_run_id=parent_run_id,
-                        intent_id=intent_id, label=SANDBOX_SESSION_LABEL, ttl_s=_SESSION_TTL_S,
-                    )
+                    session = register(**reg_kwargs)
+                    maybe_close = getattr(live[0], "close_session", None)
+                    close_fn = maybe_close if callable(maybe_close) else None
                     revoke = live[0].revoke_session
                 except Exception:
                     live = None  # no attributable session: no network (fail closed)
+        secrets_tuple = tuple(known_secrets())
+        captured: tuple[tuple[str, str, str, int], ...] = ()
         try:
             bound = factory(
                 proxy_url=live[1] if live is not None else None,
                 proxy_ca_file=live[2] if live is not None else None,
                 proxy_credentials=session,
                 input_provider=input_provider,
-                known_secrets=tuple(known_secrets()),
+                known_secrets=secrets_tuple,
                 secret_index=secret_index,
             )
-            return bound.handler(arguments, context)
+            result = bound.handler(arguments, context)
         finally:
-            if session is not None and revoke is not None:
-                revoke(session[0])
+            if session is not None:
+                if close_fn is not None:
+                    captured = close_fn(session[0])
+                elif revoke is not None:
+                    revoke(session[0])
+        if not captured:
+            return result
+        ingested_ids: list[str] = []
+        if ingest_transaction is not None:
+            for tx_id, _method, _url, _status in captured:
+                if ingest_transaction(context.run_id, tx_id):
+                    ingested_ids.append(tx_id)
+        content = result.content if isinstance(result, ToolOutput) else str(result)
+        is_error = result.is_error if isinstance(result, ToolOutput) else False
+        try:
+            payload = json.loads(content)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            expanded_secrets = expand_literal_secrets(secrets_tuple)
+            payload["recorded_transactions"] = [
+                {
+                    "call_id": tx_id,
+                    "method": method,
+                    "url": mask_text(url, expanded_secrets),
+                    "status": status,
+                }
+                for tx_id, method, url, status in captured[:_MAX_REPORTED_TRANSACTIONS]
+            ]
+            payload["recorded_transaction_count"] = len(captured)
+            payload["recorded_transactions_truncated"] = (
+                len(captured) > _MAX_REPORTED_TRANSACTIONS
+            )
+            content = json.dumps(payload, ensure_ascii=False)
+        if isinstance(result, ToolOutput):
+            return replace(
+                result, content=content, child_evidence_ids=tuple(ingested_ids),
+            )
+        return ToolOutput(
+            content, is_error=is_error, child_evidence_ids=tuple(ingested_ids),
+        )
 
     return replace(prototype, handler=handler)
 

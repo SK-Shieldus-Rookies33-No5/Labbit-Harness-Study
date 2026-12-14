@@ -1484,6 +1484,8 @@ class AgentLoop:
         # 판정 기록 호출 자체는 증거가 아니다. 판정이 다른 판정을 근거로 삼지 못하게 한다.
         if result.ok and not result.findings and not result.synthetic:
             state.evidence_ids.add(call.id)
+            if result.child_evidence_ids:
+                state.evidence_ids.update(result.child_evidence_ids)
             if result.call_id == call.id and result.name == call.name:
                 state.evidence_tool_names[call.id] = call.name
             if not result.truncated and result.call_id == call.id and result.name == call.name:
