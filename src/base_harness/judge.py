@@ -363,6 +363,25 @@ def _entry(row, handle, policy):
     )
 
 
+def _admissible_source(row: JudgeCandidate) -> bool:
+    if row.source == "tool":
+        return True
+    if row.source != "proxy":
+        return False
+    try:
+        raw, public = json.loads(row.stored), json.loads(row.projected)
+    except (ValueError, TypeError):
+        return False
+    raw_exec = raw.get("execution") if isinstance(raw, Mapping) else None
+    pub_exec = public.get("execution") if isinstance(public, Mapping) else None
+    return (
+        isinstance(raw_exec, Mapping)
+        and isinstance(pub_exec, Mapping)
+        and raw_exec.get("session_binding") == "sandbox"
+        and pub_exec.get("session_binding") == "sandbox"
+    )
+
+
 def build_judge_packet(
     *,
     run_id: str,
@@ -398,7 +417,7 @@ def build_judge_packet(
     for row in rows:
         if (row.run_id, row.worker_run_id, row.intent_id) != owner:
             reasons.append("foreign")
-        elif row.discarded or row.source != "tool":
+        elif row.discarded or not _admissible_source(row):
             reasons.append("discarded" if row.discarded else "source_not_tool")
         elif not row.transaction_id or counts[row.transaction_id] != 1:
             reasons.append("ambiguous_id")
