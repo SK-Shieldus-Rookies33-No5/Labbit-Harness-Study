@@ -218,7 +218,9 @@ def test_profile_catalog_marks_comparison_arm_and_sandbox_profiles(tmp_path: Pat
     assert listed["sandbox_recon"]["group"] is None
     assert "code_sandbox" in listed["general"]["allowed_tools"]
     assert "web_search" in listed["general"]["allowed_tools"]
-    assert "http_request" not in listed["sandbox_recon"]["allowed_tools"]
+    assert "http_request" in listed["sandbox_recon"]["allowed_tools"]
+    assert "http_send" not in listed["sandbox_recon"]["allowed_tools"]
+    assert "passive_http_verify" not in listed["sandbox_recon"]["allowed_tools"]
     assert list(listed["sandbox_only"]["allowed_tools"]) == [
         "code_sandbox", "web_search", "report_finding",
     ]
