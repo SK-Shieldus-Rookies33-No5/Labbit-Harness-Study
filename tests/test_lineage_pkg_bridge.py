@@ -8,10 +8,13 @@ from pathlib import Path
 import pytest
 
 from base_harness.lineage_pkg_bridge import (
+    LineageArchiveSink,
     LineagePackageBridge,
     PageTooSmall,
     StaleResult,
+    build_planner_overview,
     load_receipts,
+    verify_lineage_archive,
 )
 from base_harness.types import (
     ExplorationState,
@@ -189,3 +192,113 @@ def test_bridge_archive_receipts_restore_and_direct_overview(tmp_path: Path):
     data_now = json.loads(ov_now.page(max_bytes=4096).data.decode("utf-8"))
     assert [r["key"] for r in data_r1["rows"]] == ["r1_a"]
     assert [r["key"] for r in data_now["rows"]] == ["r1_a", "r2_b"]
+
+
+def test_phase2_planner_overview_projection_and_wiring():
+    from base_harness.core_compat_wiring import ledger_projector_for
+    from base_harness.planner.projection import StablePrefixProjector
+    from base_harness.types import ObjectiveSpec
+
+    payload = {
+        "run_id": "run-ov",
+        "intent_ledger": [
+            {
+                "folded_round": 1,
+                "sha256": "0" * 64,
+                "intents": [
+                    {"id": "r1_a", "subject": "recon", "end": "completed", "pass": 1, "fail": 0},
+                    {"id": "r1_b", "subject": "headers", "end": "completed", "pass": 0, "fail": 1},
+                ],
+                "folded": True,
+            },
+            {
+                "id": "r2_c",
+                "round": 2,
+                "subject": "sqli",
+                "end": "completed",
+                "clean": True,
+                "vis": "shareable",
+                "skip": "",
+                "outcomes": [["sqli", "PASS"]],
+            },
+        ],
+    }
+    ov = build_planner_overview(payload, max_bytes=4096)
+    assert ov is not None
+    assert ov["scope"] == "run-ov"
+    assert [row["key"] for row in ov["rows"]] == ["r1_a", "r1_b", "r2_c"]
+    assert ov["counts"]["current"] == 3
+    assert ov["truncated"] is False
+
+    # StablePrefixProjector attaches lineage_working_overview at tail only when opted in.
+    proj_off = StablePrefixProjector(threshold_bytes=10_000_000)
+    out_off = proj_off.project(payload, current_round=3)
+    assert "lineage_working_overview" not in out_off
+
+    proj_on = StablePrefixProjector(threshold_bytes=10_000_000, attach_lineage_overview=True)
+    out_on = proj_on.project(payload, current_round=3)
+    assert list(out_on.keys())[-1] == "lineage_working_overview"
+    assert out_on["lineage_working_overview"]["counts"]["current"] == 3
+
+    spec_on = ObjectiveSpec(
+        objective="g", ledger_projection="stable_prefix", core_compat=True,
+    )
+    spec_off = ObjectiveSpec(
+        objective="g", ledger_projection="stable_prefix", core_compat=False,
+    )
+    assert getattr(ledger_projector_for(spec_on), "attach_lineage_overview", False) is True
+    assert getattr(ledger_projector_for(spec_off), "attach_lineage_overview", True) is False
+
+
+def test_phase3_archive_sink_resume_and_verify(tmp_path: Path):
+    run_dir = tmp_path / "run-resume"
+    t1 = _make_task("r1_a", intent="a", task="first task")
+    s1 = _make_summary("r1_a", task="first task", verdicts=("PASS",))
+    state_r1 = ExplorationState(
+        run_id="run-resume",
+        decisions=(
+            PlannerDecision(
+                round_index=1, action=PlannerAction.CONTINUE, summary="r1", intents=(t1,),
+            ),
+        ),
+        summaries=(s1,),
+    )
+
+    # First run saves receipt #1.
+    sink1 = LineageArchiveSink.open_or_restore("run-resume", run_dir)
+    rc1 = sink1.checkpoint_state(state_r1)
+    assert rc1 is not None
+    # No-op checkpoint when state did not change.
+    assert sink1.checkpoint_state(state_r1) is None
+
+    # Simulated restart/resume reloads the existing SQLite archive and appends receipt #2.
+    sink2 = LineageArchiveSink.open_or_restore("run-resume", run_dir)
+    assert sink2.checkpoint_state(state_r1) is None
+
+    t2 = _make_task("r2_b", intent="b", task="second task", prior_intent_refs=("r1_a",))
+    s2 = _make_summary("r2_b", task="second task", verdicts=("FAIL",))
+    state_r2 = ExplorationState(
+        run_id="run-resume",
+        decisions=(
+            *state_r1.decisions,
+            PlannerDecision(
+                round_index=2, action=PlannerAction.CONTINUE, summary="r2", intents=(t2,),
+            ),
+        ),
+        summaries=(s1, s2),
+    )
+    rc2 = sink2.checkpoint_state(state_r2)
+    assert rc2 is not None and rc2 != rc1
+
+    audit = verify_lineage_archive(run_dir)
+    assert audit["present"] is True
+    assert audit["ok"] is True
+    assert audit["receipt_count"] == 2
+    assert audit["active_count"] == 2
+    assert audit["counts"]["current"] == 2
+
+    # Tampered SQLite archive fails closed.
+    sink2.db_path.write_bytes(b"corrupted-sqlite-bytes")
+    bad = verify_lineage_archive(run_dir)
+    assert bad["present"] is True
+    assert bad["ok"] is False

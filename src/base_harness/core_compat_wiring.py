@@ -113,6 +113,7 @@ def ledger_projector_for(spec: ObjectiveSpec) -> LedgerProjector:
             threshold_bytes=spec.ledger_fold_threshold_bytes,
             fold_final_reviews=bool(spec.core_compat),
             fold_history_sections=bool(spec.core_compat),
+            attach_lineage_overview=bool(spec.core_compat),
         )
     return SlidingWindowProjector()
 

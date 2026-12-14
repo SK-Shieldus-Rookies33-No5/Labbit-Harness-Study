@@ -456,6 +456,8 @@ class ExplorationEngine:
     # ENH-06: what the assembly layer wires for round checkpoints (the run's proof source, index
     # initialization, late-secret observer, login floor). None: this engine cannot checkpoint.
     checkpoint_support: CheckpointSupport | None = None
+    # Iter76/77: run directory for `intent-lineage` SQLite archive + receipt persistence.
+    lineage_archive_dir: Path | None = None
 
     def __init__(
         self,
@@ -488,7 +490,10 @@ class ExplorationEngine:
         lineage_policy: DisclosurePolicy | None = None,
         discovery_release: DiscoveryReleasePolicy | None = None,
         core_compat_state: CoreCompatState | None = None,
+        lineage_archive_dir: Path | None = None,
     ) -> None:
+        if lineage_archive_dir is not None:
+            self.lineage_archive_dir = lineage_archive_dir
         # Iter51: the run's core_compat holder (proposal ledger, optional question/access
         # ledgers). Read and written only in a spec.core_compat run; one is made when none was
         # given. Every other run never touches it.
@@ -994,6 +999,18 @@ class ExplorationEngine:
         _DISPATCH_RECORDER.set(
             round_checkpoint.record_dispatch if round_checkpoint is not None else None
         )
+        lineage_archive = None
+        if self.lineage_archive_dir is not None and (
+            objective_spec.core_compat or lineage_mode
+        ):
+            from base_harness.lineage_pkg_bridge import LineageArchiveSink
+
+            try:
+                lineage_archive = LineageArchiveSink.open_or_restore(
+                    run_id, self.lineage_archive_dir
+                )
+            except Exception:
+                lineage_archive = None
         rounds = (
             count(first_round) if constraints.max_rounds == 0
             else range(first_round, constraints.max_rounds + 1)
@@ -1004,6 +1021,9 @@ class ExplorationEngine:
                 # gate and planner_round_started, so the head's watermark holds no event of this
                 # round and a parked run has its last round on disk.
                 round_checkpoint.commit(round_index)
+            if lineage_archive is not None and (acc.decisions or acc.summaries):
+                with suppress(Exception):
+                    lineage_archive.checkpoint_state(acc.build_state())
             # A recoverable planner error retries the same round after a cooldown (bounded by
             # max_consecutive_planner_errors); every other path leaves this loop to stop the run.
             planner_retry: dict[str, Any] | None = None
@@ -2415,6 +2435,9 @@ class ExplorationEngine:
             # Call site 4: the store ends at loop exit, before finalization can call the planner.
             checkpoint.close(CloseReason.LOOP_EXIT)
             checkpoint.finish_close()
+        if lineage_archive is not None and (acc.decisions or acc.summaries):
+            with suppress(Exception):
+                lineage_archive.checkpoint_state(acc.build_state())
         # A sweep the loop left open: its last round ran (max_rounds reached) or the run
         # stopped inside it.
         end_sweep(

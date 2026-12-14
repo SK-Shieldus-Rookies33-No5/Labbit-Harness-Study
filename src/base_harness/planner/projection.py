@@ -60,6 +60,8 @@ _CLOSED_STATUSES = frozenset({"satisfied", "closed", "done", "met"})
 _ASSETS_PROTECT_RECENT = 48
 _FINDINGS_TARGET_SAMPLE = 8
 _ASSETS_BATCH_SAMPLE = 5
+_OVERVIEW_KEY = "lineage_working_overview"
+_DEFAULT_OVERVIEW_MAX_BYTES = 8192
 
 _MARKER_NOTE = (
     "An intent_ledger row with folded_round stands for every card of that round, which all"
@@ -112,6 +114,16 @@ class LedgerProjector(Protocol):
     into `projected_payload` or raises `ValueError`; it never truncates silently.
     """
 
+    def _attach_overview(self, out: dict[str, Any]) -> dict[str, Any]:
+        if not self.attach_lineage_overview or _OVERVIEW_KEY in out:
+            return out
+        from base_harness.lineage_pkg_bridge import build_planner_overview
+
+        overview = build_planner_overview(out, max_bytes=self.overview_max_bytes)
+        if overview is not None:
+            out[_OVERVIEW_KEY] = overview
+        return out
+
     def project(
         self, payload: Mapping[str, Any], *, current_round: int,
         pinned_ids: Iterable[str] = (), minimal: bool = False,
@@ -129,6 +141,16 @@ class SlidingWindowProjector:
 
     def __init__(self, window: int = LEDGER_FULL_ROUNDS) -> None:
         self.window = window
+
+    def _attach_overview(self, out: dict[str, Any]) -> dict[str, Any]:
+        if not self.attach_lineage_overview or _OVERVIEW_KEY in out:
+            return out
+        from base_harness.lineage_pkg_bridge import build_planner_overview
+
+        overview = build_planner_overview(out, max_bytes=self.overview_max_bytes)
+        if overview is not None:
+            out[_OVERVIEW_KEY] = overview
+        return out
 
     def project(
         self, payload: Mapping[str, Any], *, current_round: int,
@@ -220,14 +242,19 @@ class StablePrefixProjector:
         protect_recent_rounds: int = PROTECT_RECENT_ROUNDS,
         fold_final_reviews: bool = False,
         fold_history_sections: bool = False,
+        attach_lineage_overview: bool = False,
+        overview_max_bytes: int = _DEFAULT_OVERVIEW_MAX_BYTES,
     ) -> None:
         _require_bytes("threshold_bytes", threshold_bytes, optional=True, positive=True)
+        _require_bytes("overview_max_bytes", overview_max_bytes, positive=True)
         if type(protect_recent_rounds) is not int or protect_recent_rounds < 0:
             raise ValueError("protect_recent_rounds must be a non-negative integer")
         self.threshold_bytes = threshold_bytes
         self.protect_recent_rounds = protect_recent_rounds
         self.fold_final_reviews = bool(fold_final_reviews)
         self.fold_history_sections = bool(fold_history_sections)
+        self.attach_lineage_overview = bool(attach_lineage_overview)
+        self.overview_max_bytes = overview_max_bytes
         self._folded: dict[int, dict[str, Any]] = {}
         self._folded_findings: dict[int, dict[str, Any]] = {}
         self._folded_decisions: dict[int, dict[str, Any]] = {}
@@ -559,6 +586,16 @@ class StablePrefixProjector:
                 if _size(marker) < _elements_size(batch_items):
                     self._folded_asset_batches.append((covered, cutoff, marker))
 
+    def _attach_overview(self, out: dict[str, Any]) -> dict[str, Any]:
+        if not self.attach_lineage_overview or _OVERVIEW_KEY in out:
+            return out
+        from base_harness.lineage_pkg_bridge import build_planner_overview
+
+        overview = build_planner_overview(out, max_bytes=self.overview_max_bytes)
+        if overview is not None:
+            out[_OVERVIEW_KEY] = overview
+        return out
+
     def project(
         self, payload: Mapping[str, Any], *, current_round: int,
         pinned_ids: Iterable[str] = (), minimal: bool = False,
@@ -612,7 +649,7 @@ class StablePrefixProjector:
         out = self._apply_history_sections(out, active)
         limit = threshold_bytes if threshold_bytes is not None else self.threshold_bytes
         if limit is None or system_bytes + _size(out) <= limit:
-            return out
+            return self._attach_overview(out)
         for rnd in sorted(by_round):
             if rnd in protected or rnd in self._folded:
                 continue
@@ -623,7 +660,8 @@ class StablePrefixProjector:
         active = applicable()
         self._fold_history_sections_once(payload, active)
         out = self._apply(payload, ledger, by_round, active)
-        return self._apply_history_sections(out, active)
+        out = self._apply_history_sections(out, active)
+        return self._attach_overview(out)
 
     def recall(
         self, projected_payload: Mapping[str, Any], full_payload: Mapping[str, Any],

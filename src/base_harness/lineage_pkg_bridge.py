@@ -8,7 +8,7 @@ independent `intent_lineage` package (`Lineage`, `Overview`, `Receipt`, `save`, 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -33,14 +33,23 @@ from intent_lineage import (
 from base_harness.types import ExplorationState, IntentExecutionSummary, IntentTask
 
 __all__ = [
+    "LINEAGE_ARCHIVE_FILENAME",
+    "LINEAGE_RECEIPTS_FILENAME",
+    "LineageArchiveSink",
     "LineagePackageBridge",
     "Overview",
     "Page",
     "PageTooSmall",
     "Receipt",
     "StaleResult",
+    "build_planner_overview",
     "load_receipts",
+    "verify_lineage_archive",
 ]
+
+LINEAGE_ARCHIVE_FILENAME = "lineage_core.sqlite3"
+LINEAGE_RECEIPTS_FILENAME = "lineage_receipts.jsonl"
+DEFAULT_OVERVIEW_MAX_BYTES = 8192
 
 
 def _clean_text(value: str | None, fallback: str) -> str:
@@ -233,3 +242,152 @@ class LineagePackageBridge:
     ) -> Overview:
         """Read a frozen `Overview` directly from SQLite without restoring full history."""
         return read_overview(Path(db_path), receipt)
+
+
+def build_planner_overview(
+    payload: Mapping[str, Any], *, max_bytes: int = DEFAULT_OVERVIEW_MAX_BYTES,
+) -> dict[str, Any] | None:
+    """Build a byte-bounded `intent_lineage.Overview` JSON view from a verified decide payload.
+
+    Reads only the already-filtered `intent_ledger` rows so excluded or tombstoned records
+    never enter the overview. Returns None when no readable intent rows exist.
+    """
+    ledger = payload.get("intent_ledger")
+    if not isinstance(ledger, list) or not ledger:
+        return None
+    scope = str(payload.get("run_id") or "planner")
+    if not scope.strip():
+        scope = "planner"
+    lineage = Lineage(scope)
+    seen: set[str] = set()
+    for item in ledger:
+        if not isinstance(item, Mapping):
+            continue
+        if "folded_round" in item and isinstance(item.get("intents"), list):
+            for sub in item["intents"]:
+                if not isinstance(sub, Mapping):
+                    continue
+                iid = sub.get("id")
+                if not isinstance(iid, str) or not iid.strip() or iid in seen:
+                    continue
+                key = iid.strip()
+                seen.add(key)
+                desc = _clean_text(str(sub.get("subject") or ""), key)
+                lineage.set_goal(key, desc)
+                ticket = lineage.begin(key)
+                lineage.record(
+                    ticket,
+                    {
+                        "end": sub.get("end"),
+                        "pass": sub.get("pass", 0),
+                        "fail": sub.get("fail", 0),
+                        "review": sub.get("review", 0),
+                        "folded": True,
+                    },
+                    evidence=(f"folded:{key}",),
+                )
+            continue
+        iid = item.get("id")
+        if not isinstance(iid, str) or not iid.strip() or iid in seen:
+            continue
+        key = iid.strip()
+        seen.add(key)
+        desc = _clean_text(str(item.get("subject") or item.get("profile") or ""), key)
+        lineage.set_goal(key, desc)
+        ticket = lineage.begin(key)
+        lineage.record(
+            ticket,
+            {
+                "round": item.get("round"),
+                "end": item.get("end"),
+                "clean": item.get("clean"),
+            },
+            evidence=(f"ledger:{key}",),
+        )
+    if not seen:
+        return None
+    view = lineage.overview()
+    try:
+        page = view.page(max_bytes=max_bytes, offset=0)
+    except PageTooSmall:
+        return None
+    decoded = json.loads(page.data.decode("utf-8"))
+    decoded["truncated"] = page.next_offset is not None
+    decoded["max_bytes"] = max_bytes
+    return decoded
+
+
+class LineageArchiveSink:
+    """Round-boundary SQLite archive sink backed by `intent_lineage` (Iter76/77).
+
+    Supports crash-safe resume: `open_or_restore` reloads the existing `lineage_core.sqlite3`
+    archive when present so resumed runs append seamlessly to the same receipt chain.
+    """
+
+    def __init__(
+        self,
+        run_id: str,
+        run_dir: Path,
+        *,
+        bridge: LineagePackageBridge | None = None,
+    ) -> None:
+        self.run_id = run_id
+        self.run_dir = Path(run_dir)
+        self.db_path = self.run_dir / "private" / LINEAGE_ARCHIVE_FILENAME
+        self.receipts_path = self.run_dir / "private" / LINEAGE_RECEIPTS_FILENAME
+        self._bridge = bridge if bridge is not None else LineagePackageBridge(run_id)
+        self._last_saved_history: bytes | None = None
+
+    @property
+    def bridge(self) -> LineagePackageBridge:
+        return self._bridge
+
+    @classmethod
+    def open_or_restore(cls, run_id: str, run_dir: Path) -> LineageArchiveSink:
+        """Open an existing `lineage_core.sqlite3` archive on resume, or start a new one."""
+        db_path = Path(run_dir) / "private" / LINEAGE_ARCHIVE_FILENAME
+        if db_path.exists():
+            restored = LineagePackageBridge.from_archive(db_path)
+            sink = cls(run_id, run_dir, bridge=restored)
+            sink._last_saved_history = restored.export_history()
+            return sink
+        return cls(run_id, run_dir)
+
+    def checkpoint_state(self, state: ExplorationState) -> Receipt | None:
+        """Mirror `state` and append a new SQLite receipt when history changed."""
+        self._bridge.sync_state(state)
+        current_history = self._bridge.export_history()
+        if self._last_saved_history == current_history:
+            return None
+        receipt = self._bridge.save_archive(self.db_path, receipts_path=self.receipts_path)
+        self._last_saved_history = current_history
+        return receipt
+
+
+def verify_lineage_archive(run_dir: Path) -> dict[str, Any]:
+    """Verify `private/lineage_core.sqlite3` and its receipts using low-RAM `read_overview`."""
+    base = Path(run_dir) / "private"
+    db_path = base / LINEAGE_ARCHIVE_FILENAME
+    receipts_path = base / LINEAGE_RECEIPTS_FILENAME
+    if not db_path.exists():
+        return {"present": False, "ok": True, "receipt_count": 0}
+    try:
+        receipts = load_receipts(receipts_path)
+        for receipt in receipts:
+            read_overview(db_path, receipt)
+        latest = read_overview(db_path)
+        return {
+            "present": True,
+            "ok": True,
+            "receipt_count": len(receipts),
+            "latest_receipt": asdict(receipts[-1]) if receipts else None,
+            "scope": latest.scope,
+            "active_count": len(latest.rows),
+            "counts": dict(latest.counts),
+        }
+    except Exception as exc:  # pragma: no cover - defensive audit boundary
+        return {
+            "present": True,
+            "ok": False,
+            "error": str(exc),
+        }

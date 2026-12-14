@@ -2911,6 +2911,7 @@ class Harness:
             engine.checkpoint_support = self._checkpoint_support(
                 run_store, run_dir.name, capture=capture
             )
+            engine.lineage_archive_dir = run_dir
             return engine
 
         run_store = TransactionStore(extra_secrets=self._literal_secrets)
@@ -3678,6 +3679,7 @@ class Harness:
         engine.checkpoint_support = self._checkpoint_support(
             run_store, run_dir.name, auth_store=run_auth_store, capture=capture
         )
+        engine.lineage_archive_dir = run_dir
         return engine
 
 
