@@ -49,11 +49,11 @@ def test_implicit_run_id_archives_at_round_boundaries_and_exit(tmp_path, round_l
     receipts = tmp_path / "private/lineage_receipts.jsonl"
     observed = []
 
-    def second(state):
-        observed.extend(load_receipts(receipts))
-        return SECOND
+    def at_boundary(state):
+        observed.append([(r.scope, r.count) for r in load_receipts(receipts)])
+        return SECOND if len(state.summaries) == 1 else complete(3)
 
-    planner = ScriptPlanner([FIRST, second, complete(3)])
+    planner = ScriptPlanner([FIRST, at_boundary, at_boundary])
     engine = ExplorationEngine(planner, ScriptWorker(), lineage_archive_dir=tmp_path)
     result = engine.run(ObjectiveSpec(
         SPEC.objective, core_compat=True, constraints=RunConstraints(max_rounds=round_limit),
@@ -62,7 +62,8 @@ def test_implicit_run_id_archives_at_round_boundaries_and_exit(tmp_path, round_l
     assert len(planner.states) == round_limit
     assert [s.intent_id for s in result.state.summaries] == ["one", "two"]
     assert engine.last_lineage_archive_error is None
-    assert [(r.scope, r.count) for r in observed] == [(result.run_id, 2)]
+    chain = [(result.run_id, 2), (result.run_id, 4)]
+    assert observed == [chain[:1], chain][:round_limit - 1]
     _assert_chain(tmp_path, result.run_id)
 
 
