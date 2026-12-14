@@ -121,8 +121,19 @@ def report_finding_tool(
         evidence, read_calls = _bind_read_calls(
             evidence, context.run_id, store, context.evidence_ids
         )
+        evidence, sandbox_calls, ambiguous_sandbox = _bind_sandbox_calls(
+            evidence, arguments["target"], context.run_id, store, context.evidence_ids
+        )
         evidence, normalized = _normalize_citations(evidence, context.run_id, store)
         verdict = Verdict(arguments["verdict"])
+        if ambiguous_sandbox and (
+            verdict in {Verdict.FAIL, Verdict.PASS}
+            or any(item.call_id in ambiguous_sandbox and item.quote for item in evidence)
+        ):
+            return ToolOutput(
+                _ambiguous_sandbox_problem(ambiguous_sandbox, context.run_id, store),
+                is_error=True,
+            )
         retry_requested = arguments.get("retry_requested", False)
         retry_problem = retry_metadata_problem(
             verdict=verdict.value, retry_requested=retry_requested,
@@ -206,6 +217,14 @@ def report_finding_tool(
                 f" Evidence that cited a read-only http_extract call was recorded under the "
                 f"captured transaction that call read ({pairs})."
             )
+        if sandbox_calls:
+            pairs = ", ".join(f"{call} -> {tx}" for call, tx in sandbox_calls.items())
+            content += (
+                f" Evidence that cited a code_sandbox call was recorded under its recorded "
+                f"HTTP transaction ({pairs})."
+            )
+        if ambiguous_sandbox:
+            content += " " + _ambiguous_sandbox_problem(ambiguous_sandbox, context.run_id, store)
         if normalized:
             content += " Citations recorded in canonical form: " + "; ".join(normalized) + "."
         if not evidence or unbound_calls:
@@ -402,6 +421,139 @@ def _bind_read_calls(
             item = replace(item, call_id=target)
         bound.append(item)
     return tuple(bound), resolved
+
+
+_MAX_AMBIGUOUS_CHILDREN_SHOWN = 12
+
+
+def _url_matches_target(record: dict[str, Any], target: str) -> bool:
+    if not isinstance(target, str):
+        return False
+    parsed = urlsplit(target.strip())
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.path in {"", "/"}
+    ):
+        return False
+    req = record.get("request")
+    req_url = req.get("url") if isinstance(req, dict) else None
+    if not isinstance(req_url, str) or not req_url:
+        return False
+    rp = urlsplit(req_url)
+    if (
+        rp.scheme.lower() != parsed.scheme.lower()
+        or rp.netloc.lower() != parsed.netloc.lower()
+        or (rp.path or "/") != parsed.path
+    ):
+        return False
+    return not parsed.query or rp.query == parsed.query
+
+
+def _bind_sandbox_calls(
+    evidence: tuple[EvidenceRef, ...],
+    target: str,
+    run_id: str,
+    store: TransactionStore | None,
+    citable: frozenset[str] = frozenset(),
+) -> tuple[tuple[EvidenceRef, ...], dict[str, str], dict[str, tuple[str, ...]]]:
+    """Rebind an outer `code_sandbox` call_id to its host-recorded `.http.NNNN` transaction.
+
+    Only considers child IDs that are both in `citable` (`context.evidence_ids`) and stored as
+    this worker's own HTTP transactions, so verifier-owned non-citable transactions are never
+    touched. Rebinds deterministically when exactly one child exists, or when the cited quote
+    or non-root target URL uniquely identifies one child. Returns `(evidence, resolved,
+    ambiguous)`.
+    """
+    if store is None or not citable:
+        return evidence, {}, {}
+    bound: list[EvidenceRef] = []
+    resolved: dict[str, str] = {}
+    ambiguous: dict[str, tuple[str, ...]] = {}
+    for item in evidence:
+        if (
+            store.get(run_id, item.call_id) is not None
+            or store.get_reference(run_id, item.call_id) is not None
+        ):
+            bound.append(item)
+            continue
+        prefix = f"{item.call_id}.http."
+        children = tuple(
+            sorted(
+                cid
+                for cid in citable
+                if cid.startswith(prefix) and store.get(run_id, cid) is not None
+            )
+        )
+        if not children:
+            bound.append(item)
+            continue
+        chosen: str | None = None
+        if len(children) == 1:
+            chosen = children[0]
+        else:
+            if item.quote:
+                quote_matches: list[str] = []
+                for cid in children:
+                    rec = store.get(run_id, cid)
+                    if rec is None:
+                        continue
+                    try:
+                        val = resolve_pointer(rec, item.field or DEFAULT_QUOTE_FIELD)
+                    except PointerError:
+                        val = None
+                    if (
+                        (val is not None and _quote_matches(val, item.quote))
+                        or _canonical_citation(replace(item, call_id=cid), rec) is not None
+                    ):
+                        quote_matches.append(cid)
+                if len(quote_matches) == 1:
+                    chosen = quote_matches[0]
+            if chosen is None:
+                url_matches = [
+                    cid
+                    for cid in children
+                    if isinstance(rec := store.get(run_id, cid), dict)
+                    and _url_matches_target(rec, target)
+                ]
+                if len(url_matches) == 1:
+                    chosen = url_matches[0]
+        if chosen is not None:
+            resolved[item.call_id] = chosen
+            bound.append(replace(item, call_id=chosen))
+        else:
+            ambiguous[item.call_id] = children
+            bound.append(item)
+    return tuple(bound), resolved, ambiguous
+
+
+def _ambiguous_sandbox_problem(
+    ambiguous: dict[str, tuple[str, ...]],
+    run_id: str,
+    store: TransactionStore | None,
+) -> str:
+    parts: list[str] = []
+    for call_id, children in ambiguous.items():
+        described: list[str] = []
+        for cid in children[:_MAX_AMBIGUOUS_CHILDREN_SHOWN]:
+            rec = store.get(run_id, cid) if store is not None else None
+            if isinstance(rec, dict):
+                req = rec.get("request") or {}
+                resp = rec.get("response") or {}
+                method = req.get("method", "?")
+                url = req.get("url", "?")
+                status = resp.get("status", "?")
+                described.append(f"{cid} ({method} {url} -> {status})")
+            else:
+                described.append(cid)
+        more = len(children) - _MAX_AMBIGUOUS_CHILDREN_SHOWN
+        suffix = f" (+{more} more)" if more > 0 else ""
+        parts.append(
+            f"call {call_id} is a code_sandbox call with {len(children)} recorded HTTP "
+            f"transactions; cite the specific .http.NNNN transaction ID(s) in "
+            f"evidence[].call_id: {', '.join(described)}{suffix}"
+        )
+    return " | ".join(parts)
 
 
 def _stored_record(

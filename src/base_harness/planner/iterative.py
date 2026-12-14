@@ -140,6 +140,7 @@ from base_harness.worker_profiles import (
     HOST_VERIFIER_TOOLS,
     PASSIVE_HTTP_VERIFY_TOOL,
     PENTEST_ORACLE_TOOL,
+    PRIMARY_RECON_PROFILE_IDS,
     CapabilitySnapshot,
     effective_tools,
     is_standalone_selection,
@@ -1800,9 +1801,11 @@ def build_decision_messages(
     )
     if not permission_names and not compact:
         system_prompt = _without_permission_tools_bullet(system_prompt)
-    # A comparison-arm-only run (Iter67, e.g. sandbox_only) is not a scan-only run.
+    # A comparison-arm-only run (Iter67, e.g. sandbox_only) or a hybrid run with a primary
+    # recon profile (general / sandbox_recon) is not a specialist-scan-only run.
     if (
-        snapshot is not None and "general" not in snapshot.profiles
+        snapshot is not None
+        and not (PRIMARY_RECON_PROFILE_IDS & set(snapshot.profiles))
         and not is_standalone_selection(snapshot.profiles)
     ):
         selected = ", ".join(sorted(snapshot.profiles))
@@ -2101,8 +2104,10 @@ def build_decision_messages(
         "failed_candidates": failed_candidates,
         "candidate_guidance": (
             "Do not retry failed_candidates unchanged. Select a different candidate from the "
-            "remaining scope or discovered assets; complete or abort only when alternatives are "
-            "exhausted or continuation is impossible."
+            "remaining scope or discovered assets; a blocker on one route or tool does not "
+            "justify abort while other unvisited public/authenticated routes or candidates "
+            "remain. Complete or abort only when alternatives are genuinely exhausted or "
+            "continuation is impossible."
         ),
         **_planner_discoveries(state),
         "exploration_graph": {

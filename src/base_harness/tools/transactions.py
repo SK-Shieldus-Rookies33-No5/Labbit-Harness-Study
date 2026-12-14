@@ -742,13 +742,24 @@ class TransactionStore:
                     index.record_gap(CoverageGap.PROXY_IDENTITY_MISMATCH)
                     return
                 self._queue_secret_forms(parent_run_id, index.add(record))
-                if (
-                    response is None or execution.get("error") is not None
-                    or response.get("body", {}).get("truncated") is not False
-                    or request.get("body", {}).get("truncated") is not False
+                request_partial = (
+                    request.get("body", {}).get("truncated") is not False
                     or "\ufffd" in str(request.get("body", {}).get("text", ""))
+                )
+                response_partial = response is not None and (
+                    execution.get("error") is not None
+                    or response.get("body", {}).get("truncated") is not False
                     or "\ufffd" in str(response.get("body", {}).get("text", ""))
-                ):
+                )
+                # When upstream connect/timeout fails before any response is captured
+                # (response is None with an execution error), HttpForwardProxy returns a
+                # synthetic 502/504 and forwards zero upstream bytes to the client, while
+                # the full request was already harvested above. Still fail closed if a
+                # response is missing without an error.
+                unexplained_missing_response = (
+                    response is None and execution.get("error") is None
+                )
+                if request_partial or response_partial or unexplained_missing_response:
                     index.record_gap(CoverageGap.PROXY_CAPTURE_PARTIAL)
                 self._proxy_secret_captures[(worker_run_id, transaction_id)] = (
                     _ProxySecretCapture(

@@ -684,3 +684,60 @@ def test_proxy_secret_observer_exception_withholds_inventory(tmp_path: Path) -> 
             assert data["analysis_status"] == "partial"
             assert data["endpoints"] == []
             assert "proxy-secret-123" not in json.dumps(data)
+
+
+def test_proxy_upstream_connect_error_does_not_poison_secret_index(tmp_path: Path) -> None:
+    """An upstream timeout/connect failure (response=None with execution.error) delivers zero
+    upstream bytes to the client and already harvested the complete request, so it must not
+    open PROXY_CAPTURE_PARTIAL and blind subsequent code_sandbox / api_inventory calls."""
+    with TrafficStore(tmp_path / "traffic.sqlite3") as traffic:
+        store = TransactionStore(durable_sink=traffic)
+        store.bind_worker("worker-1", "main", "r2_public_api")
+
+        def _make_record(tx_id: str, *, response: dict | None, error: str | None) -> dict:
+            return {
+                "schema_version": "1",
+                "transaction_id": tx_id,
+                "run_id": "main",
+                "intent_id": "r2_public_api",
+                "worker_run_id": "worker-1",
+                "request": {
+                    "method": "GET",
+                    "url": "http://bank.example:8080/api/catalog/",
+                    "headers": [{"name": "Host", "value": "bank.example:8080"}],
+                    "query": [],
+                    "body": {"state": "not_applicable", "text": "", "bytes": 0, "truncated": False},
+                },
+                "response": response,
+                "timing": {"duration_ms": 5000, "definition": "wall"},
+                "execution": {
+                    "sent_at": "2026-12-14T13:30:13+00:00",
+                    "proxy_request_sha256": "a" * 64,
+                    "upstream_dispatched": False,
+                    "redirects": [],
+                    "error": error,
+                    "timeout": error is not None,
+                },
+            }
+
+        timeout_rec = _make_record(
+            "call-1.http.0001", response=None, error="TimeoutError: timed out"
+        )
+        traffic.append(
+            run_id="main", intent_id="r2_public_api", worker_run_id="worker-1",
+            record=timeout_rec, source="proxy",
+        )
+        store.observe_proxy_secret_capture("main", "worker-1", timeout_rec)
+        assert store.run_secret_index_state("worker-1")[0] is True
+        assert store.run_secret_coverage_gaps("main") == {}
+        assert store.run_text_contains_secret("main", "plain sandbox stdout 123") is False
+
+        # Unexplained missing response (response=None AND error=None) must still fail closed.
+        missing_rec = _make_record("call-1.http.0002", response=None, error=None)
+        traffic.append(
+            run_id="main", intent_id="r2_public_api", worker_run_id="worker-1",
+            record=missing_rec, source="proxy",
+        )
+        store.observe_proxy_secret_capture("main", "worker-1", missing_rec)
+        assert store.run_secret_index_state("worker-1")[0] is False
+        assert store.run_secret_coverage_gaps("main") == {"proxy_capture_partial": 1}

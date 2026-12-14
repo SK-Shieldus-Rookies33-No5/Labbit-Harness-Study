@@ -736,3 +736,116 @@ def test_sandbox_recon_opt_in_only_and_hybrid_preset_loads():
         assert cfg.scan_profiles is None
         assert len(cfg.objective) <= 4000
         assert "X-Preferred-Region" not in cfg.objective
+
+
+def test_sandbox_recon_hybrid_does_not_inject_specialist_only_abort_banner():
+    from dataclasses import replace
+
+    from base_harness.config import LoopLimits
+    from base_harness.planner.iterative import build_decision_messages
+    from base_harness.tools.registry import ToolRegistry
+    from base_harness.types import ExplorationState, ObjectiveSpec
+
+    full_snapshot = worker_profiles.load_snapshot()
+    hybrid_snapshot = replace(
+        full_snapshot,
+        profiles={
+            pid: full_snapshot.profiles[pid]
+            for pid in ("sandbox_recon", "sqli_proof", "xss_proof", "bola_idor")
+        },
+    )
+    specialist_snapshot = replace(
+        full_snapshot,
+        profiles={pid: full_snapshot.profiles[pid] for pid in ("sqli_proof", "xss_proof")},
+    )
+    spec = ObjectiveSpec("Test objective")
+    state = ExplorationState(run_id="run-1")
+    catalog = ToolRegistry()
+    limits = LoopLimits()
+    banner = "This run permits only these specialist worker profiles:"
+
+    hybrid_messages = build_decision_messages(
+        spec, state, catalog, limits, 1, (4, 8, 12, 4), snapshot=hybrid_snapshot,
+    )
+    assert banner not in hybrid_messages[0].content
+
+    specialist_messages = build_decision_messages(
+        spec, state, catalog, limits, 1, (4, 8, 12, 4), snapshot=specialist_snapshot,
+    )
+    assert banner in specialist_messages[0].content
+
+
+def test_report_finding_rebinds_outer_code_sandbox_call_id(live):
+    from base_harness.tools.builtin.common.findings import report_finding_tool
+
+    spec = _live_sandbox(live)
+    multi_fetch = (
+        "import urllib.request\n"
+        f"for p in ('/alpha', '/beta'):\n"
+        f"    print(urllib.request.urlopen({live.url!r} + p).status)\n"
+    )
+    single_out = spec.handler(
+        {
+            "language": "python",
+            "code": _FETCH.format(url=live.url + "/only"),
+            "allow_network": True,
+        },
+        ToolContext("worker-a", "sb-single", timeout_s=60),
+    )
+    multi_out = spec.handler(
+        {"language": "python", "code": multi_fetch, "allow_network": True},
+        ToolContext("worker-a", "sb-multi", timeout_s=60),
+    )
+    assert single_out.child_evidence_ids == ("sb-single.http.0001",)
+    assert multi_out.child_evidence_ids == ("sb-multi.http.0001", "sb-multi.http.0002")
+
+    report = report_finding_tool(live.store)
+    ev_ids = frozenset((
+        "sb-single", "sb-multi", *single_out.child_evidence_ids, *multi_out.child_evidence_ids
+    ))
+
+    # 1. Single child -> deterministically rebounds outer call_id to .http.0001.
+    out1 = report.handler(
+        {
+            "check": "header_check",
+            "verdict": "FAIL",
+            "title": "Single child rebind",
+            "target": live.url + "/only",
+            "rationale": "observed",
+            "evidence": [{"call_id": "sb-single", "field": "/response/status", "quote": "200"}],
+        },
+        ToolContext("worker-a", "rep-1", ev_ids),
+    )
+    assert not out1.is_error, out1.content
+    assert out1.findings[0].evidence[0].call_id == "sb-single.http.0001"
+    assert "sb-single -> sb-single.http.0001" in out1.content
+
+    # 2. Multi-child disambiguated by target URL -> rebounds to matching .http.0002.
+    out2 = report.handler(
+        {
+            "check": "header_check",
+            "verdict": "FAIL",
+            "title": "Target disambiguated rebind",
+            "target": live.url + "/beta",
+            "rationale": "observed",
+            "evidence": [{"call_id": "sb-multi", "field": "/response/status", "quote": "200"}],
+        },
+        ToolContext("worker-a", "rep-2", ev_ids),
+    )
+    assert not out2.is_error, out2.content
+    assert out2.findings[0].evidence[0].call_id == "sb-multi.http.0002"
+
+    # 3. Multi-child ambiguous on FAIL (bare origin target) -> rejected with explicit child IDs.
+    out3 = report.handler(
+        {
+            "check": "header_check",
+            "verdict": "FAIL",
+            "title": "Ambiguous outer call_id",
+            "target": live.url,
+            "rationale": "observed",
+            "evidence": [{"call_id": "sb-multi", "field": "/response/status", "quote": "200"}],
+        },
+        ToolContext("worker-a", "rep-3", ev_ids),
+    )
+    assert out3.is_error
+    assert "sb-multi.http.0001" in out3.content and "sb-multi.http.0002" in out3.content
