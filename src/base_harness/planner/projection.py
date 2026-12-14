@@ -52,8 +52,14 @@ __all__ = [
 PROTECT_RECENT_ROUNDS = 2
 RECALLED_KEY = "recalled_round"
 _LEDGER_KEY = "intent_ledger"
+_FINDINGS_KEY = "findings"
+_DECISIONS_KEY = "prior_decisions"
+_ASSETS_KEY = "discovered_assets"
 _INSERT_AFTER = "intent_ledger_total"
 _CLOSED_STATUSES = frozenset({"satisfied", "closed", "done", "met"})
+_ASSETS_PROTECT_RECENT = 48
+_FINDINGS_TARGET_SAMPLE = 8
+_ASSETS_BATCH_SAMPLE = 5
 
 _MARKER_NOTE = (
     "An intent_ledger row with folded_round stands for every card of that round, which all"
@@ -213,6 +219,7 @@ class StablePrefixProjector:
         self, *, threshold_bytes: int | None = None,
         protect_recent_rounds: int = PROTECT_RECENT_ROUNDS,
         fold_final_reviews: bool = False,
+        fold_history_sections: bool = False,
     ) -> None:
         _require_bytes("threshold_bytes", threshold_bytes, optional=True, positive=True)
         if type(protect_recent_rounds) is not int or protect_recent_rounds < 0:
@@ -220,7 +227,11 @@ class StablePrefixProjector:
         self.threshold_bytes = threshold_bytes
         self.protect_recent_rounds = protect_recent_rounds
         self.fold_final_reviews = bool(fold_final_reviews)
+        self.fold_history_sections = bool(fold_history_sections)
         self._folded: dict[int, dict[str, Any]] = {}
+        self._folded_findings: dict[int, dict[str, Any]] = {}
+        self._folded_decisions: dict[int, dict[str, Any]] = {}
+        self._folded_asset_batches: list[tuple[int, int, dict[str, Any]]] = []
         # One recall per planner turn: the round of the latest `project` call and whether a
         # recall already succeeded for it.
         self._turn_round: int | None = None
@@ -332,6 +343,222 @@ class StablePrefixProjector:
             out[FOLDED_SUMMARY_KEY] = {"projector": "stable_prefix", "note": _MARKER_NOTE}
         return out
 
+    @staticmethod
+    def _intent_to_round(markers: Mapping[int, Mapping[str, Any]]) -> dict[str, int]:
+        mapping: dict[str, int] = {}
+        for rnd, marker in markers.items():
+            intents = marker.get("intents")
+            if not isinstance(intents, list):
+                continue
+            for item in intents:
+                if isinstance(item, Mapping):
+                    intent_id = item.get("id")
+                    if isinstance(intent_id, str) and intent_id:
+                        mapping[intent_id] = rnd
+        return mapping
+
+    @staticmethod
+    def _foldable_findings_by_round(
+        findings: list[Any], intent_to_round: Mapping[str, int],
+    ) -> dict[int, list[int]]:
+        by_round: dict[int, list[int]] = {}
+        for pos, item in enumerate(findings):
+            if not isinstance(item, Mapping):
+                continue
+            if "folded_findings_round" in item or item.get("verdict") == "FAIL":
+                continue
+            owner_id = item.get("intent_id") or item.get("source_intent_id")
+            if not isinstance(owner_id, str) or owner_id not in intent_to_round:
+                continue
+            by_round.setdefault(intent_to_round[owner_id], []).append(pos)
+        return by_round
+
+    @staticmethod
+    def _findings_marker(rnd: int, rows: list[Mapping[str, Any]]) -> dict[str, Any]:
+        verdicts: dict[str, int] = {}
+        checks: dict[str, int] = {}
+        targets_sample: list[str] = []
+        seen_targets: set[str] = set()
+        owner_ids: set[str] = set()
+        for row in rows:
+            verdict = row.get("verdict")
+            vkey = str(verdict) if verdict is not None else "UNKNOWN"
+            verdicts[vkey] = verdicts.get(vkey, 0) + 1
+            check = row.get("check") or row.get("vulnerability_id")
+            if isinstance(check, str) and check:
+                checks[check] = checks.get(check, 0) + 1
+            target = row.get("target")
+            if (
+                isinstance(target, str) and target
+                and target not in seen_targets
+                and len(targets_sample) < _FINDINGS_TARGET_SAMPLE
+            ):
+                seen_targets.add(target)
+                targets_sample.append(target)
+            owner = row.get("intent_id") or row.get("source_intent_id")
+            if isinstance(owner, str) and owner:
+                owner_ids.add(owner)
+        return {
+            "folded_findings_round": rnd,
+            "sha256": round_digest(rows),
+            "count": len(rows),
+            "verdicts": dict(sorted(verdicts.items())),
+            "checks": dict(sorted(checks.items())),
+            "targets_sample": targets_sample,
+            "intent_ids": sorted(owner_ids),
+        }
+
+    @staticmethod
+    def _decision_marker(rnd: int, decision: Mapping[str, Any]) -> dict[str, Any]:
+        intent_ids = decision.get("intent_ids")
+        ids = [i for i in intent_ids if isinstance(i, str)] if isinstance(intent_ids, list) else []
+        return {
+            "folded_decision_round": rnd,
+            "round_index": rnd,
+            "action": decision.get("action"),
+            "intent_ids": ids,
+            "sha256": round_digest([decision]),
+        }
+
+    @staticmethod
+    def _assets_batch_marker(
+        batch_index: int, start: int, end: int, items: list[Any],
+    ) -> dict[str, Any]:
+        sample = [item for item in items[:_ASSETS_BATCH_SAMPLE] if isinstance(item, str)]
+        return {
+            "folded_assets_batch": batch_index,
+            "range": [start, end],
+            "count": end - start,
+            "sha256": hashlib.sha256(canonical_json(items).encode("utf-8")).hexdigest(),
+            "sample": sample,
+        }
+
+    def _apply_history_sections(
+        self, out: dict[str, Any], active_markers: Mapping[int, Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        if not self.fold_history_sections:
+            return out
+        # 1. Findings: replace cached folded rounds' non-FAIL findings with immutable markers.
+        findings = out.get(_FINDINGS_KEY)
+        if isinstance(findings, list) and self._folded_findings and active_markers:
+            intent_to_round = self._intent_to_round(active_markers)
+            by_round = self._foldable_findings_by_round(findings, intent_to_round)
+            applicable_f: dict[int, dict[str, Any]] = {}
+            for rnd, marker in self._folded_findings.items():
+                positions = by_round.get(rnd)
+                if not positions or rnd not in active_markers:
+                    continue
+                rows = [findings[p] for p in positions]
+                if round_digest(rows) == marker["sha256"]:
+                    applicable_f[rnd] = marker
+            if applicable_f:
+                first_pos = {by_round[rnd][0]: rnd for rnd in applicable_f}
+                dropped_pos = {p for rnd in applicable_f for p in by_round[rnd][1:]}
+                new_findings: list[Any] = []
+                for pos, item in enumerate(findings):
+                    if pos in first_pos:
+                        new_findings.append(copy.deepcopy(applicable_f[first_pos[pos]]))
+                    elif pos not in dropped_pos:
+                        new_findings.append(item)
+                out[_FINDINGS_KEY] = new_findings
+
+        # 2. Prior decisions: replace cached folded rounds' decisions with immutable markers.
+        decisions = out.get(_DECISIONS_KEY)
+        if isinstance(decisions, list) and self._folded_decisions and active_markers:
+            changed = False
+            new_decisions: list[Any] = []
+            for item in decisions:
+                if (
+                    isinstance(item, Mapping)
+                    and "folded_decision_round" not in item
+                    and type(item.get("round_index")) is int
+                ):
+                    rnd = item["round_index"]
+                    marker = self._folded_decisions.get(rnd)
+                    if (
+                        marker is not None
+                        and rnd in active_markers
+                        and round_digest([item]) == marker["sha256"]
+                    ):
+                        new_decisions.append(copy.deepcopy(marker))
+                        changed = True
+                        continue
+                new_decisions.append(item)
+            if changed:
+                out[_DECISIONS_KEY] = new_decisions
+
+        # 3. Discovered assets: apply cached immutable prefix batches sequentially.
+        assets = out.get(_ASSETS_KEY)
+        if isinstance(assets, list) and self._folded_asset_batches:
+            applied_markers: list[Any] = []
+            covered = 0
+            for start, end, marker in self._folded_asset_batches:
+                if start != covered or end > len(assets):
+                    break
+                slice_digest = hashlib.sha256(
+                    canonical_json(assets[start:end]).encode("utf-8")
+                ).hexdigest()
+                if slice_digest != marker["sha256"]:
+                    break
+                applied_markers.append(copy.deepcopy(marker))
+                covered = end
+            if applied_markers:
+                out[_ASSETS_KEY] = applied_markers + assets[covered:]
+
+        return out
+
+    def _fold_history_sections_once(
+        self, payload: Mapping[str, Any], active_markers: Mapping[int, Mapping[str, Any]],
+    ) -> None:
+        if not self.fold_history_sections:
+            return
+        findings = payload.get(_FINDINGS_KEY)
+        if isinstance(findings, list) and active_markers:
+            intent_to_round = self._intent_to_round(active_markers)
+            by_round = self._foldable_findings_by_round(findings, intent_to_round)
+            for rnd in sorted(by_round):
+                if rnd in self._folded_findings:
+                    continue
+                rows = [findings[p] for p in by_round[rnd]]
+                marker = self._findings_marker(rnd, rows)
+                if _size(marker) < _elements_size(rows):
+                    self._folded_findings[rnd] = marker
+
+        decisions = payload.get(_DECISIONS_KEY)
+        if isinstance(decisions, list) and active_markers:
+            for item in decisions:
+                if (
+                    isinstance(item, Mapping)
+                    and "folded_decision_round" not in item
+                    and type(item.get("round_index")) is int
+                ):
+                    rnd = item["round_index"]
+                    if rnd in active_markers and rnd not in self._folded_decisions:
+                        marker = self._decision_marker(rnd, item)
+                        if _size(marker) < _size(item):
+                            self._folded_decisions[rnd] = marker
+
+        assets = payload.get(_ASSETS_KEY)
+        if isinstance(assets, list):
+            covered = 0
+            for start, end, marker in self._folded_asset_batches:
+                if start != covered or end > len(assets):
+                    return
+                slice_digest = hashlib.sha256(
+                    canonical_json(assets[start:end]).encode("utf-8")
+                ).hexdigest()
+                if slice_digest != marker["sha256"]:
+                    return
+                covered = end
+            cutoff = len(assets) - _ASSETS_PROTECT_RECENT
+            if cutoff > covered:
+                batch_items = assets[covered:cutoff]
+                marker = self._assets_batch_marker(
+                    len(self._folded_asset_batches), covered, cutoff, batch_items,
+                )
+                if _size(marker) < _elements_size(batch_items):
+                    self._folded_asset_batches.append((covered, cutoff, marker))
+
     def project(
         self, payload: Mapping[str, Any], *, current_round: int,
         pinned_ids: Iterable[str] = (), minimal: bool = False,
@@ -380,7 +607,9 @@ class StablePrefixProjector:
                 and digest_of(rnd) == marker["sha256"]
             }
 
-        out = self._apply(payload, ledger, by_round, applicable())
+        active = applicable()
+        out = self._apply(payload, ledger, by_round, active)
+        out = self._apply_history_sections(out, active)
         limit = threshold_bytes if threshold_bytes is not None else self.threshold_bytes
         if limit is None or system_bytes + _size(out) <= limit:
             return out
@@ -391,7 +620,10 @@ class StablePrefixProjector:
             # Strictly smaller than the bytes the cards take inside the serialized ledger.
             if _size(marker) < _elements_size(cards(rnd)):
                 self._folded[rnd] = marker
-        return self._apply(payload, ledger, by_round, applicable())
+        active = applicable()
+        self._fold_history_sections_once(payload, active)
+        out = self._apply(payload, ledger, by_round, active)
+        return self._apply_history_sections(out, active)
 
     def recall(
         self, projected_payload: Mapping[str, Any], full_payload: Mapping[str, Any],

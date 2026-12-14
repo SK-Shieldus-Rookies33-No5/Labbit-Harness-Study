@@ -570,3 +570,128 @@ def test_stable_prefix_projector_fold_final_reviews_shrinks_floor_and_preserves_
     # Folded final-REVIEW round can still be recalled and verified against its digest.
     recalled = opt_proj.recall(opt_out, payload, 1)
     assert recalled["recalled_round"]["round"] == 1
+
+
+def test_stable_prefix_projector_fold_history_sections_bounds_floor_and_keeps_prefix():
+    from base_harness.context_compaction import _compact_finding
+    from base_harness.core_compat_wiring import ledger_projector_for
+    from base_harness.types import ObjectiveSpec
+
+    payload = unfolded(long_run(6), 7)
+    r1_ids = [r["id"] for r in payload["intent_ledger"] if r.get("round") == 1]
+    r5_ids = [r["id"] for r in payload["intent_ledger"] if r.get("round") == 5]
+    assert r1_ids and r5_ids
+    # Populate verbose findings (PASS/REVIEW + FAIL + recent + unattributed),
+    # verbose prior_decisions, and 80 discovered_assets.
+    payload["findings"] = [
+        {
+            "check": f"check_{i}",
+            "verdict": "PASS" if i % 2 == 0 else "REVIEW",
+            "title": f"Long finding title number {i} " + ("x" * 180),
+            "target": f"https://example.test/api/item/{i}",
+            "intent_id": r1_ids[0],
+            "call_ids": [f"call_{i}"],
+        }
+        for i in range(6)
+    ] + [
+        {
+            "check": "sqli_critical",
+            "verdict": "FAIL",
+            "title": "Confirmed FAIL must never fold",
+            "target": "https://example.test/api/login",
+            "intent_id": r1_ids[0],
+        },
+        {
+            "check": "recent_check",
+            "verdict": "PASS",
+            "title": "Recent round finding stays live",
+            "target": "https://example.test/api/recent",
+            "intent_id": r5_ids[0],
+        },
+        {
+            "check": "unowned_check",
+            "verdict": "PASS",
+            "title": "Unattributed finding stays live",
+            "target": "https://example.test/api/unowned",
+        },
+    ]
+    payload["prior_decisions"] = [
+        {
+            "round_index": rnd,
+            "action": "continue",
+            "summary": f"Round {rnd} detailed planning rationale " + ("y" * 260),
+            "intent_ids": [r["id"] for r in payload["intent_ledger"] if r.get("round") == rnd],
+        }
+        for rnd in range(1, 7)
+    ]
+    payload["discovered_assets"] = [f"https://example.test/api/v1/resource/{i}" for i in range(80)]
+
+    # Default projector (fold_history_sections=False) leaves history sections untouched.
+    default_proj = StablePrefixProjector(threshold_bytes=1)
+    default_out = default_proj.project(payload, current_round=7)
+    assert len(default_out["findings"]) == len(payload["findings"])
+    assert all("folded_findings_round" not in f for f in default_out["findings"])
+    assert all("folded_decision_round" not in d for d in default_out["prior_decisions"])
+    assert default_out["discovered_assets"] == payload["discovered_assets"]
+
+    # Opt-in projector folds settled findings, prior_decisions, and asset prefix.
+    proj = StablePrefixProjector(
+        threshold_bytes=1, fold_final_reviews=True, fold_history_sections=True,
+    )
+    out = proj.project(payload, current_round=7)
+    assert len(json.dumps(out)) < len(json.dumps(default_out))
+
+    # Round 1 non-FAIL findings collapsed into 1 immutable marker; FAIL + recent + unowned remain.
+    f_markers = [f for f in out["findings"] if "folded_findings_round" in f]
+    assert len(f_markers) == 1
+    assert f_markers[0]["folded_findings_round"] == 1
+    assert f_markers[0]["count"] == 6
+    assert f_markers[0]["verdicts"] == {"PASS": 3, "REVIEW": 3}
+    assert any(
+        f.get("verdict") == "FAIL" and f.get("check") == "sqli_critical"
+        for f in out["findings"]
+    )
+    assert any(f.get("check") == "recent_check" for f in out["findings"])
+    assert any(f.get("check") == "unowned_check" for f in out["findings"])
+    # Reactive compaction preserves folded_findings_round markers intact.
+    assert _compact_finding(f_markers[0], recent=False) == f_markers[0]
+
+    # Round 1 decision collapsed while preserving round_index, action, and intent_ids.
+    d_r1 = next(d for d in out["prior_decisions"] if d.get("round_index") == 1)
+    assert d_r1["folded_decision_round"] == 1
+    assert d_r1["intent_ids"] == r1_ids
+    assert "summary" not in d_r1
+    # Recent round 5 decision stays full.
+    d_r5 = next(d for d in out["prior_decisions"] if d.get("round_index") == 5)
+    assert "folded_decision_round" not in d_r5 and "summary" in d_r5
+
+    # Discovered assets: first 32 frozen into 1 batch marker, newest 48 stay live.
+    assert isinstance(out["discovered_assets"][0], dict)
+    assert out["discovered_assets"][0]["folded_assets_batch"] == 0
+    assert out["discovered_assets"][0]["count"] == 32
+    assert out["discovered_assets"][1:] == payload["discovered_assets"][32:]
+
+    # Prefix stability: appending an asset below threshold keeps all markers identical.
+    next_payload = copy.deepcopy(payload)
+    next_payload["discovered_assets"].append("https://example.test/api/v1/resource/80")
+    out2 = proj.project(next_payload, current_round=7, threshold_bytes=10_000_000)
+    assert out2["findings"][0] == out["findings"][0]
+    assert out2["prior_decisions"][0] == out["prior_decisions"][0]
+    assert out2["discovered_assets"][0] == out["discovered_assets"][0]
+    assert out2["discovered_assets"][-1] == "https://example.test/api/v1/resource/80"
+
+    # Fail-closed: mutating a folded finding invalidates the marker instead of serving stale data.
+    mutated = copy.deepcopy(payload)
+    mutated["findings"][0]["title"] = "changed title"
+    out_mut = proj.project(mutated, current_round=7, threshold_bytes=10_000_000)
+    assert all("folded_findings_round" not in f for f in out_mut["findings"])
+
+    # Wiring check: core_compat=True + stable_prefix enables fold_history_sections.
+    spec_on = ObjectiveSpec(
+        objective="g", ledger_projection="stable_prefix", core_compat=True,
+    )
+    spec_off = ObjectiveSpec(
+        objective="g", ledger_projection="stable_prefix", core_compat=False,
+    )
+    assert getattr(ledger_projector_for(spec_on), "fold_history_sections", False) is True
+    assert getattr(ledger_projector_for(spec_off), "fold_history_sections", True) is False

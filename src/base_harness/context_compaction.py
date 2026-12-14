@@ -1549,6 +1549,8 @@ def _bounded_items(values: Any, items: int, chars: int) -> list[Any]:
 
 
 def _compact_finding(finding: dict[str, Any], *, recent: bool) -> dict[str, Any]:
+    if "folded_findings_round" in finding:
+        return dict(finding)
     compact = {key: finding[key] for key in _FINDING_KEPT if key in finding}
     for key, cap in _FINDING_TEXT_CAPS.items():
         if isinstance(compact.get(key), str):
