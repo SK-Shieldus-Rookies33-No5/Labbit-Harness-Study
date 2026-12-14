@@ -15,7 +15,7 @@
   },
   "budgets": {
     "max_rounds": 0,
-    "max_intents_per_round": 6,
+    "max_intents_per_round": 8,
     "max_total_intents": 100000,
     "max_total_steps": 20000,
     "max_total_tool_calls": 25000,
