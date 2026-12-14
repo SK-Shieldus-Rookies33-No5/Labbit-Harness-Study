@@ -239,6 +239,47 @@ def _load_private_oracle(
     )
 
 
+# Top-level keys of an experiment-1 document besides the required ones. Shared with the jobs
+# editor (`ui_job_config`), which may name only these fields in a diagnostic.
+EXPERIMENT_OPTIONAL_TOP_FIELDS: tuple[str, ...] = (
+    "budgets",
+    "loop",
+    "timeouts",
+    "provider_file",
+    "planner_provider_file",
+    "worker_provider_file",
+    "judge_provider_file",
+    "worker_profile_provider_files",
+    "output",
+    "file_download",
+    "auth_header",
+    "criteria",
+    "auto_criteria",
+    "coverage_checks",
+    "archive_coverage_report",
+    "frontier_coverage_gate",
+    "bola_read_attestation",
+    "contract_checks",
+    "checklist_pdf",
+    "private_tools",
+    "llm_admission",
+    "worker_profiles",
+    "scan_profiles",
+    "planner_guidance",
+    "xss_browser",
+    "write_policy",
+    "passive_http_verify",
+    "requirements",
+    "ledger_projection",
+    "ledger_fold_threshold_bytes",
+    "core_compat",
+    "planner_prompt_mode",
+    "pi_compaction",
+    "run_notes",
+)
+EXPERIMENT_REQUIRED_TOP_FIELDS: tuple[str, ...] = ("schema_version", "name", "objective", "target")
+
+
 def _validate_experiment(
     source: Path,
     data: Any,
@@ -255,43 +296,8 @@ def _validate_experiment(
     top = r.obj(
         data,
         "$",
-        required=("schema_version", "name", "objective", "target"),
-        optional=(
-            "budgets",
-            "loop",
-            "timeouts",
-            "provider_file",
-            "planner_provider_file",
-            "worker_provider_file",
-            "judge_provider_file",
-            "worker_profile_provider_files",
-            "output",
-            "file_download",
-            "auth_header",
-            "criteria",
-            "auto_criteria",
-            "coverage_checks",
-            "archive_coverage_report",
-            "frontier_coverage_gate",
-            "bola_read_attestation",
-            "contract_checks",
-            "checklist_pdf",
-            "private_tools",
-            "llm_admission",
-            "worker_profiles",
-            "scan_profiles",
-            "planner_guidance",
-            "xss_browser",
-            "write_policy",
-            "passive_http_verify",
-            "requirements",
-            "ledger_projection",
-            "ledger_fold_threshold_bytes",
-            "core_compat",
-            "planner_prompt_mode",
-            "pi_compaction",
-            "run_notes",
-        ),
+        required=EXPERIMENT_REQUIRED_TOP_FIELDS,
+        optional=EXPERIMENT_OPTIONAL_TOP_FIELDS,
     )
     if top["schema_version"] != SCHEMA_VERSION:
         raise r.fail(

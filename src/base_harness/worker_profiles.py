@@ -570,6 +570,11 @@ def verifier_requirements(
 # card list are unchanged. Selected on its own it is a valid run (no `general` required);
 # selected next to `general` it is one more card.
 STANDALONE_PROFILE_IDS = frozenset({"sandbox_only"})
+# Sandbox-first profiles (Iter66/Iter80b) whose `code_sandbox(allow_network=true)` is their main
+# way to reach the target: `run-plan` starts a recording proxy for any run selecting one, and
+# with `--auto-approve-in-scope` lets their in-scope POSTs through it (Iter80c). The jobs
+# server starts no proxy, so the UI marks these profiles and warns before a start.
+SANDBOX_PROXY_PROFILE_IDS = frozenset({"sandbox_only", "sandbox_recon"})
 
 
 def is_standalone_selection(profile_ids: Iterable[str] | None) -> bool:

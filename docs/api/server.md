@@ -1,6 +1,6 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
-수정 일시: 2026-12-09 11:28 KST (UTC+09:00)
+수정 일시: 2026-12-14 17:59 KST (UTC+09:00)
 
 현재 반복 실행의 공개 JSON/Markdown은 `run.sqlite3`에 게시된다. 최신 바이트는 `GET /runs/{id}/exports/{json|markdown}`, 특정 리비전의 바이트는 `GET /runs/{id}/report/revisions/{n}/published/{json|markdown}`으로 조회한다. 기존 `revisions/{n}/exports/json`은 인용 추적용 JSON이며 게시된 문서 자체와 다르다. [DB 전달 및 복구](../engineering/portable-run-storage.md).
 
@@ -166,6 +166,15 @@ The operator opts in with `run-jobs-server --cli-runs-dir <dir>`. The CLI is the
 - **`409 cli_run_read_only`:** no in-process manager owns a CLI run, so `POST /runs/{run_id}/cancel|pause|resume`, `POST /runs/{run_id}/documents/{dNN}/analyze` and the XSS routes (`GET /runs/{run_id}/xss/probes`, `/xss/fires`, `/xss/fires/{fire_id}` and its `artifact/{dom|cookies|screenshot}`) are refused before the CLI archive, the XSS fire store or a run manager is opened. Authorization still comes first: it looks the run ID up in the UI job registry over that registry's ordinary read-write SQLite connection, then re-scans the CLI folder (directory metadata only). For a CLI run that lookup is a `SELECT` and writes no row; if another principal registered the same ID in the UI, the answer is that run's `403 forbidden` with its `read_denied` audit row, not this code. The code is distinct from `409 invalid_run_state`, so a client can explain "read-only" instead of "already ended".
 - **`422 run_unreadable`:** a CLI archive is outside input, so a corrupt or empty `run.sqlite3` is a `422`, not a `500`, on `GET /runs/{run_id}`, `/events`, `/permissions`, `/report/revisions` and `/report/revisions/{n}/published/{json|markdown}` (`/state` answers `422 state_unreadable`). `GET /runs` keeps the run as a row with `"status": "read_error"` and `"read_error": true`. Lifecycle control on such a run is still `409 cli_run_read_only`.
 - **Permission-review sidecar:** `GET /runs/{run_id}/permissions` reads `.permission-review.jsonl` without following a final symlink, at most 2 MiB. For any run, a sidecar that is a symlink, FIFO or directory, is oversized, or resolves outside the run folder is `422 run_unreadable`; an absent sidecar is an empty list. A CLI sidecar is closed input, so invalid UTF-8 or a line that is not a JSON object is also `422`. A UI run's sidecar is appended by the live engine, so such lines are skipped instead.
+
+### UI job server: run options, start flags and profile catalog (Iter81)
+
+`run-jobs-server` reads the experiment files and profile JSON (the source of truth) and projects them for the Web UI. The UI shows these values read-only; an unrelated sheet save keeps the stored declarations byte for byte.
+
+- **`GET /jobs` and `GET /jobs/{id}` summaries** add `run_options` (`ledger_projection`, `ledger_fold_threshold_bytes`, `core_compat`, `planner_prompt_mode`, `run_notes`, `pi_compaction` as "declared", `requirements` as a count; always the effective values), `coverage_unlock` (`passive_http_verify`, `auth_token_tamper_verify`, and a `write_policy` shape of mode, lab confirmation and counts, without accounts, paths or deny rules), `start_refusals` and `start_notices`. `verification_options` keeps its earlier keys so older clients still compare it exactly.
+- **`start_refusals`** lists the exact `error.code` the start answers from the configuration alone: `contract_checks_unsupported`, `checklist_pdf_unsupported`, `write_policy_unsupported`. Such a job starts from `run-plan`; the UI disables its start button. **`start_notices`** holds `sandbox_proxy_unavailable` when the selection includes a sandbox-first profile (`sandbox_only`, `sandbox_recon`): this server starts no recording proxy, so `code_sandbox(allow_network=true)` answers `proxy_required`, and the in-scope sandbox `POST` allowance of `run-plan --auto-approve-in-scope` (Iter80c) never applies.
+- **`GET /jobs`** also returns `server_options`: `permission_approval` (`auto_in_scope`, `interactive` or `none`, as written to each run's effective record), `judge_on_cancel` and `recording_proxy` (always `false`). `run-jobs-server --judge-on-cancel` mirrors `run-plan --judge-on-cancel`: a cancelled run with evidence is judged by its opt-in judge provider. `start-server.sh` passes it when `HARNESS_JUDGE_ON_CANCEL=1`.
+- **`GET /worker-profiles`** marks each profile with `comparison_arm` (`STANDALONE_PROFILE_IDS`: left out of a run that omits `worker_profiles`, valid alone) and `requires_recording_proxy` (`SANDBOX_PROXY_PROFILE_IDS`). Both sets are named by the runtime, so their profiles cannot be deleted from the UI.
 
 ### `POST /runs/{run_id}/report`
 Triggers post-run report revision and evidence binding via `RunManager.update_report(run_id, **options)`.
