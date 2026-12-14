@@ -14,7 +14,7 @@
     ]
   },
   "budgets": {
-    "max_rounds": 20,
+    "max_rounds": 28,
     "max_intents_per_round": 6,
     "max_total_intents": 100000,
     "max_total_steps": 20000,
