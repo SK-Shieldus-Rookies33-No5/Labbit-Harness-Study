@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-14 02:39 KST (UTC+09:00)
+수정 일시: 2026-12-14 09:27 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -537,6 +537,14 @@ Linux, Python 3.12.14, pytest 9.2.0에서 `0acb0156`의 두 본문을 실제 `ht
 - **수정 전 실패·수정 후 통과:** 새 테스트의 판정 분기를 원래대로 되돌린 변이에서 `tests/test_oracle_verdict.py`와 `tests/test_oracle_adapter.py`의 해당 사례가 실패하고, 수정한 코드에서 통과한다.
 - **미검증 범위:** 실제 대상의 세션 만료, 설치된 `ptai` 1.6.2, 실제 WAF. 반영분은 다시 검토받지 않았다.
 - **부하에서 가끔 실패하는 테스트 하나 더:** 검토자가 두 트리를 동시에 돌릴 때 `tests/test_reporter.py::test_report_history_run_id_validation_query_masking_and_concurrent_revisions`가 1회 실패했다(단독 8회 통과). 이 브랜치가 건드리지 않은 코드이고 원인은 조사하지 않았다.
+
+### 12월 14일 — Judge가 부모 도구 호출에 기록된 HTTP 자식 거래를 누락함
+
+실행 `173cc225`에서 자식 HTTP 인용 24건이 `unaccepted_activity`로 제외됐다는 보고를 받았다. 기준 커밋 `1d793e1`에서 SQLite 고정 입력으로 확인한 결과, 같은 워커의 부모 활동이 한 건이고 상태가 `ok`여도 `.http.0001`과 `.http.6` 인용이 각각 누락되어 모의 제공자 호출이 0회였다. Judge가 워커 요약을 축소할 때 직접 인용한 ID만 남겼고, 패킷을 구성할 때도 그 ID로만 활동을 찾았다.
+
+인수 기준은 스냅샷·트래픽·대상을 검증한 자식 ID를 그대로 패킷에 싣고, 직접 활동이 없을 때만 같은 워커의 직계 부모 한 건에서 성공 상태를 확인하는 것이다. `judge-selection-8`은 보관된 요약과 공개 사본 양쪽에서 선택한 ID의 활동 한 건과 `ok` 상태를 확인한다. 거부 사례에서는 패킷의 빈 항목 목록, 누락 사유, 제공자 호출 0회를 검사했다.
+
+Linux, Python 3.12.14, pytest 9.2.0에서 `uv run pytest -o addopts='' -q tests/test_judge.py tests/test_judge_snapshot_binding.py tests/test_judge_selection.py` 791건이 통과했다. `uv run ruff check src/base_harness/judge_cli.py tests/test_judge.py tests/test_judge_snapshot_binding.py`도 통과했다. 원 실험 보관본 재판정과 Claude 독립 설계·구현 검토는 미수행이다.
 
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 

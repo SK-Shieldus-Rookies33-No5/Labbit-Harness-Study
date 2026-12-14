@@ -136,7 +136,8 @@ def test_identity_fields_are_never_relaxed(key):
 
 
 def test_selection_policy_names_the_rule():
-    assert SELECTION_POLICY.startswith("judge-selection-7.")
+    assert SELECTION_POLICY.startswith("judge-selection-8.")
+    assert ".http.<digits>" in SELECTION_POLICY
     assert "no body.bytes key" in SELECTION_POLICY
     assert "body.bytes alone" in SELECTION_POLICY
 

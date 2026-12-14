@@ -282,6 +282,18 @@ def _call_id(value):
     return isinstance(value, str) and bool(value)
 
 
+def _http_parent_call_id(call):
+    match = re.fullmatch(r"(.+)\.http\.[0-9]+", call)
+    return match.group(1) if match else None
+
+
+def _activity_statuses(summary):
+    statuses = {}
+    for activity in summary["tool_activities"]:
+        statuses.setdefault(activity["call_id"], []).append(activity.get("status"))
+    return statuses
+
+
 def _fault(reason):
     """A chain-fault omission reason, checked against judge.py's closed vocabulary."""
     if reason not in _CHAIN_FAULTS:
@@ -307,10 +319,16 @@ def _summary_slice(data):
         ]
         calls.update(r["call_id"] for r in finding["evidence"] if _call_id(r["call_id"]))
         summary["findings"].append(finding)
+    # HTTP subtransactions may have only their enclosing tool call in the activity log.
+    activities = [
+        a for a in data.get("tool_activities", [])
+        if isinstance(a, dict) and _call_id(a.get("call_id"))
+    ]
+    missing = calls.difference(a["call_id"] for a in activities)
+    activity_ids = calls.union(_http_parent_call_id(call) for call in missing)
     summary["tool_activities"] = [
         {"call_id": a["call_id"], "status": a.get("status")}
-        for a in data.get("tool_activities", [])
-        if isinstance(a, dict) and _call_id(a.get("call_id")) and a["call_id"] in calls
+        for a in activities if a["call_id"] in activity_ids
     ]
     return summary
 
@@ -927,6 +945,8 @@ def _packets(source, projection, limit):
             and None not in captured_origins
             else None
         )
+        archived_activities = _activity_statuses(archive_summary)
+        public_activities = _activity_statuses(summary)
         for ordinal, finding in enumerate(summary.get("findings", [])):
             if finding.get("verdict") != "REVIEW":
                 continue
@@ -1033,12 +1053,14 @@ def _packets(source, projection, limit):
                 ):
                     reasons.append(_fault("target_mismatch"))
                     continue
-                activities = [
-                    a
-                    for a in summary.get("tool_activities", [])
-                    if a.get("call_id") == call
-                ]
-                if len(activities) != 1 or activities[0].get("status") != "ok":
+                activity_id = call
+                if call not in archived_activities and call not in public_activities:
+                    activity_id = _http_parent_call_id(call)
+                # Redaction can make a different archived ID look like the expected one.
+                if (
+                    archived_activities.get(activity_id) != ["ok"]
+                    or public_activities.get(activity_id) != ["ok"]
+                ):
                     reasons.append(_fault("unaccepted_activity"))
                     continue
                 candidates.append(
@@ -1068,8 +1090,10 @@ def _packets(source, projection, limit):
 
 # Recorded verbatim in every assessment document (additive key of judge-assessment-2).
 SELECTION_POLICY = (
-    "judge-selection-7. Each cited reference must retain all its archived anchor IDs under "
+    "judge-selection-8. Each cited reference must retain all its archived anchor IDs under "
     "the same subject in the public projection. "
+    "A reference requires one ok activity from its worker. Only when the exact activity is "
+    "absent may a .http.<digits> child use its immediate parent (ASCII digits). "
     "Complete zero-byte HTTP captures admit status and header evidence. "
     "An uncited finding has a missing anchor. A snapshot and its capture may differ in "
     "body.bytes alone when the stored capture's value is the size of its stored text, "

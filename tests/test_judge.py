@@ -1715,6 +1715,92 @@ def _judge_once(tmp_path, monkeypatch, target, edit=None, send=True):
     return manifest, a
 
 
+def _set_child_capture(path, parent, child, activities, other_citation=None):
+    raw = record() | {"transaction_id": child}
+
+    def edit(doc):
+        # Optional work allows a completed archive with a failed tool activity.
+        doc["objective"].pop("required_work")
+        owner = doc["state"]["summaries"][0]
+        owner["findings"][0]["evidence"] = [{"call_id": child}]
+        if other_citation:
+            owner["findings"].append({"verdict": "PASS", "evidence": [{"call_id": other_citation}]})
+        owner["transaction_ids"] = [child]
+        owner["tool_activities"] = activities
+        owner["tool_calls"] = len(owner["tool_activities"])
+        doc["worker_summaries"]["intent-a"]["tool_calls"] = owner["tool_calls"]
+        doc["evidence_snapshots"][0].update(
+            call_id=child, transaction_id=child, masked_transaction=raw
+        )
+        # This worker's successful activity must never authorize the owner's citation.
+        foreign = owner | {
+            "worker_run_id": "worker-b", "intent_id": "intent-b", "tool_calls": 1,
+            "transaction_ids": [], "tool_activities": [{"call_id": parent, "status": "ok"}],
+            "findings": [{"verdict": "PASS", "evidence": [{"call_id": parent}]}],
+        }
+        doc["state"]["summaries"].append(foreign)
+        doc["worker_summaries"]["intent-b"] = foreign
+
+    edit_report(path, edit)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "UPDATE traffic_entries SET transaction_id=?, record_json=?",
+            (child, encoded(raw).decode()),
+        )
+
+
+@pytest.mark.parametrize(("suffix", "parent_statuses", "exact_statuses", "accepted"), [
+    (".http.0001", ["ok"], [], True),
+    (".http.6", ["ok"], [], True),
+    (".http.0001", [], [], False),
+    (".http.0001", ["error"], [], False),
+    (".http.0001", ["blocked"], [], False),
+    (".http.0001", ["timeout"], [], False),
+    (".http.0001", ["ok", "ok"], [], False),
+    (".http.0001", ["error"], ["ok"], True),
+    # Unused parent rows would exceed the summary projection's byte budget.
+    pytest.param(".http.0001", ["ok"] * 500, ["ok"], True, id="exact-ok-large-parent-log"),
+    (".http.0001", ["ok"], ["error"], False),
+    (".http.0001", ["ok"], ["ok", "ok"], False),
+    (".http.", ["ok"], [], False),
+    (".http.1x", ["ok"], [], False),
+    (".http.１", ["ok"], [], False),
+    (".http.1.http.2", ["ok"], [], False),
+])
+def test_cli_http_child_activity(
+    tmp_path, monkeypatch, suffix, parent_statuses, exact_statuses, accepted
+):
+    parent = "call_sample"
+    child = parent + suffix
+    activities = [{"call_id": parent, "status": status} for status in parent_statuses]
+    activities += [{"call_id": child, "status": status} for status in exact_statuses]
+
+    def prepare(path):
+        _set_child_capture(path, parent, child, activities)
+
+    manifest, assessment = _judge_once(tmp_path, monkeypatch, URL, edit=prepare, send=accepted)
+    assert [e["transaction_id"] for e in manifest["entries"]] == ([child] if accepted else [])
+    assert manifest["omitted_reasons"] == ([] if accepted else ["unaccepted_activity"])
+    assert assessment["reason_code"] == (
+        "JUDGE_ASSESSED" if accepted else "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+    )
+
+
+def test_cli_projected_activity_id_collision_cannot_supply_a_parent(tmp_path, monkeypatch):
+    parent = "call_[masked]"
+    other = "call_" + KEY
+
+    def prepare(path):
+        _set_child_capture(
+            path, parent, parent + ".http.1", [{"call_id": other, "status": "ok"}],
+            other_citation=other,
+        )
+
+    manifest, _ = _judge_once(tmp_path, monkeypatch, URL, edit=prepare, send=False)
+    assert manifest["entries"] == []
+    assert manifest["omitted_reasons"] == ["unaccepted_activity"]
+
+
 @pytest.mark.parametrize(
     "target",
     [
