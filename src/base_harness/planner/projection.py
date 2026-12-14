@@ -212,12 +212,14 @@ class StablePrefixProjector:
     def __init__(
         self, *, threshold_bytes: int | None = None,
         protect_recent_rounds: int = PROTECT_RECENT_ROUNDS,
+        fold_final_reviews: bool = False,
     ) -> None:
         _require_bytes("threshold_bytes", threshold_bytes, optional=True, positive=True)
         if type(protect_recent_rounds) is not int or protect_recent_rounds < 0:
             raise ValueError("protect_recent_rounds must be a non-negative integer")
         self.threshold_bytes = threshold_bytes
         self.protect_recent_rounds = protect_recent_rounds
+        self.fold_final_reviews = bool(fold_final_reviews)
         self._folded: dict[int, dict[str, Any]] = {}
         # One recall per planner turn: the round of the latest `project` call and whether a
         # recall already succeeded for it.
@@ -268,8 +270,23 @@ class StablePrefixProjector:
             for position in positions:
                 card = ledger[position]
                 counts = _verdict_counts(card)
+                settled = (
+                    counts is not None
+                    and (
+                        _settled(card, counts)
+                        or (
+                            self.fold_final_reviews
+                            and card.get("clean") is True
+                            and card.get("vis") == "shareable"
+                            and card.get("skip") == ""
+                            and not card.get("blockers")
+                            and not card.get("blockers_omitted")
+                            and not card.get("outcomes_omitted")
+                        )
+                    )
+                )
                 if (
-                    counts is None or not _settled(card, counts) or card["id"] in pins
+                    not settled or card["id"] in pins
                     or not _requirements_closed(card, closed)
                 ):
                     protected.add(rnd)
@@ -344,13 +361,23 @@ class StablePrefixProjector:
         def cards(rnd: int) -> list[Mapping[str, Any]]:
             return [ledger[p] for p in by_round[rnd]]
 
+        # H87 (7e0c6fa): reuse canonical round digests within one projection pass.
+        digests: dict[int, str] = {}
+
+        def digest_of(rnd: int) -> str:
+            cached = digests.get(rnd)
+            if cached is None:
+                cached = round_digest(cards(rnd))
+                digests[rnd] = cached
+            return cached
+
         def applicable() -> dict[int, dict[str, Any]]:
             # A cached marker is never rewritten. It stands in for its round only while the
             # round is unpinned and its cards are the ones it was made from.
             return {
                 rnd: marker for rnd, marker in self._folded.items()
                 if rnd in by_round and rnd not in protected
-                and round_digest(cards(rnd)) == marker["sha256"]
+                and digest_of(rnd) == marker["sha256"]
             }
 
         out = self._apply(payload, ledger, by_round, applicable())

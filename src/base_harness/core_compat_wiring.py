@@ -76,6 +76,7 @@ __all__ = [
     "lineage_proposal_filter",
     "ledger_threshold_bytes",
     "duplicate_work_errors",
+    "repeated_work_errors",
     "placeholder_task_errors",
     "work_signature",
     "proposal_eligible",
@@ -108,7 +109,10 @@ def ledger_projector_for(spec: ObjectiveSpec) -> LedgerProjector:
     (its threshold is passed per call, see `ledger_threshold_bytes`), else the sliding window
     (the Planner default, `fold_planner_ledger` byte for byte)."""
     if spec.ledger_projection == "stable_prefix":
-        return StablePrefixProjector(threshold_bytes=spec.ledger_fold_threshold_bytes)
+        return StablePrefixProjector(
+            threshold_bytes=spec.ledger_fold_threshold_bytes,
+            fold_final_reviews=bool(spec.core_compat),
+        )
     return SlidingWindowProjector()
 
 
@@ -210,6 +214,88 @@ def duplicate_work_errors(
                 f" intents[{render(index)}]. Issue one intent and update every dependency and"
                 " proposal review reference; for independent work state distinct goals,"
                 " targets or methods in the task or instructions"
+            )
+    return errors
+
+
+def _retry_change_key(intent: IntentTask) -> tuple[Any, ...]:
+    """Fields that distinguish a changed retry from an unchanged repeat (H28)."""
+    return (
+        intent.profile_id,
+        intent.target,
+        _objective_key(intent.task),
+        _objective_key(intent.intent),
+        _objective_key(intent.instructions),
+        tuple(sorted(intent.inputs)),
+        tuple(sorted(intent.discovery_ids)),
+        intent.max_steps,
+        intent.max_tool_calls,
+        tuple(sorted(intent.tools)),
+    )
+
+
+def repeated_work_errors(
+    intents: Sequence[IntentTask],
+    prior_decisions: Sequence[PlannerDecision],
+    prior_summaries: Sequence[IntentExecutionSummary],
+    *,
+    position: Any = None,
+) -> list[str]:
+    """Refuse cross-round exact repeats of cleanly completed work and unchanged retries (H26/H28).
+
+    A cleanly completed prior intent (`error == ""` and `stop_reason in {"completed",
+    "final_answer"}`) cannot be scheduled again with the exact same `work_signature` unless
+    explicitly linked via `retry_of`. Any `retry_of` must change at least one of profile,
+    target, task/intent/instructions, inputs/discoveries, tools, or step/tool budgets.
+    """
+    render = position if callable(position) else (lambda index: index)
+    clean_ids: set[str] = {
+        s.intent_id
+        for s in prior_summaries
+        if not s.error and s.stop_reason in {"completed", "final_answer"}
+    }
+    completed_sigs: dict[tuple[Any, ...], tuple[int, str]] = {}
+    prior_by_id: dict[str, tuple[int, IntentTask]] = {}
+    for dec in prior_decisions:
+        for prior in dec.intents:
+            prior_by_id[prior.id] = (dec.round_index, prior)
+            if prior.id not in clean_ids:
+                continue
+            try:
+                sig = work_signature(prior)
+                hash(sig)
+            except TypeError:
+                continue
+            completed_sigs.setdefault(sig, (dec.round_index, prior.id))
+
+    errors: list[str] = []
+    for index, item in enumerate(intents):
+        if item.retry_of:
+            prev_entry = prior_by_id.get(item.retry_of)
+            if prev_entry is not None:
+                _prev_round, prev_intent = prev_entry
+                try:
+                    if _retry_change_key(item) == _retry_change_key(prev_intent):
+                        errors.append(
+                            f"intents[{render(index)}] retries {item.retry_of} without changing"
+                            " task, instructions, profile, inputs, or budget; state the changed"
+                            " method or omit the retry"
+                        )
+                except TypeError:
+                    pass
+            continue
+        try:
+            sig = work_signature(item)
+            hash(sig)
+        except TypeError:
+            continue
+        prev = completed_sigs.get(sig)
+        if prev is not None:
+            prev_round, prev_id = prev
+            errors.append(
+                f"intents[{render(index)}] repeats already-completed work from round"
+                f" {prev_round} (intent {prev_id}); state a distinct target, check, or changed"
+                " method in task/instructions, or omit it"
             )
     return errors
 

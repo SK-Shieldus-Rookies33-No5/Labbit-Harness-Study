@@ -542,3 +542,31 @@ def test_minimal_retry_keeps_nested_call_ids_through_compaction(projector_type):
         assert rows[0] == {"verdict": "FAIL", "call_ids": ["a", "b"]}
         assert rows[3]["call_ids"] == many[:10]
         assert rows[3]["evidence_omitted_count"] == 23
+
+
+def test_stable_prefix_projector_fold_final_reviews_shrinks_floor_and_preserves_pins():
+    payload = unfolded(long_run(6), 7)
+    # Mark round 1 and round 2 cards as clean REVIEW outcomes; pin round 2 via retry_requests.
+    for row in payload["intent_ledger"]:
+        if row.get("round") in (1, 2):
+            row["outcomes"] = [["check_x", "REVIEW"]]
+            row["clean"] = True
+            row["vis"] = "shareable"
+            row["skip"] = ""
+            row["blockers"] = []
+    pinned_id = next(r["id"] for r in payload["intent_ledger"] if r.get("round") == 2)
+    # Default projector keeps both REVIEW rounds unfolded.
+    default_proj = StablePrefixProjector(threshold_bytes=1)
+    default_out = default_proj.project(payload, current_round=7, pinned_ids=(pinned_id,))
+    assert 1 not in markers(default_out) and 2 not in markers(default_out)
+    # With fold_final_reviews=True, unpinned round 1 folds while pinned round 2 stays open.
+    opt_proj = StablePrefixProjector(threshold_bytes=1, fold_final_reviews=True)
+    opt_out = opt_proj.project(payload, current_round=7, pinned_ids=(pinned_id,))
+    folded = markers(opt_out)
+    assert 1 in folded and 2 not in folded
+    assert folded[1]["review"] == sum(
+        1 for r in payload["intent_ledger"] if r.get("round") == 1
+    )
+    # Folded final-REVIEW round can still be recalled and verified against its digest.
+    recalled = opt_proj.recall(opt_out, payload, 1)
+    assert recalled["recalled_round"]["round"] == 1

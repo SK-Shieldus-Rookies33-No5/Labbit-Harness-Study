@@ -1054,3 +1054,80 @@ def test_p1_stage_answers_stages_each_aliased_answer() -> None:
     assert restore_answers(staged, store) == json.loads(json.dumps(packets))
     with pytest.raises(CoreCompatError, match="JSON"):
         stage_answers([{"round": 1, "intents": [], "bad": {1, 2}}])
+
+
+def test_repeated_work_errors_blocks_cross_round_repeats_and_unchanged_retries():
+    from base_harness.core_compat_wiring import repeated_work_errors
+    from base_harness.types import (
+        IntentExecutionSummary,
+        IntentTask,
+        PlannerAction,
+        PlannerDecision,
+    )
+
+    prior_task = IntentTask(
+        id="r1_headers",
+        intent="Check root security headers",
+        task="Inspect HSTS and CSP headers on root",
+        instructions="Fetch / and check headers.",
+        profile_id="general",
+        target="https://bank.ctype.cloud/",
+        tools=(),
+        max_steps=10,
+        max_tool_calls=15,
+    )
+    prior_decision = PlannerDecision(
+        round_index=1, action=PlannerAction.CONTINUE, summary="round 1", intents=(prior_task,),
+    )
+    prior_summary = IntentExecutionSummary(
+        round_index=1, intent_id="r1_headers", intent=prior_task.intent,
+        target=prior_task.target, final_text="done",
+        worker_run_id="w1", stop_reason="completed", steps=2, tool_calls=2,
+    )
+
+    # Exact cross-round repeat without retry_of is refused.
+    dup = IntentTask(
+        id="r2_headers_again",
+        intent="Check root security headers",
+        task="Inspect HSTS and CSP headers on root.",  # normalized trailing period
+        instructions="Fetch / and check headers",
+        profile_id="general",
+        target="https://bank.ctype.cloud/",
+        tools=(),
+        max_steps=10,
+        max_tool_calls=15,
+    )
+    errs = repeated_work_errors((dup,), (prior_decision,), (prior_summary,))
+    assert len(errs) == 1 and "repeats already-completed work from round 1" in errs[0]
+
+    # Unchanged retry_of is refused (H28).
+    unchanged_retry = IntentTask(
+        id="r2_retry_same",
+        intent=prior_task.intent,
+        task=prior_task.task,
+        instructions=prior_task.instructions,
+        profile_id=prior_task.profile_id,
+        target=prior_task.target,
+        tools=(),
+        max_steps=10,
+        max_tool_calls=15,
+        retry_of="r1_headers",
+    )
+    errs = repeated_work_errors((unchanged_retry,), (prior_decision,), (prior_summary,))
+    assert len(errs) == 1
+    assert "without changing task, instructions, profile, inputs, or budget" in errs[0]
+
+    # Retry with changed method/instructions or larger budget is accepted.
+    changed_retry = IntentTask(
+        id="r2_retry_changed",
+        intent=prior_task.intent,
+        task=prior_task.task,
+        instructions="Fetch / with custom Origin header and verify CORS.",
+        profile_id=prior_task.profile_id,
+        target=prior_task.target,
+        tools=(),
+        max_steps=10,
+        max_tool_calls=15,
+        retry_of="r1_headers",
+    )
+    assert repeated_work_errors((changed_retry,), (prior_decision,), (prior_summary,)) == []

@@ -1,1 +1,2 @@
 - Review each pending_proposals row once in proposal_reviews (adopt/reframe only with this decision's intents). complete is refused while one is pending.
+- Adopt a proposal or schedule follow-up work only when it can change the answer to an open requirement or supply missing required evidence; reject or omit unrelated micro-variations.

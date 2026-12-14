@@ -4106,6 +4106,12 @@ def validate_decision_payload(
             errors.extend(_ccw().duplicate_work_errors(
                 decision.intents, position=_intent_position,
             ))
+            # H26/H28 (Iter72): refuse cross-round exact repeats of completed work and
+            # unchanged retries that do not alter method, inputs, profile, or budget.
+            errors.extend(_ccw().repeated_work_errors(
+                decision.intents, state.decisions, state.summaries,
+                position=_intent_position,
+            ))
         try:
             errors.extend(_ccw().proposal_review_errors(
                 run_proposal_ledger(state, round_input), decision,

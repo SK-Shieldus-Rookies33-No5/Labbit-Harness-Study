@@ -79,6 +79,7 @@ from base_harness.core_compat_wiring import (
     proposal_ledger,
     proposal_review_errors,
     proposal_reviews_of,
+    repeated_work_errors,
     screen_proposals,
 )
 from base_harness.coverage import (
@@ -3919,6 +3920,7 @@ def _core_compat_screen(
     errors = placeholder_task_errors(decision.intents)
     if decision.action is PlannerAction.CONTINUE:
         errors.extend(duplicate_work_errors(decision.intents))
+        errors.extend(repeated_work_errors(decision.intents, acc.decisions, acc.summaries))
     try:
         ledger = proposal_ledger(
             acc.decisions, acc.summaries, allowed=lineage_proposal_filter(round_input),
