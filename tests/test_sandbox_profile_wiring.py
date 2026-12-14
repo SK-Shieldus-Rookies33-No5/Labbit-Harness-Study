@@ -725,13 +725,14 @@ def test_sandbox_recon_opt_in_only_and_hybrid_preset_loads():
     assert "sandbox_recon" not in default_profiles
     assert "sandbox_only" not in default_profiles
 
-    hybrid_path = (
-        Path(__file__).resolve().parents[1]
-        / "experiments"
-        / "bank-full-checklist-basalt-qwen4-hybrid.json"
-    )
-    cfg = load_experiment(hybrid_path)
-    assert cfg.worker_profiles is not None
-    assert "sandbox_recon" in cfg.worker_profiles
-    assert cfg.scan_profiles is None
-    assert len(cfg.objective) <= 4000
+    exp_dir = Path(__file__).resolve().parents[1] / "experiments"
+    for filename in (
+        "bank-full-checklist-basalt-qwen4-hybrid.json",
+        "bank-full-checklist-claude-cli-opus-5-5-hybrid.json",
+    ):
+        cfg = load_experiment(exp_dir / filename)
+        assert cfg.worker_profiles is not None
+        assert "sandbox_recon" in cfg.worker_profiles
+        assert cfg.scan_profiles is None
+        assert len(cfg.objective) <= 4000
+        assert "X-Preferred-Region" not in cfg.objective
