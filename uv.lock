@@ -62,7 +62,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.2" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx2", specifier = ">=2.16.0,<3" },
-    { name = "intent-lineage", git = "https://github.com/ctype-lab/intent-lineage.git?tag=v0.7.1" },
+    { name = "intent-lineage", git = "https://github.com/ctype-lab/intent-lineage.git?tag=v0.8.0" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "openai", specifier = ">=3.50.0" },
     { name = "playwright", specifier = ">=1.56,<2" },
@@ -414,8 +414,8 @@ wheels = [
 
 [[package]]
 name = "intent-lineage"
-version = "0.7.1"
-source = { git = "https://github.com/ctype-lab/intent-lineage.git?tag=v0.7.1#d924b6ed0414c17d26f4b79a017d7ff66eed8b6e" }
+version = "0.8.0"
+source = { git = "https://github.com/ctype-lab/intent-lineage.git?tag=v0.8.0#95b30740f4c2c7096810119bfef321f349078dd0" }
 
 [[package]]
 name = "jiter"

@@ -12,7 +12,7 @@ dependencies = [
     "cryptography>=50.0.2",
     "httpx>=0.28.1",
     "httpx2>=2.16.0,<3",
-    "intent-lineage @ git+https://github.com/ctype-lab/intent-lineage.git@v0.7.1",
+    "intent-lineage @ git+https://github.com/ctype-lab/intent-lineage.git@v0.8.0",
     "jsonschema>=4.26.0",
     "openai>=3.50.0",
     "playwright>=1.56,<2",
@@ -23,7 +23,7 @@ dependencies = [
 allow-direct-references = true
 
 [tool.uv.sources]
-intent-lineage = { git = "https://github.com/ctype-lab/intent-lineage.git", tag = "v0.7.1" }
+intent-lineage = { git = "https://github.com/ctype-lab/intent-lineage.git", tag = "v0.8.0" }
 
 [project.scripts]
 eval_vuln_lab = "base_harness.eval_vuln_lab:main"
