@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "sandbox_recon",
+  "prompt_layers": ["base", "web_common"],
+  "allowed_tools": [
+    "code_sandbox",
+    "web_search",
+    "record_discovery",
+    "report_finding",
+    "api_inventory",
+    "run_api_inventory",
+    "browser_login",
+    "auth_context_handoff",
+    "prepare_e2e_body",
+    "e2e_crypto_field_probe",
+    "e2e_encrypt_field_adapter",
+    "e2e_encrypt_login_password",
+    "browser_e2e_discover",
+    "browser_e2e_catalog",
+    "browser_e2e_flow",
+    "browser_e2e_probe"
+  ],
+  "skill_paths": [],
+  "selection": {
+    "purpose": "Sandbox-first primary recon, bundle parsing, passive header/CORS/disclosure checks, custom HTTP probing via code_sandbox + web_search, and browser authentication/E2E context setup (legacy HTTP/passive tools disabled).",
+    "deliverable": "Observed routes, parameters, auth contexts, custom probe evidence (<sandbox_call_id>.http.NNNN), and candidate findings for specialist verifiers.",
+    "prerequisites": "Recording proxy active for code_sandbox(allow_network=true); host search provider for web_search.",
+    "not_for": "Multi-step SQLi, XSS, BOLA/IDOR, or file-download deterministic proofs when the matching specialist profile exists."
+  }
+}

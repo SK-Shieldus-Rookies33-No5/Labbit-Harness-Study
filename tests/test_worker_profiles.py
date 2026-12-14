@@ -518,7 +518,8 @@ def test_worker_resolves_tools_from_profile_intersected_with_catalog(with_login)
     # one-call host verifiers file_download_verify_flow (with file_download_find_candidates,
     # which its attestation requires) and auth_token_tamper_verify. Iter66: web_search, which
     # the engine registers per run (app_research), so this default registry leaves it out.
-    assert len(general_json) == 36
+    # Iter80: code_sandbox joined general.json alongside web_search.
+    assert len(general_json) == 37
     assert "web_search" in general_json and "web_search" not in registry.names()
     assert sorted(general) == sorted(name for name in general_json if name in registry.names())
     assert ("browser_login" in general) is with_login

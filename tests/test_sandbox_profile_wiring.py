@@ -72,7 +72,7 @@ def test_general_includes_web_search_and_code_sandbox_by_default() -> None:
         pid for pid, p in snapshot.profiles.items()
         if p.allowed_tools is None or "code_sandbox" in p.allowed_tools
     }
-    assert listing_sandbox == {"general", "sandbox_only"}
+    assert listing_sandbox == {"general", "sandbox_only", "sandbox_recon"}
 
 
 # -------------------------------------------------------------------- engine run

@@ -602,7 +602,8 @@ def run_experiment(
         m.upper() != "GET" for m in oracle_cfg.methods
     )
     needs_sandbox_proxy = (
-        cfg.worker_profiles is not None and "sandbox_only" in cfg.worker_profiles
+        cfg.worker_profiles is not None
+        and any(p in {"sandbox_only", "sandbox_recon"} for p in cfg.worker_profiles)
     ) or (
         not has_post_oracle
         and (
