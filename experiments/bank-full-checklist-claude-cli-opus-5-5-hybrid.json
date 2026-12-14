@@ -47,7 +47,7 @@
     "sandbox_recon": "../providers/claude-cli-opus-5-5.json",
     "group:machine_oracle": "../providers/claude-cli-opus-5-5.json",
     "group:browser_verify": "../providers/claude-cli-opus-5-5.json",
-    "group:authz_logic": "../providers/claude-cli-opus-5-5.json"
+    "bola_idor": "../providers/claude-cli-opus-5-5.json"
   },
   "judge_provider_file": "../providers/claude-cli-opus-5-5.json",
   "output": {
@@ -57,7 +57,7 @@
     "sandbox_recon",
     "group:machine_oracle",
     "group:browser_verify",
-    "group:authz_logic"
+    "bola_idor"
   ],
   "write_policy": {
     "mode": "test_account",

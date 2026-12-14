@@ -47,7 +47,7 @@
     "sandbox_recon": "../providers/basalt-qwen4.json",
     "group:machine_oracle": "../providers/basalt-qwen4.json",
     "group:browser_verify": "../providers/basalt-qwen4.json",
-    "group:authz_logic": "../providers/basalt-qwen4.json"
+    "bola_idor": "../providers/basalt-qwen4.json"
   },
   "judge_provider_file": "../providers/basalt-qwen4.json",
   "output": {
@@ -57,7 +57,7 @@
     "sandbox_recon",
     "group:machine_oracle",
     "group:browser_verify",
-    "group:authz_logic"
+    "bola_idor"
   ],
   "write_policy": {
     "mode": "test_account",
