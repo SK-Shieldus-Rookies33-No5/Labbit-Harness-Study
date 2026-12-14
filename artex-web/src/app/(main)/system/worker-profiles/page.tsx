@@ -127,6 +127,10 @@ export default function WorkerProfilesPage() {
           <CardHeader>
             <CardTitle className="wrap-anywhere">{profile.id}</CardTitle>
             {!profile.editable && <p className="text-muted-foreground text-xs">{t("readOnlyProfile")}</p>}
+            {profile.comparison_arm && <p className="text-muted-foreground text-xs">{t("comparisonArm")}</p>}
+            {profile.requires_recording_proxy && (
+              <p className="text-muted-foreground text-xs">{t("requiresRecordingProxy")}</p>
+            )}
           </CardHeader>
           <CardContent className="space-y-4">
             <dl className="space-y-3 text-sm">

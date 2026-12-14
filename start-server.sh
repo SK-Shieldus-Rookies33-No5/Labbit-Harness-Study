@@ -166,8 +166,11 @@ trap 'exit 143' TERM
 # This local instance uses the default "local" principal; allow it to start jobs
 # and auto-approve in-scope HTTP requests.
 # CLI runs under HARNESS_READ_OUT_DIR are listed read-only for the same local principal.
+# HARNESS_JUDGE_ON_CANCEL=1 also judges cancelled runs (as run-plan --judge-on-cancel).
+judge_on_cancel=()
+[[ "${HARNESS_JUDGE_ON_CANCEL:-}" == "1" ]] && judge_on_cancel=(--judge-on-cancel)
 uv run --locked run-jobs-server --port "$HARNESS_JOBS_PORT" --allowed-start-owners local --auto-approve-in-scope \
-  --cli-runs-dir "$HARNESS_READ_OUT_DIR" &
+  "${judge_on_cancel[@]}" --cli-runs-dir "$HARNESS_READ_OUT_DIR" &
 jobs_pid=$!
 pids+=("$jobs_pid")
 

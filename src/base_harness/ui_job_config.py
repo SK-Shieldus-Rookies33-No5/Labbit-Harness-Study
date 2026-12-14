@@ -16,6 +16,10 @@ from typing import Any
 
 from base_harness.checklist_pdf import ChecklistPdfError
 from base_harness.errors import ConfigError
+from base_harness.experiment_validation import (
+    EXPERIMENT_OPTIONAL_TOP_FIELDS,
+    EXPERIMENT_REQUIRED_TOP_FIELDS,
+)
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.run_plan import (
     CHECKLIST_TARGET_KINDS,
@@ -49,7 +53,64 @@ from base_harness.ui_providers import (
     _resolve_worker_profile_provider_files,
     list_providers,
 )
-from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
+from base_harness.worker_profiles import PENTEST_ORACLE_TOOL, SANDBOX_PROXY_PROFILE_IDS
+
+# Start refusals of the jobs server (`ui_jobs._prepare_run`) a job summary can predict from its
+# configuration alone, in the order the start path checks them. Each code is the exact
+# `error.code` that start answers; such a job starts from `run-plan` only.
+START_REFUSAL_CONTRACT_CHECKS = "contract_checks_unsupported"
+START_REFUSAL_CHECKLIST_PDF = "checklist_pdf_unsupported"
+START_REFUSAL_WRITE_POLICY = "write_policy_unsupported"
+# Advisory (the start is accepted): the jobs server starts no recording proxy, so a sandbox-first
+# profile's `code_sandbox(allow_network=true)` answers `proxy_required` and its in-scope POSTs
+# are never allowed (that needs `run-plan --auto-approve-in-scope`, Iter80c).
+START_NOTICE_SANDBOX_PROXY = "sandbox_proxy_unavailable"
+
+
+def jobs_server_start_refusals(cfg: ExperimentConfig) -> list[str]:
+    """Codes the jobs server's start refuses this configuration with (empty: it may start)."""
+    refusals: list[str] = []
+    if cfg.contract_checks is not None:
+        refusals.append(START_REFUSAL_CONTRACT_CHECKS)
+    if cfg.checklist_pdf is not None:
+        refusals.append(START_REFUSAL_CHECKLIST_PDF)
+    if cfg.write_policy is not None:
+        refusals.append(START_REFUSAL_WRITE_POLICY)
+    return refusals
+
+
+def jobs_server_start_notices(cfg: ExperimentConfig) -> list[str]:
+    """Advisory codes for a start the jobs server accepts but runs with less than run-plan."""
+    selected = cfg.worker_profiles or ()
+    return [START_NOTICE_SANDBOX_PROXY] if SANDBOX_PROXY_PROFILE_IDS & set(selected) else []
+
+
+def _run_options(cfg: ExperimentConfig) -> dict[str, Any]:
+    """The file-only run/planner opt-ins (Iter49-54), always at their effective values."""
+    return {
+        "ledger_projection": cfg.ledger_projection,
+        "ledger_fold_threshold_bytes": cfg.ledger_fold_threshold_bytes,
+        "core_compat": cfg.core_compat,
+        "planner_prompt_mode": cfg.planner_prompt_mode,
+        "run_notes": cfg.run_notes,
+        # Declared settings only matter to a pi_compaction run; their values stay in the file.
+        "pi_compaction": cfg.pi_compaction is not None,
+        "requirements": len(cfg.requirements),
+    }
+
+
+def _write_policy_summary(cfg: ExperimentConfig) -> dict[str, Any] | None:
+    """Shape of a declared write policy without its accounts, paths or deny list."""
+    policy = cfg.write_policy
+    if policy is None:
+        return None
+    return {
+        "mode": policy.mode,
+        "lab_confirmed": policy.lab_confirmed,
+        "allow_rules": len(policy.allow),
+        "value_transfer_rules": len(policy.allow_value_transfer),
+        "max_writes_total": policy.max_writes_total,
+    }
 
 
 def public_job_summary(
@@ -166,6 +227,10 @@ def public_job_summary(
                 else None
             ),
         },
+        # Read-only file opt-ins of the planner/run (kept by every unrelated save).
+        "run_options": _run_options(cfg),
+        "start_refusals": jobs_server_start_refusals(cfg),
+        "start_notices": jobs_server_start_notices(cfg),
         "private_tools": (
             {
                 **(
@@ -217,6 +282,15 @@ def public_job_summary(
             "name": sanitize_output_text(cfg.auth_header.name),
             "value_env": sanitize_output_text(cfg.auth_header.value_env),
         }
+    # Coverage Unlock declarations (docs/engineering/coverage-unlock-rfc.md), read-only, in a
+    # block of their own so `verification_options` stays byte-stable for older clients. Added
+    # after sanitizing: it holds only booleans, counts and the validated mode, and the tool name
+    # `auth_token_tamper_verify` would otherwise be masked as a credential key.
+    sanitized["coverage_unlock"] = {
+        "passive_http_verify": cfg.passive_http_verify,
+        "auth_token_tamper_verify": cfg.auth_token_tamper is not None,
+        "write_policy": _write_policy_summary(cfg),
+    }
     # 프로필 ID(session_fixation 등)가 마스킹되지 않도록 sanitize 이후에 주입한다.
     declared_ids: dict[str, str] = {}
     declared_profile_files = (
@@ -459,17 +533,11 @@ def _scope_is_checkbox_representable(value: Any) -> bool:
     )
 
 
-# Top-level fields of the experiment-1 schema (run_plan._validate_experiment); only these names
+# Top-level fields of the experiment-1 schema (experiment_validation); only these names
 # may be echoed back in a diagnostic.
+# `required_work` is refused by the loader with its own message, so it is named here too.
 _EXPERIMENT_TOP_FIELDS = frozenset({
-    "schema_version", "name", "objective", "target", "budgets", "loop", "timeouts",
-    "provider_file", "planner_provider_file", "worker_provider_file", "judge_provider_file",
-    "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
-    "auto_criteria", "coverage_checks", "contract_checks", "checklist_pdf", "private_tools",
-    "worker_profiles",
-    "scan_profiles", "planner_guidance", "required_work", "requirements",
-    "ledger_projection", "ledger_fold_threshold_bytes", "core_compat",
-    "planner_prompt_mode", "pi_compaction", "run_notes",
+    *EXPERIMENT_REQUIRED_TOP_FIELDS, *EXPERIMENT_OPTIONAL_TOP_FIELDS, "required_work",
 })
 _INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
 _UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"

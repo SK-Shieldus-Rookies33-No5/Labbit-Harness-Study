@@ -275,6 +275,8 @@ _MAX_XSS_CREDENTIALS_PER_JOB = 4
 _RUNTIME_PROFILE_IDS = frozenset({
     "general", "bola_idor", "sqli_proof", "sqli_exposure", "capture_graph_review",
     "document_summary", "document_comparison", "file_download_proof", "xss_proof",
+    # Named by the runtime: the comparison arm (default exclusion) and the proxy wiring.
+    *worker_profiles.STANDALONE_PROFILE_IDS, *worker_profiles.SANDBOX_PROXY_PROFILE_IDS,
 })
 _PROFILE_PAYLOAD_KEYS = frozenset(
     {"id", "allowed_tools", "private_tools", "skill_paths", "selection", "prompt_layers",
@@ -376,13 +378,17 @@ class _PreparedRun:
         return hashlib.sha256(self.effective_bytes).hexdigest()
 
 
-def _judge_after_run(judge_model: Any) -> dict[str, Any]:
-    """The `after_run` keyword that publishes the opt-in post-run judge, or none."""
+def _judge_after_run(judge_model: Any, *, judge_on_cancel: bool = False) -> dict[str, Any]:
+    """The `after_run` keyword that publishes the opt-in post-run judge, or none.
+
+    `judge_on_cancel` is `run-plan --judge-on-cancel` (Iter69): a cancelled run with evidence is
+    judged too. Off by default, as on the command line.
+    """
     if judge_model is None:
         return {}
 
     def judge_published_run(result, directory):
-        if should_run_post_run_judge(result, judge_model):
+        if should_run_post_run_judge(result, judge_model, allow_cancelled=judge_on_cancel):
             publish_post_run_judge(directory, result.run_id, judge_model)
 
     return {"after_run": judge_published_run}
@@ -756,6 +762,7 @@ class UiJobService:
         start_authorizer: Callable[[str, str, ExperimentConfig], tuple[bool, str]] | None = None,
         permission_reviewer: Callable[..., Any] | None = None,
         auto_approve_in_scope: bool = False,
+        judge_on_cancel: bool = False,
         allow_originless_env_credentials: bool = False,
         receipt_public_key: bytes | None = None,
         analysis_provider_file: Path | None = None,
@@ -808,6 +815,7 @@ class UiJobService:
         self._start_authorizer = start_authorizer
         self._permission_reviewer = permission_reviewer
         self._auto_approve_in_scope = auto_approve_in_scope
+        self._judge_on_cancel = judge_on_cancel
         # Operator opt-in: offer env login references without `_ORIGIN` to any job's hosts.
         self._allow_originless_env_credentials = allow_originless_env_credentials
         self._receipt_public_key = receipt_public_key
@@ -1261,7 +1269,10 @@ class UiJobService:
     def list_jobs(self) -> dict[str, Any]:
         root = self._experiments_dir
         if not root.is_dir():
-            return {"jobs": [], "total": 0, "invalid_jobs": []}
+            return {
+                "jobs": [], "total": 0, "invalid_jobs": [],
+                "server_options": self.server_options(),
+            }
         jobs: list[dict[str, Any]] = []
         # Invalid definitions stay out of `jobs` (never runnable) but are reported, sanitized.
         invalid: list[dict[str, str]] = []
@@ -1284,7 +1295,28 @@ class UiJobService:
             )
             summary["revision"] = revision
             jobs.append(summary)
-        return {"jobs": jobs, "total": len(jobs), "invalid_jobs": invalid}
+        return {
+            "jobs": jobs, "total": len(jobs), "invalid_jobs": invalid,
+            "server_options": self.server_options(),
+        }
+
+    def server_options(self) -> dict[str, Any]:
+        """How this jobs server starts every run (process flags, not job settings).
+
+        `permission_approval` is the value written to each run's effective record.
+        `recording_proxy` is always False: unlike run-plan, no start here runs a recording
+        proxy, so sandbox network calls answer `proxy_required` and the in-scope sandbox POST
+        allowance of `run-plan --auto-approve-in-scope` (Iter80c) never applies.
+        """
+        return {
+            "permission_approval": (
+                "auto_in_scope" if self._auto_approve_in_scope
+                else "interactive" if self._permission_reviewer is not None
+                else "none"
+            ),
+            "judge_on_cancel": self._judge_on_cancel,
+            "recording_proxy": False,
+        }
 
     def list_skills(self) -> dict[str, Any]:
         root = worker_profiles.ROOT / "skills"
@@ -1336,6 +1368,13 @@ class UiJobService:
                     else None,
                     "deletable": self._worker_profile_deletable(profile.id, snapshot),
                     "editable": profile.id not in _IMMUTABLE_PROFILE_IDS,
+                    # Opt-in comparison arm: left out of a run that omits worker_profiles, and
+                    # a valid selection on its own (no general required).
+                    "comparison_arm": profile.id in worker_profiles.STANDALONE_PROFILE_IDS,
+                    # Sandbox-first: its network needs run-plan's recording proxy.
+                    "requires_recording_proxy": (
+                        profile.id in worker_profiles.SANDBOX_PROXY_PROFILE_IDS
+                    ),
                 }
                 for _, profile in sorted(profiles.items())
             ],
@@ -2054,7 +2093,8 @@ class UiJobService:
                 reservation.write(attachments)
 
             snap = manager.start_run(
-                spec, run_id=run_id, background=True, **_judge_after_run(judge_model)
+                spec, run_id=run_id, background=True,
+                **_judge_after_run(judge_model, judge_on_cancel=self._judge_on_cancel),
             )
         except Exception as exc:
             self._stop_unregistered(run_id, manager, harness)
@@ -2923,7 +2963,9 @@ class UiJobService:
             manager.recover_run(
                 rec["run_id"], prepared.spec, prepared.effective_sha256,
                 out_dir=run_dir.parent.resolve(), background=True,
-                **_judge_after_run(prepared.judge_model),
+                **_judge_after_run(
+                    prepared.judge_model, judge_on_cancel=self._judge_on_cancel
+                ),
             )
         except Exception as exc:
             # An attempt that failed after its admission stays spent. Join before release.
@@ -3456,6 +3498,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--auto-approve-in-scope", action="store_true")
     parser.add_argument(
+        "--judge-on-cancel", action="store_true", default=False,
+        help=(
+            "Also run the opt-in post-run judge on a cancelled run with evidence "
+            "(as run-plan --judge-on-cancel)"
+        ),
+    )
+    parser.add_argument(
         "--allow-env-login-credentials",
         action="store_true",
         help=(
@@ -3498,6 +3547,7 @@ def main(argv: list[str] | None = None) -> int:
         analysis_provider_file=args.analysis_provider_file,
         out_dir=args.out_dir,
         auto_approve_in_scope=args.auto_approve_in_scope,
+        judge_on_cancel=args.judge_on_cancel,
         allow_originless_env_credentials=(
             args.allow_env_login_credentials
             or os.environ.get("HARNESS_UI_ALLOW_ENV_LOGIN_CREDENTIALS") == "1"

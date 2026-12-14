@@ -191,7 +191,7 @@ from base_harness.types import (
     ScopeSpec,
     objective_exit_code,
 )
-from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
+from base_harness.worker_profiles import PENTEST_ORACLE_TOOL, SANDBOX_PROXY_PROFILE_IDS
 
 CONFIG_ERROR_EXIT = 64  # 설정 오류(EX_USAGE). argparse 사용법 오류는 2, 목표 INCOMPLETE도 2다.
 _PLACEHOLDER = "{base_url}"
@@ -599,10 +599,7 @@ def run_experiment(
     )
     needs_sandbox_proxy = (
         cfg.worker_profiles is None
-        or any(
-            p in {"sandbox_only", "sandbox_recon", "general", "group:recon_auth"}
-            for p in cfg.worker_profiles
-        )
+        or any(p in SANDBOX_PROXY_PROFILE_IDS or p == "general" for p in cfg.worker_profiles)
     )
     use_http_proxy = bola_use_http_proxy or needs_sandbox_proxy
     if use_http_proxy:

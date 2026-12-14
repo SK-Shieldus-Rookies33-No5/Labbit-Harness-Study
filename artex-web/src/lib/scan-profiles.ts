@@ -81,7 +81,7 @@ export function workerScopeDisplay(
     return {
       kind: scope.kind,
       badge: "유형 제한 없음",
-      note: "worker_profiles를 생략한 설정 — 모든 워커 프로필이 실행될 수 있습니다.",
+      note: "worker_profiles를 생략한 설정 — 비교군 전용 프로필(sandbox_only)을 제외한 모든 워커 프로필이 실행될 수 있습니다.",
       items: [],
     };
   }

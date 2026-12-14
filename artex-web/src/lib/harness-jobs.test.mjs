@@ -42,9 +42,16 @@ import {
   runControls,
   createRequestSequencer,
   verificationOptionLabels,
+  coverageUnlockLabels,
+  parseServerOptions,
+  runOptionLabels,
+  serverOptionLabels,
+  startNoticeLines,
+  startRefusalLines,
 } from "./harness-jobs.ts";
 import { registerTestResolution } from "./ts-resolution-hooks.mjs";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 test("remaining run time uses the configured limit and a verified start timestamp", () => {
@@ -62,6 +69,17 @@ test("remaining run time uses the configured limit and a verified start timestam
   assert.equal(remainingRunSeconds({}, run, now), null);
   assert.equal(remainingRunSeconds({}, undefined, now), null);
 });
+
+const runOptions = {
+  ledger_projection: "sliding_window",
+  ledger_fold_threshold_bytes: null,
+  core_compat: false,
+  planner_prompt_mode: "default",
+  run_notes: false,
+  pi_compaction: false,
+  requirements: 0,
+};
+const coverageUnlock = { passive_http_verify: false, auth_token_tamper_verify: false, write_policy: null };
 
 test("a malformed job is isolated before displaying the remaining time, tools and route issues", () => {
   const job = {
@@ -100,6 +118,13 @@ test("a malformed job is isolated before displaying the remaining time, tools an
     { budgets: { max_steps: [] } },
     { coverage_checks: { bola: { methods: [null] } } },
     { auth_header: {} },
+    { run_options: { ...runOptions, core_compat: "yes" } },
+    { run_options: { ...runOptions, requirements: 1.5 } },
+    { run_options: null },
+    { coverage_unlock: { ...coverageUnlock, write_policy: { mode: "off" } } },
+    { coverage_unlock: { passive_http_verify: true } },
+    { start_refusals: [1] },
+    { start_notices: "sandbox_proxy_unavailable" },
   ].map((fields, i) => ({ ...job, job_id: "invalid-" + i, ...fields }));
   const valid = [...invalid, job, { ...job, job_id: "job-2", timeouts: {} }].filter(isHarnessJobSummary);
   assert.deepEqual(
@@ -978,8 +1003,23 @@ test("provider summary guard validates and preserves API-format fields", () => {
   );
 });
 
+/** `CONTEXT_MODES` of `base_harness/types.py`, the values the server accepts and stores. */
+function backendContextModes() {
+  const source = readFileSync(new URL("../../../src/base_harness/types.py", import.meta.url), "utf-8");
+  const constants = Object.fromEntries(
+    [...source.matchAll(/^(CONTEXT_MODE_[A-Z_]+) = "([a-z_]+)"$/gm)].map((match) => [match[1], match[2]]),
+  );
+  const tuple = /^CONTEXT_MODES: tuple\[str, \.\.\.\] = \(([\s\S]*?)\)$/m.exec(source);
+  assert.ok(tuple, "CONTEXT_MODES not found in types.py");
+  return [...tuple[1].matchAll(/CONTEXT_MODE_[A-Z_]+/g)].map((match) => constants[match[0]]);
+}
+
 test("context_mode: absent is legacy, known values map to Korean labels, unknown is never guessed", () => {
-  assert.deepEqual([...CONTEXT_MODES], ["legacy", "intent_lineage"]);
+  // A stored mode the editor does not know opens as legacy and is overwritten on save.
+  assert.deepEqual([...CONTEXT_MODES], backendContextModes());
+  assert.deepEqual([...CONTEXT_MODES], ["legacy", "intent_lineage", "pi_compaction"]);
+  assert.equal(contextModeOf({ budgets: { context_mode: "pi_compaction" } }), "pi_compaction");
+  assert.equal(contextModeLabel({ budgets: { context_mode: "pi_compaction" } }), "Pi 압축 비교군 (pi_compaction)");
   assert.equal(contextModeOf({ budgets: { max_rounds: 3 } }), "legacy");
   assert.equal(contextModeOf(undefined), "legacy");
   assert.equal(contextModeOf({ budgets: { context_mode: "legacy" } }), "legacy");
@@ -1086,4 +1126,102 @@ test("postRunControl returns the server snapshot, structured HTTP errors and net
     ok: false,
     message: `${RUN_CONTROL_ERRORS.pause} (하네스 작업 서버에 연결할 수 없습니다)`,
   });
+});
+
+test("run options: defaults show nothing, declared opt-ins show their values", () => {
+  const summary = {
+    job_id: "j",
+    name: "J",
+    schema_version: "experiment-1",
+    objective: "o",
+    target: { base_url: "https://example.test", allowed_hosts: ["example.test"] },
+    budgets: {},
+    loop: {},
+    timeouts: {},
+    has_criteria: false,
+    provider: { source: "env", file_name: null, exists: null },
+    auth_header: null,
+    file_download: null,
+    private_tools: null,
+  };
+  // An older server omits every new block; a current one sends them all.
+  assert.equal(isHarnessJobSummary(summary), true);
+  assert.equal(
+    isHarnessJobSummary({
+      ...summary,
+      run_options: runOptions,
+      coverage_unlock: coverageUnlock,
+      start_refusals: ["write_policy_unsupported"],
+      start_notices: [],
+    }),
+    true,
+  );
+  assert.deepEqual(runOptionLabels({}), []);
+  assert.deepEqual(runOptionLabels({ run_options: runOptions }), []);
+  assert.deepEqual(
+    runOptionLabels({
+      run_options: {
+        ledger_projection: "stable_prefix",
+        ledger_fold_threshold_bytes: 4096,
+        core_compat: true,
+        planner_prompt_mode: "compact_schema",
+        run_notes: true,
+        pi_compaction: true,
+        requirements: 2,
+      },
+    }),
+    [
+      "원장 투영: stable_prefix (접기 4096바이트)",
+      "코어 호환 (core_compat)",
+      "플래너 프롬프트: compact_schema",
+      "워커 공유 노트 (run_notes)",
+      "Pi 압축 설정 (pi_compaction)",
+      "실행 요구사항 2개 (requirements)",
+    ],
+  );
+});
+
+test("coverage unlock labels name only enabled declarations", () => {
+  assert.deepEqual(coverageUnlockLabels({}), []);
+  assert.deepEqual(coverageUnlockLabels({ coverage_unlock: coverageUnlock }), []);
+  assert.deepEqual(
+    coverageUnlockLabels({
+      coverage_unlock: {
+        passive_http_verify: true,
+        auth_token_tamper_verify: true,
+        write_policy: { mode: "test_account", lab_confirmed: true, allow_rules: 2, value_transfer_rules: 0, max_writes_total: 40 },
+      },
+    }),
+    [
+      "수동 HTTP 검증 (passive_http_verify)",
+      "인증 토큰 변조 검증 (auth_token_tamper_verify)",
+      "쓰기 정책: test_account · 랩 확인 (허용 규칙 2개, 총 40회)",
+    ],
+  );
+});
+
+test("start refusals and notices map server codes and keep unknown codes visible", () => {
+  assert.deepEqual(startRefusalLines({}), []);
+  assert.deepEqual(startRefusalLines({ start_refusals: [] }), []);
+  assert.deepEqual(startRefusalLines({ start_refusals: ["write_policy_unsupported", "future_code"] }), [
+    "write_policy 를 선언한 작업은 run-plan 으로만 시작합니다.",
+    "작업 서버에서 시작할 수 없습니다 (future_code).",
+  ]);
+  assert.deepEqual(startNoticeLines({}), []);
+  const [notice] = startNoticeLines({ start_notices: ["sandbox_proxy_unavailable"] });
+  assert.match(notice, /proxy_required/);
+  assert.match(notice, /--auto-approve-in-scope/);
+});
+
+test("server options parse strictly and an older server shows nothing", () => {
+  assert.equal(parseServerOptions(undefined), null);
+  assert.equal(parseServerOptions({ permission_approval: "none", judge_on_cancel: "no", recording_proxy: false }), null);
+  assert.deepEqual(serverOptionLabels(null), []);
+  const options = parseServerOptions({ permission_approval: "auto_in_scope", judge_on_cancel: true, recording_proxy: false, extra: 1 });
+  assert.deepEqual(options, { permission_approval: "auto_in_scope", judge_on_cancel: true, recording_proxy: false });
+  assert.deepEqual(serverOptionLabels(options), [
+    "권한 승인: 범위 내 자동 승인 (--auto-approve-in-scope)",
+    "취소 시 Judge 실행 (--judge-on-cancel)",
+    "녹화 프록시 없음 (샌드박스 네트워크·범위 내 POST 는 run-plan 전용)",
+  ]);
 });
