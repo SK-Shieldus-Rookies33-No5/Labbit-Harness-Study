@@ -191,7 +191,11 @@ class LineagePackageBridge:
         result: list[IntentTask] = []
 
         def visit(key: str) -> None:
-            if key in visited or key in visiting:
+            if key in visiting:
+                # Reject the batch before declaring a partial graph. Otherwise the
+                # first sync drops a back edge and a replay fails on that same edge.
+                raise ValueError(f"cyclic goal dependency at {key!r}")
+            if key in visited:
                 return
             visiting.add(key)
             task = by_key[key]

@@ -498,3 +498,101 @@ def test_unicode_archive_survives_detached_restore(tmp_path, scope):
     assert restored.bridge.state(key).goal.description == description
     assert restored.bridge.state(key).current.evidence == ("증거🧾",)
     assert verify_lineage_archive(isolated)["ok"] is True
+
+
+def _dag_state(*tasks, summaries=()):
+    decision = PlannerDecision(1, PlannerAction.CONTINUE, "graph", tasks)
+    return ExplorationState(run_id="dag", decisions=(decision,), summaries=summaries)
+
+
+def test_child_first_diamond_replay_keeps_the_exact_event_history():
+    state = _dag_state(
+        _make_task("leaf", depends_on=("left", "right"), prior_intent_refs=("left",)),
+        _make_task("right", prior_intent_refs=("root",)),
+        _make_task("left", depends_on=("root",)),
+        _make_task("root"),
+        summaries=tuple(
+            _make_summary(key, evidence_ids=("z", "a", "z"), transaction_ids=("2", "1", "2"))
+            for key in ("root", "left", "right", "leaf")
+        ),
+    )
+    bridge = LineagePackageBridge(state.run_id)
+    assert bridge.sync_state(state) == 4
+    assert bridge.state("leaf").goal.needs == ("left", "right")
+    for key in ("left", "right"):
+        assert bridge.state(key).goal.needs == ("root",)
+    assert bridge.state("leaf").current.evidence == ("1", "2", "a", "z")
+    history = bridge.export_history()
+    assert len(bridge.lineage.history()) == 8
+    reordered = replace(state, summaries=tuple(
+        replace(s, evidence_ids=(" a ", "z", "a"), transaction_ids=("1", "2", "1", "a"))
+        for s in state.summaries
+    ))
+    for replay in (state, reordered, state):
+        assert bridge.sync_state(replay) == 0
+        assert len(bridge.lineage.history()) == 8
+        assert bridge.export_history() == history
+
+    bridge.record_summary(_make_summary("root", evidence_ids=("new",)))
+    assert [bridge.state(k).status for k in ("left", "right", "leaf")] == [
+        "stale", "stale", "blocked",
+    ]
+
+
+@pytest.mark.parametrize("order", [("A", "B"), ("B", "A")])
+def test_cycle_is_rejected_before_partial_declaration_even_on_retry(order):
+    cycle = {
+        "A": _make_task("A", depends_on=("B",)),
+        "B": _make_task("B", prior_intent_refs=("A",)),
+    }
+    state = _dag_state(_make_task("independent"), *(cycle[k] for k in order))
+    bridge = LineagePackageBridge(state.run_id)
+    before = bridge.export_history()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="cyclic"):
+            bridge.sync_state(state)
+        assert bridge.export_history() == before
+        assert bridge.known_keys() == set()
+
+
+def test_withdrawn_parent_blocks_existing_child_and_is_not_a_new_input(tmp_path):
+    bridge = LineagePackageBridge("dag")
+    bridge.sync_state(_dag_state(
+        _make_task("child", depends_on=("parent",)), _make_task("parent"),
+        summaries=(_make_summary("parent"), _make_summary("child")),
+    ))
+    bridge.withdraw_intent("parent")
+    path = tmp_path / "archive.sqlite3"
+    receipt = bridge.save_archive(path)
+    restored = LineagePackageBridge.from_archive(path, receipt)
+    assert restored.known_keys() == {"child"}
+    assert restored.state("parent").status == "withdrawn"
+    assert restored.state("child").status == "blocked"
+    assert restored.state("child").waiting_for == ("parent",)
+    with pytest.raises(ValueError, match="missing inputs"):
+        restored.begin_intent("child")
+    new = restored.declare_intent(
+        _make_task("new", depends_on=("parent",), prior_intent_refs=("parent",))
+    )
+    assert new.needs == ()
+    assert restored.state("parent").status == "withdrawn"
+
+
+@pytest.mark.parametrize("change", ["goal", "parent-result"])
+def test_in_flight_ticket_rejects_revision_without_appending_history(change):
+    child = _make_task("child", depends_on=("parent",))
+    bridge = LineagePackageBridge("dag")
+    bridge.sync_state(_dag_state(child, _make_task("parent"), summaries=(_make_summary("parent"),)))
+    bridge.begin_intent("child")
+    if change == "goal":
+        bridge.declare_intent(replace(child, task="revised"))
+    else:
+        bridge.record_summary(_make_summary("parent", evidence_ids=("new",)))
+    before = bridge.export_history()
+    with pytest.raises(StaleResult):
+        bridge.record_summary(_make_summary("child"))
+    assert bridge.export_history() == before
+    assert bridge.state("child").current is None
+    bridge.begin_intent("child")
+    result = bridge.record_summary(_make_summary("child"))
+    assert result.inputs == (("parent", bridge.state("parent").current.id),)
