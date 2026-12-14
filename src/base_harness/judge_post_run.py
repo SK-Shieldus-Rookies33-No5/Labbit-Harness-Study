@@ -62,7 +62,10 @@ _MARKUP = re.compile(r"([\\`*_\[\]#|~!])")
 
 
 def should_run_post_run_judge(
-    result: EngineRunResult | None, judge_model: Path | ModelConfig | None,
+    result: EngineRunResult | None,
+    judge_model: Path | ModelConfig | None,
+    *,
+    allow_cancelled: bool = False,
 ) -> bool:
     """Decide from the managed result after report publication and run cleanup."""
     # Manager exceptions can also produce failed/planner_aborted with earlier worker state.
@@ -71,10 +74,15 @@ def should_run_post_run_judge(
         return False
     if result.status is RunLifecycleStatus.COMPLETED:
         return True
+    has_evidence = bool(
+        result.evidence_snapshots or result.state.findings or result.state.summaries
+    )
+    if allow_cancelled and result.status is RunLifecycleStatus.CANCELLED:
+        return has_evidence
     return (
         result.status is RunLifecycleStatus.FAILED
         and result.stop_reason is EngineStopReason.PLANNER_ABORTED
-        and bool(result.evidence_snapshots or result.state.findings or result.state.summaries)
+        and has_evidence
     )
 
 

@@ -61,6 +61,41 @@ def test_lifecycle_returns_current_snapshot_if_cancel_does_not_settle() -> None:
     ]
 
 
+def test_run_lifecycle_handles_sigterm_gracefully():
+    import os
+    import signal
+
+    calls = []
+    settled_snapshot = object()
+    prev_handler = signal.getsignal(signal.SIGTERM)
+
+    class Manager:
+        def start_run(self, spec, *, run_id, background):
+            calls.append(("start", run_id, background))
+
+        def wait(self, run_id, *, timeout_s):
+            calls.append(("wait", timeout_s))
+            if len(calls) == 2:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return settled_snapshot
+
+        def cancel_run(self, run_id, *, reason):
+            calls.append(("cancel", reason))
+
+        def get_snapshot(self, run_id):
+            calls.append(("snapshot", run_id))
+            return settled_snapshot
+
+    assert exp._run_lifecycle(Manager(), object(), "run", 3.0) is settled_snapshot
+    assert signal.getsignal(signal.SIGTERM) is prev_handler
+    assert calls == [
+        ("start", "run", True),
+        ("wait", 3.0),
+        ("cancel", "SIGTERM: stop requested"),
+        ("wait", exp.CANCEL_WAIT_TIMEOUT_S),
+    ]
+
+
 def write(tmp_path: Path, data, name="exp.json") -> Path:
     path = tmp_path / name
     path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")

@@ -2432,3 +2432,34 @@ def test_cap_and_budget_counts_render_apart_in_both_outputs():
     document["summary"]["reason_codes"] = {"JUDGE_ASSESSED": 1}
     assert "시간 예산" not in judge_cli._markdown(document)
     assert "상한 초과로 생략 2건\n" in judge_post_run._section(document)
+
+
+def test_should_run_post_run_judge_allow_cancelled(tmp_path):
+    from types import SimpleNamespace
+
+    from base_harness.types import EngineStopReason, RunLifecycleStatus
+
+    provider = tmp_path / "judge.json"
+    with_evidence = SimpleNamespace(
+        status=RunLifecycleStatus.CANCELLED,
+        stop_reason=EngineStopReason.CANCELLED,
+        reports={"run_db": str(tmp_path / "run.sqlite3")},
+        evidence_snapshots=(object(),),
+        state=SimpleNamespace(findings=(), summaries=()),
+    )
+    empty = SimpleNamespace(
+        status=RunLifecycleStatus.CANCELLED,
+        stop_reason=EngineStopReason.CANCELLED,
+        reports={"run_db": str(tmp_path / "run.sqlite3")},
+        evidence_snapshots=(),
+        state=SimpleNamespace(findings=(), summaries=()),
+    )
+    assert judge_post_run.should_run_post_run_judge(with_evidence, provider) is False
+    assert (
+        judge_post_run.should_run_post_run_judge(with_evidence, provider, allow_cancelled=True)
+        is True
+    )
+    assert (
+        judge_post_run.should_run_post_run_judge(empty, provider, allow_cancelled=True)
+        is False
+    )

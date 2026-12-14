@@ -46,10 +46,12 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import sqlite3
 import ssl
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -346,16 +348,33 @@ def _recover_lifecycle(
 
 
 def _await_lifecycle(manager: RunManager, run_id: str, wait_timeout_s: float) -> RunSnapshot:
+    install_sigterm = (
+        threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "SIGTERM")
+    )
+    prev_sigterm = None
+    if install_sigterm:
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            raise KeyboardInterrupt("SIGTERM: stop requested")
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         return manager.wait(run_id, timeout_s=wait_timeout_s)
     except (TimeoutError, KeyboardInterrupt) as exc:
+        reason = str(exc) if isinstance(exc, KeyboardInterrupt) and str(exc) else (
+            f"{type(exc).__name__}: stop requested"
+        )
         with suppress(_CancellationClosed):
-            manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
+            manager.cancel_run(run_id, reason=reason)
         try:
             return manager.wait(run_id, timeout_s=CANCEL_WAIT_TIMEOUT_S)
-        except TimeoutError:
+        except (TimeoutError, KeyboardInterrupt):
             # Cancellation is still settling. The caller reports this non-terminal snapshot.
             return manager.get_snapshot(run_id)
+    finally:
+        if install_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 XSS_BROWSER_CLI_FLAG = "--enable-xss-browser"
@@ -441,6 +460,7 @@ def run_experiment(
     bola_use_http_proxy: bool = False,
     bola_proxy_upstream_ca_file: str | Path | None = None,
     xss_browser_enabled: bool = False,
+    judge_on_cancel: bool = False,
     resume_run: str | None = None,
     resume_check: bool = False,
 ) -> ExperimentResult:
@@ -864,7 +884,7 @@ def run_experiment(
     if judge_provider is not None:
         from base_harness.judge_post_run import should_run_post_run_judge
 
-        if should_run_post_run_judge(result, judge_provider):
+        if should_run_post_run_judge(result, judge_provider, allow_cancelled=judge_on_cancel):
             experiment = _attach_post_run_judge(experiment, judge_provider)
     return experiment
 
@@ -1058,6 +1078,11 @@ def build_parser() -> argparse.ArgumentParser:
                 help=("실험의 xss_browser 블록을 이 CLI 실행에 바인딩해 Playwright 브라우저 "
                       "관찰을 허용(기본 꺼짐; 반복 안전 GET 확인과 정확한 대상 범위 검사는 동일)"),
             )
+            p.add_argument(
+                "--judge-on-cancel", action="store_true", default=False,
+                help=("SIGINT/SIGTERM 등으로 정상 취소·게시된 런에도 기록된 근거가 있으면 "
+                      "Detached Layer 3 Judge를 실행(기본 꺼짐)"),
+            )
     return parser
 
 
@@ -1192,6 +1217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             bola_use_http_proxy=args.bola_use_http_proxy,
             bola_proxy_upstream_ca_file=args.bola_proxy_upstream_ca_file,
             xss_browser_enabled=args.enable_xss_browser,
+            judge_on_cancel=args.judge_on_cancel,
             resume_run=args.resume_run,
             resume_check=args.resume_check,
         )
