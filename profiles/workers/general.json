@@ -37,7 +37,8 @@
     "param_discover_post",
     "verifier_baseline",
     "passive_http_verify",
-    "auth_token_tamper_verify"
+    "auth_token_tamper_verify",
+    "web_search"
   ],
   "skill_paths": [],
   "selection": {

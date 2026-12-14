@@ -11,6 +11,7 @@ from types import MappingProxyType
 import pytest
 
 from base_harness import worker_profiles
+from base_harness.app_research import RESEARCH_TOOL_NAMES
 from base_harness.config import CredentialReference, LoopLimits, PolicyConfig, ToolLimits
 from base_harness.planner.iterative import (
     NO_PERMISSION_TOOLS_TEXT,
@@ -100,7 +101,10 @@ def _declared_tool_names() -> set[str]:
 
 @pytest.fixture(scope="module")
 def registered() -> frozenset[str]:
-    return frozenset({spec.name for spec in _builtin_specs()} | _declared_tool_names())
+    # The engine adds the research tools to every default-tool run registry (app_research).
+    return frozenset(
+        {spec.name for spec in _builtin_specs()} | _declared_tool_names() | RESEARCH_TOOL_NAMES
+    )
 
 
 @pytest.fixture(scope="module")

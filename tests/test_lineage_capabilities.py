@@ -10,6 +10,7 @@ from types import MappingProxyType
 import pytest
 
 from base_harness import worker_profiles
+from base_harness.app_research import RESEARCH_TOOL_NAMES
 from base_harness.lineage_capabilities import (
     SESSION_ELIGIBLE_PROFILES,
     SESSION_SIBLINGS,
@@ -163,7 +164,9 @@ def test_g2_g3_builder_registers_siblings_only_in_a_direct_lineage_run(tmp_path)
 
     legacy = _built(tmp_path / "legacy", lineage=False)
     assert not SIBLINGS.intersection(legacy._registry.names())
-    assert legacy._browser_sessions is None and legacy._executor._quiet_schema_tools == set()
+    # Iter66: only the research tools (web_search, code_sandbox) are quiet without sessions.
+    assert legacy._browser_sessions is None
+    assert legacy._executor._quiet_schema_tools == RESEARCH_TOOL_NAMES
     assert legacy._snapshot.digest == worker_profiles.load_snapshot().digest
 
     proxied = _built(tmp_path / "proxy", use_http_proxy=True)

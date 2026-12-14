@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "sandbox_only",
+  "prompt_layers": ["base", "web_common"],
+  "allowed_tools": [
+    "code_sandbox",
+    "web_search",
+    "report_finding"
+  ],
+  "skill_paths": [],
+  "selection": {
+    "purpose": "Comparison arm only: explore with an isolated code sandbox, public web search and report_finding, without the specialist HTTP, browser or verifier tools.",
+    "deliverable": "Observations, candidate issues and blockers from sandbox code and public references; its findings are model-reported, never verifier-graded.",
+    "prerequisites": "An operator-selected comparison run. Sandbox network needs the run's recording proxy (else proxy_required); search needs a host-set provider.",
+    "not_for": "Default assessments or work a specialist covers; logins, BOLA/XSS/SQLi verifier proofs; search queries naming target hosts or secrets."
+  }
+}

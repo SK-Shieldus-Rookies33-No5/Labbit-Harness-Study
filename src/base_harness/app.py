@@ -40,6 +40,14 @@ from weakref import WeakValueDictionary
 from base_harness import __version__ as HARNESS_VERSION
 from base_harness import worker_profiles
 from base_harness.app_events import _ForwardingEventSink as _ForwardingEventSink
+from base_harness.app_research import (
+    RESEARCH_TOOL_NAMES,
+    RunSecretIndexView,
+    research_blocked_hosts,
+    run_code_sandbox_tool,
+    run_secret_matcher,
+    run_web_search_tool,
+)
 from base_harness.app_resources import _register_run_resources, _RunCleanups, _RunLineageHost
 from base_harness.app_resources import _ResourceScopedEngine as _ResourceScopedEngine
 from base_harness.app_review import _REVIEW_STATUS as _REVIEW_STATUS
@@ -3408,6 +3416,32 @@ class Harness:
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
+        # Iter66: public research tools, bound to this run's secrets, scope hosts and proxy.
+        # Profiles decide who gets them (general: web_search; sandbox_only: both).
+        def research_secrets() -> tuple[str, ...]:
+            return (*self._event_secrets(), *(capture.keys if capture is not None else ()))
+
+        run_registry.register_all((
+            run_web_search_tool(
+                output_guard=self._output_guard,
+                secret_matcher=run_secret_matcher(
+                    run_store, run_dir.name, known_secrets=research_secrets,
+                    context_ids=lambda: (
+                        *run_auth_store.ever_registered_context_ids(),
+                        OPERATOR_PHP_AUTH_CONTEXT_ID, "experiment_auth",
+                    ),
+                ),
+                blocked_hosts=research_blocked_hosts(
+                    spec.scope.target_urls, spec.scope.allowed_hosts,
+                    scoped_policy.allowed_hosts,
+                ),
+            ),
+            run_code_sandbox_tool(
+                proxy_source=proxy_url_source,
+                known_secrets=research_secrets,
+                secret_index=RunSecretIndexView(run_store, run_dir.name),
+            ),
+        ))
         assert_session_boundary(snapshot, run_registry.names())
         worker_sqli_binding = (
             run_sqli_binding
@@ -3420,7 +3454,10 @@ class Harness:
             bola_read_gate=run_read_gate,
             extra_secrets=self._literal_secrets,
             http_request_url_check=http_request_url_check,
-            quiet_schema_tools=SESSION_TOOL_NAMES if session_reuse else frozenset(),
+            # Research arguments may carry text the screen refuses: never echo it back.
+            quiet_schema_tools=(
+                SESSION_TOOL_NAMES if session_reuse else frozenset()
+            ) | RESEARCH_TOOL_NAMES,
         )
         oracle = self._private_oracle_tool(
             run_store, run_guard, run_dir, auth_store=run_auth_store, proxy=proxy_url_source,
