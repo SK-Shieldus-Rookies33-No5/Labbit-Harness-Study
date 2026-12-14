@@ -33,6 +33,7 @@ def _note_arguments(arguments: Any) -> dict[str, str]:
 class _ForwardingEventSink:
     _MAX_API_INVENTORIES = 10
     _MAX_API_INVENTORY_CHARS = 2_000_000
+    _MAX_RUN_API_INVENTORY_PAGES = 20
 
     def __init__(
         self,
@@ -63,6 +64,8 @@ class _ForwardingEventSink:
         self.api_inventory_attempts: list[tuple[str, int]] = []
         self.api_inventory_omitted_count = 0
         self._api_inventory_chars = 0
+        # Iter64b: public run_api_inventory pages (masked and shape-checked by the executor).
+        self.run_api_inventory_pages: list[tuple[str, dict[str, Any]]] = []
         self.e2e_observations: list[E2EObservation] = []
 
     def capture_tool_result(
@@ -107,6 +110,9 @@ class _ForwardingEventSink:
                         isinstance(document, dict) and document.get("authenticated") is True
                     )
                 self.login_results.append(LoginResult(account_ref, authenticated))
+        if result.name == "run_api_inventory":
+            self._capture_run_api_inventory(result)
+            return
         if result.name != "api_inventory" or not result.ok or result.synthetic:
             return
         origin = call.arguments.get("origin", "") if isinstance(call.arguments, dict) else ""
@@ -150,6 +156,26 @@ class _ForwardingEventSink:
         self._api_inventory_chars += len(result.internal_content)
         self.api_inventories.append((result.call_id, document))
         self.api_inventory_attempts.append(("document", len(self.api_inventories) - 1))
+
+    def _capture_run_api_inventory(self, result: ToolResult) -> None:
+        """Keep a public page only: the masked text the model saw, never a withheld form."""
+        if (
+            not result.ok or result.synthetic or result.truncated
+            or len(self.run_api_inventory_pages) >= self._MAX_RUN_API_INVENTORY_PAGES
+        ):
+            return
+        from base_harness.tools.builtin.common.run_api_inventory import is_inventory_page_v2
+
+        if not is_inventory_page_v2(result.content):
+            return
+        try:
+            document = json.loads(result.content)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(document, dict) and "withheld_reason" not in document and isinstance(
+            document.get("endpoints"), list
+        ):
+            self.run_api_inventory_pages.append((result.call_id, document))
 
     def emit(self, event: EventType, **data: Any) -> None:
         raw_data = to_jsonable(data)
