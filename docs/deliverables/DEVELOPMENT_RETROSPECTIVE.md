@@ -1,10 +1,10 @@
-# Labbit Loop 개발 회고록: Phase 1 ~ 8 트러블슈팅, 설계 돌파 및 핵심 구현 기록
+# Labbit Loop 개발 회고: Phase 1 ~ 8 주요 이슈 및 개선 기록
 
-> **문서 성격**: `base-harness` 개발 전 기간(2026-11-13 ~ 2026-12-15, 총 900+ 커밋 · Iter 1~93) 동안 각 Phase에서 실제로 부딪힌 장애, 비용·성능 병목, 보안 경계 딜레마와 이를 코드로 해결한 과정을 **실제 소스코드 발췌·아키텍처 다이어그램·정량 Before/After 지표**와 함께 정리한 상세 회고록입니다. *(차후 Word 최종 개발 보고서 통합용 별도 초안)*
+> **문서 성격**: `base-harness` 개발 전 기간(2026-11-13 ~ 2026-12-15) 동안 각 Phase에서 겪은 장애, 성능·비용 병목, 보안 경계 문제와 해결 과정을 핵심 코드·다이어그램·정량 지표와 함께 정리한 별도 초안입니다. *(차후 Word 최종 개발 보고서 통합용)*
 
 ---
 
-## 0. 한눈에 보는 핵심 돌파 지표 (Before → After)
+## 0. 주요 개선 성과 요약 (Before → After)
 
 단순히 "LLM에 보안 도구를 붙인 데모"에서 **실전 대형 웹·API를 1~3시간 동안 무중단으로 탐색·검증하는 엔터프라이즈급 하네스**로 진화하면서 우리가 직접 부딪히고 돌파한 핵심 수치입니다.
 
@@ -38,7 +38,7 @@ flowchart LR
 3. **자격증명·토큰의 프롬프트 및 로그 유출**
    - 인증 요청 이후 응답 헤더(`Set-Cookie`, `Authorization`)가 그대로 워커 결과에 실려 다음 턴 컨텍스트와 로그 파일에 노출되는 보안 위험이 드러났습니다.
 
-### 해결과 기술적 돌파
+### 해결 과정
 - **계획과 실행의 분리 (`d3ea043`)**: 단일 루프를 **`Iterative Planner(전략·라운드 배정) → Isolated Worker(제한된 도구 실행)`** 구조로 분리했습니다.
 - **영속 트래픽 & 자동 CA 신뢰 (`0b0ac14`, `a55c7ac`)**: 모든 HTTP/HTTPS 트랜잭션을 SQLite에 영속 저장하고, 호스트 경계 안에서만 도구용 프록시 CA를 자동 신뢰하도록 캡슐화했습니다.
 - **출력 경계 크리덴셜 마스킹 (`8602db3`)**: 워커 결과가 엔진·로그로 넘어가는 경계에서 민감 토큰을 자동 마스킹하는 1차 방어선을 구축했습니다.
@@ -57,7 +57,7 @@ flowchart LR
 4. **미완료 점검이 `achieved`로 둔갑하는 정산 허점**
    - 필수 점검 항목이 빠져 있는데도 플래너가 "완료"를 선언하면 전체 목표가 성공(`achieved`)으로 기록되는 문제가 있었습니다.
 
-### 해결과 기술적 돌파
+### 해결 과정
 - **4대 결정적 호스트 검증기 구축**:
   - **XSS**: Playwright 실제 브라우저에서 기준 화면 vs 프로브 화면의 JS 실행 신호·새로고침 재현을 대조(`xss_browser_probe` + `xss_verify_*`).
   - **BOLA/IDOR**: Owner A / Requester B 2-주체 교차 접근(A→A, B→B, B→A, 비인증→A)을 호스트가 검증(`bola_verify_case`).
@@ -77,7 +77,7 @@ flowchart LR
 3. **테스트 비밀번호 평문 노출 우려**
    - 실험 JSON이나 프롬프트에 테스트 계정 비밀번호를 적으면 LLM API 전송 이력과 로그에 그대로 남는 치명적 문제가 있었습니다.
 
-### 해결과 기술적 돌파
+### 해결 과정
 - **워커 프로필 & 프로필별 모델 라우팅 (`b0148d8`, `0a21170`)**: 탐색·SQLi·XSS·BOLA별로 허용 도구와 전용 프롬프트 레이어를 분리하고, 프로필마다 서로 다른 LLM 모델을 배정할 수 있게 만들었습니다.
 - **`.env` 기반 `credential_id` 참조 로그인 (`8a2f52a`, `c457511`)**: 비밀번호를 `.env`의 `HARNESS_CREDENTIAL_*`로 분리해, 워커는 `credential_id` 이름만 넘기고 실제 비밀번호는 호스트가 주입·마스킹하도록 설계했습니다.
 
@@ -93,7 +93,7 @@ flowchart LR
 3. **워커마다 SPA JS 번들을 중복 다운로드하는 시간 낭비**
    - 격리된 워커들이 매 라운드 같은 JS 번들을 다시 내려받으며 턴을 소모했습니다.
 
-### 해결과 기술적 돌파
+### 해결 과정
 - **Detached Layer 3 LLM Judge (`9cb2072`, `70f56db`)**: 실행이 끝나고 `run.sqlite3`가 닫힌 직후, 독립 LLM이 저장된 원시 HTTP 트래픽을 사후 심사해 패시브·설정 결함을 `llm_assessed`로 보완 보고하는 2단계 판정 체계를 완성했습니다(원본 정산 불변).
 - **원콜 검증기 승격 & 전역 API 인벤토리 캐시 (`0ebe1bc`, `f162412`)**: `sqlmap_sqli_scan`을 주력 원콜 검증기로 승격하고, `pentest_oracle` 상한 해제 + POST JSON/Form 지원, 실행 전역 읽기 전용 `run_api_inventory` 캐시로 중복 수집을 없앴습니다.
 
@@ -109,7 +109,7 @@ flowchart LR
 3. **3차례의 적대적 보안 리뷰**
    - 암호화 필드 프로브(`e2e_crypto_field_probe`)와 RFC v6 `intent_context_lineage` 구현에서 총 30건 이상의 보안·경계 이슈(리다이렉트, 승인 게이트, 단조 에폭 마스킹 등)를 적대적 리뷰로 잡아내며 전량 해소했습니다.
 
-### 해결과 실제 소스코드 발췌
+### 해결 및 핵심 구현
 - **`Focus.render(snapshot_last=True)` 프리픽스 캐시 안정화** (`src/base_harness/planner/projection.py`, `src/base_harness/lineage_pkg_bridge.py`):
   - 매 라운드 바뀌는 `snapshot` 지문을 JSON 앞단이 아닌 **맨 뒤(`snapshot_last=True`)** 에 배치하고, 남은 바이트 예산에 맞춰 이진 탐색으로 최근 원장 접미사를 안전하게 맞추도록 구현했습니다.
 
@@ -155,7 +155,7 @@ def _attach_focus(
 3. **65자 Mythos `run_id` UI 실종 사건**
    - UI 정규식이 `run_id`를 64자로 제한해 65자짜리 Mythos 실행이 UI 목록에서 아예 보이지 않는 버그를 찾아내 128자로 확장했습니다.
 
-### 해결과 구조 개선 (Iter32 ~ Iter34)
+### 해결 및 구조 개선 (Iter32 ~ Iter34)
 
 ```mermaid
 sequenceDiagram
@@ -189,7 +189,7 @@ sequenceDiagram
 2. **플래너 크로스-라운드 캐시 8.9% 추락 (Iter35-B)**
    - 워커 캐시를 잡았는데도 플래너는 매 라운드 전체 상태 JSON을 새 메시지로 덮어쓰고 매 라운드 새 스레드에서 실행돼, 매 라운드 300K 토큰을 `1h cache write`로 태우고 있었습니다.
 
-### 해결과 실제 소스코드 발췌
+### 해결 및 핵심 구현
 - **Iter35-A: Fail-Closed 자격증명 병합 (`src/base_harness/ui_jobs.py`, L671-L693)**
   - UI 호출자가 임의 호스트로 `.env` 비밀번호를 빼돌리지 못하도록 **기본값 `_ORIGIN` 일치 필수(fail-closed)** 정책을 강제한 상태에서 `.env` 자격증명과 UI 작업 자격증명을 안전하게 병합했습니다.
 
@@ -230,7 +230,7 @@ def _job_login_credentials(
 5. **웹 UI `AI_CANDIDATE` 0건 표시와 제출용 보고서(HTML/DOCX) 부재**
    - 웹 UI 상단 카드가 `AI_CANDIDATE`를 `0`으로만 표시해 `LLM FAIL` 7건과 `Judge FAIL` 3건이 눈에 띄지 않았고, Markdown 원본은 606개 증거 스냅샷을 사람이 추적하기 어려웠습니다. 또한 최초 DOCX 생성 시 긴 `점검 목표` 셀에 `<w:cantSplit/>`이 걸려 페이지 경계에서 잘리는 문제가 있었습니다.
 
-### 해결과 실제 소스코드 발췌
+### 해결 및 핵심 구현
 
 #### ① Anthropic API 도구 스키마 자동 정규화 (`src/base_harness/model/anthropic.py`, `d86ee34`)
 호스트 `ToolExecutor`의 엄격한 원본 JSON Schema 검증은 그대로 유지하면서, Anthropic API로 전송하는 사본에서만 최상위 `oneOf`/`allOf`/`anyOf`를 제거하고 분기 속성을 병합했습니다. → **라이브 폴백 185회 호출에서 HTTP 400 오류 0건 달성.**
