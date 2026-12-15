@@ -1,0 +1,18 @@
+{
+  "schema_version": "provider-1",
+  "api_format": "claude_cli",
+  "model": "claude-opus-5-5",
+  "timeout_s": 900,
+  "context_window_tokens": 1000000,
+  "context_output_reserve_tokens": 32768,
+  "reasoning": {
+    "effort": "medium"
+  },
+  "max_retries": 2,
+  "retry_backoff_base_s": 5.0,
+  "retry_backoff_max_s": 60.0,
+  "fallback_provider_files": [
+    "anthropic-claude-opus-5-5-5m.json"
+  ],
+  "failover_cooldown_s": 1800.0
+}

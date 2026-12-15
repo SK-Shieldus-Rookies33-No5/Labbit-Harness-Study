@@ -1523,3 +1523,24 @@ def test_run_plan_check_and_config_need_no_anthropic_key(
         assert (model.api_format, model.model) == ("claude_cli", "claude-opus-5-5")
         assert model.api_key == ""
     assert dict(config.worker_profile_models) == {}
+
+
+def test_quota_limit_message_triggers_rate_limited_failover() -> None:
+    from base_harness.model.failover import REASON_RATE_LIMITED, failover_reason
+
+    payload = json.dumps(
+        {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "api_error_status": None,
+            "result": "You've hit your limit · resets 2pm (Asia/Seoul)",
+        }
+    ).encode("utf-8")
+    with pytest.raises(ModelError) as exc_info:
+        claude_cli_module._result(payload, b"", 1)
+    exc = exc_info.value
+    assert exc.retryable is True
+    assert getattr(exc, "status_code", None) == 429
+    assert failover_reason(exc) == REASON_RATE_LIMITED
+

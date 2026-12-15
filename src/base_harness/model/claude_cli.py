@@ -82,6 +82,16 @@ _AUTH_MESSAGES = (
     "oauth token",
     "unauthorized",
 )
+_QUOTA_LIMIT_MESSAGES = (
+    "hit your limit",
+    "usage limit",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "out of extra usage",
+    "quota exceeded",
+    "limit reached",
+)
 _LOGIN_HINT = "sign in with `claude auth login` and retry"
 
 # Everything that keeps the CLI from acting on its own: no built-in tools, no MCP servers, no
@@ -861,6 +871,10 @@ def _result(stdout: bytes, stderr: bytes, returncode: int | None) -> dict[str, A
             raise ModelError(f"{label}: {detail}. The CLI is not signed in: {_LOGIN_HINT}.")
         if any(pattern in lowered for pattern in _CONTEXT_LIMIT_MESSAGES):
             raise ModelContextLimitError(f"{label}: {detail}")
+        if any(pattern in lowered for pattern in _QUOTA_LIMIT_MESSAGES):
+            quota_exc = ModelError(f"{label}: {detail}", retryable=True)
+            quota_exc.status_code = 429  # type: ignore[attr-defined]
+            raise quota_exc
         if status is not None and (status in _RETRYABLE_API_STATUSES or status >= 500):
             raise _RetryableCliError(f"{label}: {detail}")
         if "structured_output" in str(result.get("subtype")):

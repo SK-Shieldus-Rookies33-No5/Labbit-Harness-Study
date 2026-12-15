@@ -40,16 +40,16 @@
     "finalize_reserve_s": 180,
     "tool_s": 600
   },
-  "provider_file": "../providers/claude-cli-opus-5-5.json",
-  "planner_provider_file": "../providers/claude-cli-opus-5-5.json",
-  "worker_provider_file": "../providers/claude-cli-opus-5-5.json",
+  "provider_file": "../providers/claude-cli-opus-5-5-api-fallback.json",
+  "planner_provider_file": "../providers/claude-cli-opus-5-5-api-fallback.json",
+  "worker_provider_file": "../providers/claude-cli-opus-5-5-api-fallback.json",
   "worker_profile_provider_files": {
-    "sandbox_recon": "../providers/claude-cli-opus-5-5.json",
-    "group:machine_oracle": "../providers/claude-cli-opus-5-5.json",
-    "group:browser_verify": "../providers/claude-cli-opus-5-5.json",
-    "bola_idor": "../providers/claude-cli-opus-5-5.json"
+    "sandbox_recon": "../providers/claude-cli-opus-5-5-api-fallback.json",
+    "group:machine_oracle": "../providers/claude-cli-opus-5-5-api-fallback.json",
+    "group:browser_verify": "../providers/claude-cli-opus-5-5-api-fallback.json",
+    "bola_idor": "../providers/claude-cli-opus-5-5-api-fallback.json"
   },
-  "judge_provider_file": "../providers/claude-cli-opus-5-5.json",
+  "judge_provider_file": "../providers/claude-cli-opus-5-5-api-fallback.json",
   "output": {
     "dir": "../runs/experiments/bank-full-checklist-claude-cli-opus-5-5-hybrid"
   },

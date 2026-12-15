@@ -556,7 +556,15 @@ def test_shipped_provider_files_parse_unchanged() -> None:
     for path in files:
         document = json.loads(path.read_text(encoding="utf-8"))
         env = {document.get("api_key_env") or "UNUSED": "test-key"}
+        fallback_files = document.get("fallback_provider_files") or []
+        for fb in fallback_files:
+            fb_doc = json.loads((path.parent / fb).read_text(encoding="utf-8"))
+            if fb_doc.get("api_key_env"):
+                env[fb_doc["api_key_env"]] = "test-key"
         config = load_model_config(path, env)
+        if fallback_files:
+            assert len(config.fallbacks) == len(fallback_files)
+            continue
         assert config.fallbacks == ()
         assert config.failover_cooldown_s == FAILOVER_COOLDOWN_DEFAULT_S
         assert config == ModelConfig(**{
