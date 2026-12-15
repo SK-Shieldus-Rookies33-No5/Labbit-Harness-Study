@@ -68,6 +68,7 @@ cd ..
 | `OPENROUTER_API_KEY` | OpenRouter 경유 모델 | OpenRouter 프로바이더 사용 시 |
 | `WEB_SEARCH_PROVIDER` | 워커 웹 검색 백엔드 (`searxng`, `brave`, `tavily` 등) | 선택 사항 |
 | `SEARXNG_BASE_URL` / `BRAVE_API_KEY` / `TAVILY_API_KEY` | 선택된 웹 검색 백엔드 접속 정보 | 선택 사항 |
+| `HARNESS_CREDENTIAL_<ID>` / `_USER` / `_ORIGIN` | 인증 점검용 테스트 계정 비밀번호·아이디·허용 출처 | 로그인/BOLA 점검 시 필수 (자세한 규칙은 4.2절 ③ 참고) |
 
 > **팁**: Claude Code CLI(`providers/claude-cli-*.json`)를 사용하면 별도 API 키 없이 로컬 Claude Code 인증으로 실행할 수 있으며, 한도 소진 시 Anthropic API로 자동 전환하는 폴백 체인(`providers/claude-cli-opus-5-5-api-fallback.json`)도 기본 제공됩니다.
 
@@ -255,6 +256,33 @@ CLI(`run-plan`) 실행에는 두 종류의 JSON 파일이 필요합니다:
 }
 ```
 > `api_format`은 이 외에도 OpenAI/vLLM 호환 서버용 `"openai_chat"` 등을 지원합니다. `api_key_env`에는 실제 키 값이 아니라 **`.env`에 정의된 환경 변수 이름**만 적습니다.
+
+#### ③ 테스트 계정 아이디·비밀번호 등록 방법 (`.env` 환경 변수)
+
+보안상 **테스트 계정의 비밀번호는 실험 JSON 파일 안에 평문으로 작성하지 않습니다.**  
+`write_policy.accounts`에는 계정 식별자(`["test1", "test2"]`)만 적고, 실제 로그인 아이디·비밀번호·허용 출처는 `.env` (또는 셸 환경 변수)에 `HARNESS_CREDENTIAL_<대문자ID>` 규칙으로 등록합니다.
+
+```dotenv
+# 예: credential_id="test1", "test2" 계정 등록
+HARNESS_CREDENTIAL_TEST1="TestAccount1!Pass"
+HARNESS_CREDENTIAL_TEST1_USER="test1"
+HARNESS_CREDENTIAL_TEST1_ORIGIN="http://127.0.0.1:8080"
+
+HARNESS_CREDENTIAL_TEST2="TestAccount2!Pass"
+HARNESS_CREDENTIAL_TEST2_USER="test2"
+HARNESS_CREDENTIAL_TEST2_ORIGIN="http://127.0.0.1:8080"
+
+# (선택) 이체 PIN 등 추가 시크릿이 필요한 경우
+HARNESS_CREDENTIAL_TEST2_PIN="123456"
+```
+
+| 환경 변수 패턴 | 필수 여부 | 설명 |
+| :--- | :---: | :--- |
+| `HARNESS_CREDENTIAL_<ID>` | 필수 | 해당 계정의 비밀번호 (**최소 8자 이상**, 단순 영소문자·숫자 11자 이하 약한 비밀번호는 과마스킹 경고 발생) |
+| `HARNESS_CREDENTIAL_<ID>_USER` | 필수 (로그인용) | 로그인 폼/API에 입력할 사용자 아이디 |
+| `HARNESS_CREDENTIAL_<ID>_ORIGIN` | 권장 | 자격증명 사용을 허용할 출처 (`https://...` 또는 로컬 `http://127.0.0.1:...`). 미지정 시 모든 허용 호스트에서 사용 가능 |
+
+> **동작 방식**: 워커나 브라우저 도구가 `credential_id: "test1"`로 로그인을 요청하면 호스트가 환경 변수에서 `test1`의 아이디·비밀번호를 직접 주입하며, 비밀번호 값은 LLM 프롬프트·HTTP 기록·보고서에서 자동으로 마스킹됩니다.
 
 ### 4.3 CLI 실행 예시
 
