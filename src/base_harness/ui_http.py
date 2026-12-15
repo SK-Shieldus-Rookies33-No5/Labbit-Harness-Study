@@ -47,7 +47,7 @@ _RUN_REVISIONS_RE = re.compile(r"^/runs/([^/]+)/report/revisions$")
 _RUN_NODE_TRACE_RE = re.compile(r"^/runs/([^/]+)/node-trace$")
 _RUN_JUDGE_SUMMARY_RE = re.compile(r"^/runs/([^/]+)/judge-summary$")
 _RUN_PUBLISHED_RE = re.compile(
-    r"^/runs/([^/]+)/report/revisions/(0|[1-9][0-9]{0,3})/published/(json|markdown|html)$"
+    r"^/runs/([^/]+)/report/revisions/(0|[1-9][0-9]{0,3})/published/(json|markdown|html|docx)$"
 )
 _XSS_RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 _XSS_FIRE_ID = r"[a-f0-9]{32}"

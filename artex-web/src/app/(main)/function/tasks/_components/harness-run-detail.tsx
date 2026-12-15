@@ -536,6 +536,15 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                             HTML 다운로드
                           </a>
                         </Button>
+                        <Button asChild variant="outline" size="sm">
+                          <a
+                            href={`/api/harness/runs/${encodeURIComponent(runId)}/report/revisions/${publication.revision}/published/docx`}
+                            download={`${runId}.rev-${String(publication.revision).padStart(4, "0")}.docx`}
+                          >
+                            <DownloadIcon className="mr-1.5 size-3.5" />
+                            DOCX 다운로드
+                          </a>
+                        </Button>
                       </div>
                     </div>
                     <PublishedReportView report={publication.report} markdown={publication.markdown} runId={runId} />

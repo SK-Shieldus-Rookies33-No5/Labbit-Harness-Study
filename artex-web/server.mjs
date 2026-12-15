@@ -116,7 +116,7 @@ const HARNESS_GET_ROUTES = [
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions$`),
   NODE_TRACE_ROUTE,
   JUDGE_SUMMARY_ROUTE,
-  new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions/(?:0|[1-9][0-9]{0,3})/published/(?:json|markdown|html)$`),
+  new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions/(?:0|[1-9][0-9]{0,3})/published/(?:json|markdown|html|docx)$`),
 ];
 const HARNESS_START_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/start$`);
 const HARNESS_PROVIDER_KEY_ROUTE = new RegExp(`^/providers/${HARNESS_SAFE_ID}/key$`);

@@ -14,6 +14,7 @@ from base_harness.errors import RevisionReadError
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import _metadata as _approval_metadata
 from base_harness.report.approval_revision_read import read_verified_approval_revision
+from base_harness.report.docx_report import DOCX_MIME_TYPE, render_report_docx_from_payload
 from base_harness.report.html_report import render_report_html_from_payload
 from base_harness.report.publication_markdown import validate_v2_publication_markdown
 from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION
@@ -150,7 +151,7 @@ def get_published_report(
     if (
         type(revision) is not int
         or not 0 <= revision <= 9999
-        or fmt not in ("json", "markdown", "html")
+        or fmt not in ("json", "markdown", "html", "docx")
     ):
         raise UiJobApiError(
             HTTPStatus.BAD_REQUEST, "invalid_query_param", "invalid revision/format"
@@ -166,7 +167,7 @@ def get_published_report(
             if head is None or revision > head:
                 raise RevisionReadError(404, "revision_not_found")
             if ruleset == APPROVAL_WORKFLOW_VERSION:
-                if fmt == "html":
+                if fmt in ("html", "docx"):
                     raise RevisionReadError(400, "unsupported_approval_report_format")
                 _, document, _ = read_verified_approval_revision(db, run_id, revision)
                 row = db.execute(
@@ -215,7 +216,7 @@ def get_published_report(
                         correction=report["settlement"] if corrected else None,
                     )
                     content = md_blob
-                elif fmt == "html":
+                elif fmt in ("html", "docx"):
                     judge_doc: dict[str, Any] | None = None
                     judge_path = Path(rec["run_dir"]) / "judge" / "judge_assessment.json"
                     if judge_path.is_file():
@@ -225,9 +226,14 @@ def get_published_report(
                                 judge_doc = parsed_judge
                         except (OSError, ValueError):
                             judge_doc = None
-                    content = render_report_html_from_payload(
-                        report, judge_doc=judge_doc
-                    ).encode("utf-8")
+                    if fmt == "html":
+                        content = render_report_html_from_payload(
+                            report, judge_doc=judge_doc
+                        ).encode("utf-8")
+                    else:
+                        content = render_report_docx_from_payload(
+                            report, judge_doc=judge_doc
+                        )
                 else:
                     content = json_blob
     except RevisionReadError as exc:
@@ -243,7 +249,8 @@ def get_published_report(
         "json": "application/json; charset=utf-8",
         "markdown": "text/markdown; charset=utf-8",
         "html": "text/html; charset=utf-8",
+        "docx": DOCX_MIME_TYPE,
     }[fmt]
-    suffix = {"json": "json", "markdown": "md", "html": "html"}[fmt]
+    suffix = {"json": "json", "markdown": "md", "html": "html", "docx": "docx"}[fmt]
     filename = f"{run_id}.rev-{revision:04d}.{suffix}"
     return content, mime, filename
