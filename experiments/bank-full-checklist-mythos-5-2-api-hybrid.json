@@ -1,0 +1,161 @@
+{
+  "schema_version": "experiment-1",
+  "name": "bank-full-checklist-mythos-5-2-api-hybrid",
+  "llm_admission": "admit",
+  "ledger_projection": "stable_prefix",
+  "core_compat": true,
+  "planner_prompt_mode": "compact_schema",
+  "run_notes": true,
+  "target": {
+    "base_url": "https://bank.ctype.cloud/",
+    "allowed_hosts": [
+      "bank.ctype.cloud",
+      "127.0.0.1"
+    ]
+  },
+  "budgets": {
+    "max_rounds": 0,
+    "max_intents_per_round": 8,
+    "max_total_intents": 100000,
+    "max_total_steps": 20000,
+    "max_total_tool_calls": 25000,
+    "min_intent_steps": 4,
+    "min_intent_tool_calls": 6,
+    "max_concurrency": 4,
+    "max_no_progress_rounds": 10,
+    "max_planner_steps_per_round": 6,
+    "max_planner_tool_calls_per_round": 4,
+    "max_consecutive_planner_errors": 3,
+    "context_mode": "intent_lineage"
+  },
+  "loop": {
+    "max_steps": 80,
+    "max_tool_calls": 120,
+    "repeat_call_limit": 8
+  },
+  "timeouts": {
+    "run_s": 86400,
+    "planner_round_s": 600,
+    "request_s": 600,
+    "finalize_reserve_s": 180,
+    "tool_s": 600
+  },
+  "provider_file": "../providers/anthropic-claude-mythos-5-2-5m.json",
+  "planner_provider_file": "../providers/anthropic-claude-mythos-5-2-5m.json",
+  "worker_provider_file": "../providers/anthropic-claude-mythos-5-2-5m.json",
+  "worker_profile_provider_files": {
+    "sandbox_recon": "../providers/anthropic-claude-mythos-5-2-5m.json",
+    "group:machine_oracle": "../providers/anthropic-claude-mythos-5-2-5m.json",
+    "group:browser_verify": "../providers/anthropic-claude-mythos-5-2-5m.json",
+    "bola_idor": "../providers/anthropic-claude-mythos-5-2-5m.json"
+  },
+  "judge_provider_file": "../providers/anthropic-claude-mythos-5-2-5m.json",
+  "output": {
+    "dir": "../runs/experiments/bank-full-checklist-mythos-5-2-api-hybrid"
+  },
+  "worker_profiles": [
+    "sandbox_recon",
+    "group:machine_oracle",
+    "group:browser_verify",
+    "bola_idor"
+  ],
+  "write_policy": {
+    "mode": "test_account",
+    "lab_confirmed": true,
+    "accounts": [
+      "test1",
+      "test2"
+    ],
+    "allow": [
+      {
+        "path": "/api/inquiries/**",
+        "methods": [
+          "POST"
+        ],
+        "max_calls": 20
+      },
+      {
+        "path": "/api/document-center/consultations/**",
+        "methods": [
+          "POST"
+        ],
+        "max_calls": 10
+      }
+    ],
+    "allow_value_transfer": [],
+    "deny": [
+      "/api/admin/**",
+      "/api/transfers/**"
+    ],
+    "max_writes_total": 40,
+    "max_writes_per_path": 10,
+    "max_body_bytes": 8192
+  },
+  "planner_guidance": [
+    "bola",
+    "sqli",
+    "file_download"
+  ],
+  "file_download": {
+    "target_path": "/etc/passwd",
+    "expected_markers": [
+      "root:x:0:0:",
+      "daemon:x:"
+    ]
+  },
+  "xss_browser": {
+    "enabled": true,
+    "repeat_safe_get_confirmed": true,
+    "local_signer_status": true,
+    "scope_mode": "origin",
+    "external_static_origins": [
+      "https://fonts.googleapis.com",
+      "https://fonts.gstatic.com"
+    ],
+    "target_urls": [
+      "https://bank.ctype.cloud/"
+    ]
+  },
+  "private_tools": {
+    "pentest_oracle": {
+      "python": "/home/ctype/.local/share/pipx/venvs/ptai/bin/python",
+      "ptai_version": "1.6.2",
+      "approval_url": "https://bank.ctype.cloud/*",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "bundles": [
+        "sqli",
+        "xss",
+        "redirect",
+        "injection"
+      ],
+      "intensity": "normal",
+      "max_requests": 40,
+      "timeout_s": 120,
+      "max_calls": 2000
+    },
+    "sqlmap_sqli_scan": {
+      "executable": "/home/ctype/workspace/LLM-Scanner/base-harness/.local-tools/sqlmap/sqlmap.py",
+      "approval_url": "https://bank.ctype.cloud/*",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "max_requests": 600,
+      "timeout_s": 540,
+      "max_calls": 500
+    }
+  },
+  "objective": "Goal: exhaustive, authenticated, host-verified security assessment of {base_url} using `code_sandbox` + `web_search` (`sandbox_recon`) as primary exploration/analysis and specialist verifiers (`sqli_proof`, `pentest_oracle`, `file_download_proof`, `xss_proof`, `bola_idor`) for deterministic FAIL/PASS confirmation.\n\nPrinciples:\n- Use `code_sandbox(allow_network=true)` + `web_search` in `sandbox_recon` for JS bundle parsing (all client/API routes, custom HTTP request headers, DOM sinks, client-side crypto/configs), passive checks (security headers, CORS, error/info disclosure, cookies), and custom in-scope GET/POST probes. Python `cryptography` and Node.js `crypto.subtle` are available in `code_sandbox`.\n- Capture root HTML and JS bundle(s) once in round 1 and persist the inventory via run notes; later workers reuse run notes or `run_api_inventory` instead of re-fetching bundles.\n- Cover all discovered public and authenticated route groups across every vulnerability family: auth/session/JWT, access control (BOLA/IDOR, privilege escalation), injection (SQLi, SSTI, parameter/header injection), client-side (reflected/stored/DOM XSS, open redirect), file download/path traversal, business logic/E2E crypto, and sensitive data/error/header/CORS exposure.\n- Hand off promising candidates promptly to specialist verifiers for deterministic confirmation.\n\nMethod:\n1. Surface Map (`sandbox_recon`): map {base_url} HTML, headers, CORS, JS bundle(s), and public APIs via `code_sandbox(allow_network=true)`.\n2. Auth (`sandbox_recon`): authenticate test1/test2/test3 (`credential_id`: test1/test2/test3; test2 PIN: `test2_pin`) via `button:text-is(\"로그인하고 시작하기\")` -> `button:text-is(\"로그인\")` -> `button:text-is(\"아이디·비밀번호\")` -> `#login-user-id` / `#login-password` (`POST /api/auth/login/password`, sessionStorage `labbit.tokens` / `accessToken`). Publish via `/api/users/me` and reuse via `auth_context_handoff`.\n3. BOLA (`bola_idor`): for each object-ID route, run 4 requests (A->A, B->B, B->A, unauth->A) and call `bola_verify_case`.\n4. Specialist Verification:\n   - `sqli_proof` / `sqlmap_sqli_scan` on query, path, header, and POST parameters.\n   - `pentest_oracle` (`sqli`, `xss`, `redirect`, `injection`) on GET/POST baselines.\n   - `file_download_proof` on download endpoints.\n   - `xss_proof`: `xss_browser_probe` and `xss_verify_stored_flow` when reflection or stored output is observed.\n   - Authenticated E2E (`sandbox_recon`): `browser_e2e_discover`, `browser_e2e_flow`, `e2e_crypto_field_probe`.\n5. Evidence discipline: always set exact observed absolute URLs under {base_url} in `report_finding.target`, cite exact HTTP `call_id`s (`<sandbox_call_id>.http.0001` from `recorded_transactions` or tool `call_id`) with JSON pointers (`/response/status`, `/response/headers/<n>/value`, `/response/body/text`) and verbatim quotes.\n\nTermination:\n- Do NOT complete while actionable unvisited routes or unverified candidates remain. Do NOT invent low-value HTTP protocol trivia (ETag, Range, Accept-Encoding, trailing-slash or case-variant sweeps).\n- Scope: {base_url} same-origin only; never signup, change passwords, perform destructive transfers/deletes, or run DoS/sleep payloads. Never put target hostnames or secrets in `web_search` queries.",
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
+  },
+  "checklist_pdf": "../docs/Labbit점검기준표.pdf"
+}
