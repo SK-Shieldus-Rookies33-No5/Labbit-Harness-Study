@@ -410,6 +410,41 @@ def test_non_function_tool_rejected() -> None:
         client_for(Recorder()).complete([Message("user", "x")], [{"type": "web_search"}])
 
 
+def test_top_level_combinators_stripped_from_anthropic_tool_input_schema() -> None:
+    tool_with_combinators = {
+        "type": "function",
+        "function": {
+            "name": "e2e_encrypt_field_adapter",
+            "description": "Encrypt one field",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scheme": {"type": "string"},
+                    "nested": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+                "required": ["scheme"],
+                "oneOf": [
+                    {"required": ["value"], "properties": {"value": {"type": "string"}}},
+                    {"required": ["value_env"], "properties": {"value_env": {"type": "string"}}},
+                ],
+                "allOf": [{"if": {"properties": {"scheme": {"const": "a"}}}}],
+                "anyOf": [{"required": ["scheme"]}],
+                "additionalProperties": False,
+            },
+        },
+    }
+    rec = Recorder(ok())
+    client_for(rec).complete([Message("user", "x")], [tool_with_combinators])
+    sent_schema = rec.bodies()[0]["tools"][0]["input_schema"]
+    assert "oneOf" not in sent_schema
+    assert "allOf" not in sent_schema
+    assert "anyOf" not in sent_schema
+    assert set(sent_schema["properties"]) == {"scheme", "nested", "value", "value_env"}
+    assert "anyOf" in sent_schema["properties"]["nested"]
+    # Original caller schema is not mutated.
+    assert "oneOf" in tool_with_combinators["function"]["parameters"]
+
+
 def test_response_format_only_when_tool_free_or_none() -> None:
     fmt = {"type": "json_schema", "json_schema": {"name": "d", "schema": {"type": "object"}}}
     rec = Recorder(ok(), ok(), ok())

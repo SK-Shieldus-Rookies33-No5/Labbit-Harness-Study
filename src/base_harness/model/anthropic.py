@@ -1094,6 +1094,39 @@ def _tool_input(call: ToolCall) -> dict[str, Any]:
     return {}
 
 
+_TOP_LEVEL_FORBIDDEN_SCHEMA_KEYS = ("oneOf", "allOf", "anyOf")
+
+
+def _sanitize_anthropic_input_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a tool `input_schema` for Anthropic Messages API constraints.
+
+    Anthropic rejects `oneOf`, `allOf`, and `anyOf` at the top level of `input_schema`
+    (HTTP 400 invalid_request_error). Strip those top-level combinators while merging
+    any branch-only properties so all parameters remain discoverable; host-side
+    `ToolExecutor` still validates the full original JSON Schema before execution.
+    """
+    cleaned = copy.deepcopy(schema)
+    if not any(key in cleaned for key in _TOP_LEVEL_FORBIDDEN_SCHEMA_KEYS):
+        return cleaned
+    props = cleaned.get("properties")
+    merged_props: dict[str, Any] = dict(props) if isinstance(props, dict) else {}
+    for key in _TOP_LEVEL_FORBIDDEN_SCHEMA_KEYS:
+        branches = cleaned.pop(key, None)
+        if not isinstance(branches, list):
+            continue
+        for branch in branches:
+            if not isinstance(branch, dict):
+                continue
+            branch_props = branch.get("properties")
+            if isinstance(branch_props, dict):
+                for prop_name, prop_schema in branch_props.items():
+                    if prop_name not in merged_props:
+                        merged_props[prop_name] = copy.deepcopy(prop_schema)
+    cleaned.setdefault("type", "object")
+    cleaned["properties"] = merged_props
+    return cleaned
+
+
 def _wire_tool(tool: dict[str, Any]) -> dict[str, Any]:
     function = tool.get("function")
     if tool.get("type") != "function" or not isinstance(function, dict):
@@ -1104,7 +1137,7 @@ def _wire_tool(tool: dict[str, Any]) -> dict[str, Any]:
     schema = function.get("parameters")
     wire: dict[str, Any] = {
         "name": name,
-        "input_schema": copy.deepcopy(schema)
+        "input_schema": _sanitize_anthropic_input_schema(schema)
         if isinstance(schema, dict)
         else {"type": "object", "properties": {}},
     }
