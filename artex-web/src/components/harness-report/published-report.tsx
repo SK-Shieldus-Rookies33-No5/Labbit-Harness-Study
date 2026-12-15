@@ -43,24 +43,44 @@ function Empty({ children }: { children: React.ReactNode }) {
   );
 }
 
-function VerdictTotals({ rows, aiTotal }: { rows: TargetSummaryRow[]; aiTotal: number }) {
+function VerdictTotals({
+  rows,
+  aiTotal,
+  aiFailCount,
+  judgeFailCount,
+}: {
+  rows: TargetSummaryRow[];
+  aiTotal: number;
+  aiFailCount: number;
+  judgeFailCount: number;
+}) {
   const counts = verdictCounts(rows);
+  const candidateCombined = counts.AI_CANDIDATE + aiFailCount + judgeFailCount;
   return (
     <ul className="grid grid-cols-2 gap-2 sm:grid-cols-5" aria-label="판정별 개수">
-      {SUMMARY_ORDER.map((cls) => (
-        <li key={cls} className="rounded-md border p-2.5">
-          <VerdictBadge
-            cls={cls}
-            verdict={cls === "AI_CANDIDATE" ? "REVIEW" : cls}
-            className="h-auto max-w-full flex-wrap whitespace-normal"
-          />
-          <p className="mt-1 font-semibold text-2xl tabular-nums">{counts[cls]}</p>
-          <p className="text-muted-foreground text-xs">{VERDICT_LABELS[cls]}</p>
-          {cls === "AI_CANDIDATE" && aiTotal > counts.AI_CANDIDATE && (
-            <p className="text-amber-700 text-xs dark:text-amber-300">AI 판정 전체 {aiTotal}건 (아래 참조)</p>
-          )}
-        </li>
-      ))}
+      {SUMMARY_ORDER.map((cls) => {
+        const isCandidate = cls === "AI_CANDIDATE";
+        const value = isCandidate ? candidateCombined : counts[cls];
+        return (
+          <li key={cls} className="rounded-md border p-2.5">
+            <VerdictBadge
+              cls={cls}
+              verdict={isCandidate ? "LLM/Judge" : cls}
+              className="h-auto max-w-full flex-wrap whitespace-normal"
+            />
+            <p className="mt-1 font-semibold text-2xl tabular-nums">{value}</p>
+            <p className="text-muted-foreground text-xs">
+              {isCandidate ? "LLM · Judge FAIL / AI 추정" : VERDICT_LABELS[cls]}
+            </p>
+            {isCandidate && (aiFailCount > 0 || judgeFailCount > 0 || aiTotal > 0) && (
+              <p className="text-amber-700 text-xs dark:text-amber-300">
+                LLM FAIL {aiFailCount} · Judge FAIL {judgeFailCount}
+                {counts.AI_CANDIDATE > 0 ? ` · 미승인 ${counts.AI_CANDIDATE}` : ""}
+              </p>
+            )}
+          </li>
+        );
+      })}
       {counts.OTHER > 0 && (
         <li className="rounded-md border p-2.5">
           <VerdictBadge cls="OTHER" verdict="PASS/FAIL" />
@@ -114,14 +134,7 @@ function AiAssessmentSummary({ report }: { report: unknown }) {
   );
 }
 
-function Layer3JudgeSummary({ runId, markdown }: { runId?: string; markdown: string }) {
-  const fromMarkdown = React.useMemo(() => layer3JudgeFromMarkdown(markdown), [markdown]);
-  const [summary, setSummary] = React.useState<Layer3JudgeView | null>(null);
-  React.useEffect(() => {
-    if (runId) return watchLayer3Judge(runId, setSummary);
-  }, [runId]);
-
-  const view = summary ?? fromMarkdown;
+function Layer3JudgeSummary({ view }: { view: Layer3JudgeView | null }) {
   if (view === null) return null;
   return (
     <section
@@ -292,15 +305,72 @@ function ReadWarning({
   );
 }
 
+type SummaryFilter = "ALL" | "FAIL" | "LLM_FAIL" | "REVIEW" | "PASS";
+
+function isLlmFailRow(row: TargetSummaryRow): boolean {
+  return row.cls === "OTHER" && row.verdict === "FAIL";
+}
+
+function summarySortRank(row: TargetSummaryRow): number {
+  if (row.cls === "FAIL") return 0;
+  if (isLlmFailRow(row) || row.cls === "AI_CANDIDATE") return 1;
+  if (row.cls === "REVIEW") return 2;
+  if (row.cls === "OTHER" && row.verdict === "PASS") return 3;
+  if (row.cls === "PASS") return 4;
+  return 2;
+}
+
 function TargetSummary({ results, markdown, runId }: { results: Results; markdown: string; runId?: string }) {
   const { report, findingFailures, contractFailures, detailUnavailable, contractUnavailable } = results;
   const rows = React.useMemo(() => targetSummaryRows(report), [report]);
+  const sortedRows = React.useMemo(
+    () =>
+      rows
+        .map((row, index) => ({ row, index }))
+        .sort((a, b) => summarySortRank(a.row) - summarySortRank(b.row) || a.index - b.index)
+        .map((item) => item.row),
+    [rows],
+  );
+  const [filter, setFilter] = React.useState<SummaryFilter>("ALL");
   const failures = findingFailures + contractFailures;
   const unavailable = rows.length === 0 && (failures > 0 || detailUnavailable || contractUnavailable);
   const tiers = assuranceTally(report);
   const showTier = showsTierColumn(report, rows);
   const overview = reportOverview(report);
-  const aiTotal = React.useMemo(() => aiAssessmentTally(report).total, [report]);
+  const aiTally = React.useMemo(() => aiAssessmentTally(report), [report]);
+  const fromMarkdownJudge = React.useMemo(() => layer3JudgeFromMarkdown(markdown), [markdown]);
+  const [liveJudge, setLiveJudge] = React.useState<Layer3JudgeView | null>(null);
+  React.useEffect(() => {
+    setLiveJudge(null);
+    if (runId) return watchLayer3Judge(runId, setLiveJudge);
+  }, [runId]);
+  const judgeView = liveJudge ?? fromMarkdownJudge;
+  const judgeFailCount = judgeView?.status === "available" ? judgeView.verdicts.FAIL : 0;
+
+  const filterCounts = React.useMemo(() => {
+    let verifiedFail = 0;
+    let llmFail = 0;
+    let review = 0;
+    let pass = 0;
+    for (const row of sortedRows) {
+      if (row.cls === "FAIL") verifiedFail += 1;
+      else if (isLlmFailRow(row)) llmFail += 1;
+      else if (row.cls === "PASS" || (row.cls === "OTHER" && row.verdict === "PASS")) pass += 1;
+      else review += 1;
+    }
+    return { ALL: sortedRows.length, FAIL: verifiedFail, LLM_FAIL: llmFail, REVIEW: review, PASS: pass };
+  }, [sortedRows]);
+
+  const visibleRows = React.useMemo(() => {
+    if (filter === "ALL") return sortedRows;
+    return sortedRows.filter((row) => {
+      if (filter === "FAIL") return row.cls === "FAIL";
+      if (filter === "LLM_FAIL") return isLlmFailRow(row) || row.cls === "AI_CANDIDATE";
+      if (filter === "PASS") return row.cls === "PASS" || (row.cls === "OTHER" && row.verdict === "PASS");
+      return row.cls === "REVIEW";
+    });
+  }, [filter, sortedRows]);
+
   return (
     <div className="grid gap-4">
       <ReadWarning
@@ -310,21 +380,51 @@ function TargetSummary({ results, markdown, runId }: { results: Results; markdow
         omitted={detailUnavailable}
         contractError={contractUnavailable}
       />
-      {!unavailable && <VerdictTotals rows={rows} aiTotal={aiTotal} />}
+      {!unavailable && (
+        <VerdictTotals rows={rows} aiTotal={aiTally.total} aiFailCount={aiTally.FAIL} judgeFailCount={judgeFailCount} />
+      )}
       {!unavailable && !detailUnavailable && (findingFailures === 0 || results.findings.length > 0) && (
         <AiAssessmentSummary report={report} />
       )}
-      <Layer3JudgeSummary key={runId} runId={runId} markdown={markdown} />
+      <Layer3JudgeSummary view={judgeView} />
       <section aria-labelledby="target-summary-heading" className="grid gap-2">
-        <h3 id="target-summary-heading" className="font-medium text-sm">
-          점검 대상별 결과 요약
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 id="target-summary-heading" className="font-medium text-sm">
+            점검 대상별 결과 요약
+          </h3>
+          {!unavailable && sortedRows.length > 0 && (
+            <fieldset className="flex flex-wrap gap-1 border-0 p-0" aria-label="결과 요약 필터">
+              {(
+                [
+                  ["ALL", `전체 ${filterCounts.ALL}`],
+                  ["FAIL", `확정 FAIL ${filterCounts.FAIL}`],
+                  ["LLM_FAIL", `LLM FAIL ${filterCounts.LLM_FAIL}`],
+                  ["REVIEW", `REVIEW ${filterCounts.REVIEW}`],
+                  ["PASS", `PASS ${filterCounts.PASS}`],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setFilter(key)}
+                  aria-pressed={filter === key}
+                  className={
+                    filter === key
+                      ? "rounded-md border border-foreground/40 bg-foreground/10 px-2 py-0.5 font-medium text-xs"
+                      : "rounded-md border px-2 py-0.5 text-muted-foreground text-xs hover:bg-muted/60"
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+            </fieldset>
+          )}
+        </div>
         <p className="text-muted-foreground text-xs">
-          취약(FAIL) → AI 추정·미검증 → 미확인(REVIEW) → 양호(PASS) 순서입니다. 호스트 검증 등급
-          (specialist_verifier·host_contract)이 없는 PASS/FAIL은 발행된 판정 그대로 미확인과 함께 표시합니다.
+          확정 취약(FAIL) → LLM 평가 FAIL / AI 추정 → 미확인(REVIEW) → 양호(PASS) 순서입니다.
         </p>
-        {unavailable ? null : rows.length === 0 ? (
-          <Empty>기록된 점검 결과 없음.</Empty>
+        {unavailable ? null : visibleRows.length === 0 ? (
+          <Empty>해당 조건의 점검 결과 없음.</Empty>
         ) : (
           <div className="overflow-x-auto rounded-md border">
             <Table aria-label="점검 대상별 결과 요약">
@@ -338,7 +438,7 @@ function TargetSummary({ results, markdown, runId }: { results: Results; markdow
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {rows.map((row) => (
+                {visibleRows.map((row) => (
                   <TableRow key={row.key} data-verdict={row.cls}>
                     <TableCell className="max-w-64 whitespace-normal break-all font-mono text-xs">
                       {row.target}
