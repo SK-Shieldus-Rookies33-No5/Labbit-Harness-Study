@@ -484,3 +484,52 @@ def test_in_flight_ticket_rejects_revision_without_appending_history(change):
     bridge.begin_intent("child")
     result = bridge.record_summary(_make_summary("child"))
     assert result.inputs == (("parent", bridge.state("parent").current.id),)
+
+
+def test_focus_snapshot_last_and_projector_wiring():
+    from base_harness.core_compat_wiring import ledger_projector_for
+    from base_harness.lineage_pkg_bridge import build_planner_focus
+    from base_harness.planner.projection import StablePrefixProjector
+    from base_harness.types import ObjectiveSpec
+
+    payload = {
+        "run_id": "run-focus",
+        "intent_ledger": [
+            {
+                "id": f"r{i:02d}_task",
+                "round": i,
+                "subject": f"check {i}",
+                "end": "completed",
+                "clean": True,
+            }
+            for i in range(1, 25)
+        ],
+    }
+    focus_full = build_planner_focus(payload, max_bytes=16384, snapshot_last=True)
+    assert focus_full is not None
+    assert list(focus_full.keys())[-1] == "snapshot"
+    assert [row["key"] for row in focus_full["rows"]] == [f"r{i:02d}_task" for i in range(1, 25)]
+
+    # Tight byte budget trims oldest roots without raising FocusTooSmall and keeps snapshot last.
+    focus_tight = build_planner_focus(payload, max_bytes=1200, snapshot_last=True)
+    assert focus_tight is not None
+    assert list(focus_tight.keys())[-1] == "snapshot"
+    assert len(focus_tight["rows"]) < 24
+    assert focus_tight["rows"][-1]["key"] == "r24_task"
+    assert len(json.dumps(focus_tight, ensure_ascii=False).encode("utf-8")) <= 1200
+
+    # Projector attaches lineage_working_focus at tail with snapshot last when enabled.
+    proj = StablePrefixProjector(
+        threshold_bytes=10_000_000,
+        attach_lineage_overview=True,
+        attach_lineage_focus=True,
+    )
+    out = proj.project(payload, current_round=25)
+    assert list(out.keys())[-2:] == ["lineage_working_overview", "lineage_working_focus"]
+    assert list(out["lineage_working_focus"].keys())[-1] == "snapshot"
+
+    spec_on = ObjectiveSpec(
+        objective="g", ledger_projection="stable_prefix", core_compat=True,
+    )
+    assert getattr(ledger_projector_for(spec_on), "attach_lineage_focus", False) is True
+

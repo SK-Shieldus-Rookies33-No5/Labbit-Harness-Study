@@ -61,6 +61,7 @@ _ASSETS_PROTECT_RECENT = 48
 _FINDINGS_TARGET_SAMPLE = 8
 _ASSETS_BATCH_SAMPLE = 5
 _OVERVIEW_KEY = "lineage_working_overview"
+_FOCUS_KEY = "lineage_working_focus"
 _DEFAULT_OVERVIEW_MAX_BYTES = 8192
 
 _MARKER_NOTE = (
@@ -224,9 +225,12 @@ class StablePrefixProjector:
         fold_history_sections: bool = False,
         attach_lineage_overview: bool = False,
         overview_max_bytes: int = _DEFAULT_OVERVIEW_MAX_BYTES,
+        attach_lineage_focus: bool = False,
+        focus_max_bytes: int = _DEFAULT_OVERVIEW_MAX_BYTES,
     ) -> None:
         _require_bytes("threshold_bytes", threshold_bytes, optional=True, positive=True)
         _require_bytes("overview_max_bytes", overview_max_bytes, positive=True)
+        _require_bytes("focus_max_bytes", focus_max_bytes, positive=True)
         if type(protect_recent_rounds) is not int or protect_recent_rounds < 0:
             raise ValueError("protect_recent_rounds must be a non-negative integer")
         self.threshold_bytes = threshold_bytes
@@ -235,6 +239,8 @@ class StablePrefixProjector:
         self.fold_history_sections = bool(fold_history_sections)
         self.attach_lineage_overview = bool(attach_lineage_overview)
         self.overview_max_bytes = overview_max_bytes
+        self.attach_lineage_focus = bool(attach_lineage_focus)
+        self.focus_max_bytes = focus_max_bytes
         self._folded: dict[int, dict[str, Any]] = {}
         self._folded_findings: dict[int, dict[str, Any]] = {}
         self._folded_decisions: dict[int, dict[str, Any]] = {}
@@ -600,6 +606,42 @@ class StablePrefixProjector:
             return out
         return candidate
 
+    def _attach_focus(
+        self,
+        out: dict[str, Any],
+        *,
+        limit: int | None = None,
+        system_bytes: int = 0,
+    ) -> dict[str, Any]:
+        if not self.attach_lineage_focus or _FOCUS_KEY in out:
+            return out
+        from base_harness.lineage_pkg_bridge import build_planner_focus
+
+        max_bytes = self.focus_max_bytes
+        if limit is not None:
+            key_overhead = len(f', "{_FOCUS_KEY}": '.encode())
+            remaining = limit - (system_bytes + _size(out)) - key_overhead
+            if remaining < 128:
+                return out
+            max_bytes = min(max_bytes, remaining)
+        focus = build_planner_focus(out, max_bytes=max_bytes, snapshot_last=True)
+        if focus is None:
+            return out
+        candidate = {**out, _FOCUS_KEY: focus}
+        if limit is not None and system_bytes + _size(candidate) > limit:
+            return out
+        return candidate
+
+    def _attach_lineage_views(
+        self,
+        out: dict[str, Any],
+        *,
+        limit: int | None = None,
+        system_bytes: int = 0,
+    ) -> dict[str, Any]:
+        out = self._attach_overview(out, limit=limit, system_bytes=system_bytes)
+        return self._attach_focus(out, limit=limit, system_bytes=system_bytes)
+
     def project(
         self, payload: Mapping[str, Any], *, current_round: int,
         pinned_ids: Iterable[str] = (), minimal: bool = False,
@@ -653,7 +695,7 @@ class StablePrefixProjector:
         out = self._apply_history_sections(out, active)
         limit = threshold_bytes if threshold_bytes is not None else self.threshold_bytes
         if limit is None or system_bytes + _size(out) <= limit:
-            return self._attach_overview(out, limit=limit, system_bytes=system_bytes)
+            return self._attach_lineage_views(out, limit=limit, system_bytes=system_bytes)
         for rnd in sorted(by_round):
             if rnd in protected or rnd in self._folded:
                 continue
@@ -665,7 +707,7 @@ class StablePrefixProjector:
         self._fold_history_sections_once(payload, active)
         out = self._apply(payload, ledger, by_round, active)
         out = self._apply_history_sections(out, active)
-        return self._attach_overview(out, limit=limit, system_bytes=system_bytes)
+        return self._attach_lineage_views(out, limit=limit, system_bytes=system_bytes)
 
     def recall(
         self, projected_payload: Mapping[str, Any], full_payload: Mapping[str, Any],

@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from intent_lineage import (
+    Focus,
+    FocusTooSmall,
     Goal,
     Lineage,
     Overview,
@@ -23,6 +25,7 @@ from intent_lineage import (
     PageTooSmall,
     Receipt,
     Result,
+    Selection,
     StaleResult,
     State,
     Ticket,
@@ -37,13 +40,17 @@ from base_harness.types import ExplorationState, IntentExecutionSummary, IntentT
 __all__ = [
     "LINEAGE_ARCHIVE_FILENAME",
     "LINEAGE_RECEIPTS_FILENAME",
+    "Focus",
+    "FocusTooSmall",
     "LineageArchiveSink",
     "LineagePackageBridge",
     "Overview",
     "Page",
     "PageTooSmall",
     "Receipt",
+    "Selection",
     "StaleResult",
+    "build_planner_focus",
     "build_planner_overview",
     "load_receipts",
     "verify_lineage_archive",
@@ -240,6 +247,20 @@ class LineagePackageBridge:
         """Frozen, read-only working-memory overview of active intents."""
         return self._lineage.overview()
 
+    def focus(self, keys: Iterable[str]) -> Focus:
+        """Frozen, read-only focus view over the requested active intent keys."""
+        return self._lineage.focus(keys)
+
+    def render_focus(
+        self,
+        keys: Iterable[str],
+        *,
+        limit: int = DEFAULT_OVERVIEW_MAX_BYTES,
+        snapshot_last: bool = True,
+    ) -> str:
+        """Render a `Focus` view within `limit` bytes, keeping `snapshot` last by default."""
+        return self.focus(keys).render(limit=limit, snapshot_last=snapshot_last)
+
     def overview_pages(self, *, max_bytes: int = 8192) -> list[dict[str, Any]]:
         """Serialize the frozen overview into byte-bounded JSON pages."""
         view = self.overview()
@@ -285,14 +306,8 @@ class LineagePackageBridge:
         return read_overview(Path(db_path), receipt)
 
 
-def build_planner_overview(
-    payload: Mapping[str, Any], *, max_bytes: int = DEFAULT_OVERVIEW_MAX_BYTES,
-) -> dict[str, Any] | None:
-    """Build a byte-bounded `intent_lineage.Overview` JSON view from a verified decide payload.
-
-    Reads only the already-filtered `intent_ledger` rows so excluded or tombstoned records
-    never enter the overview. Returns None when no readable intent rows exist.
-    """
+def _lineage_from_ledger(payload: Mapping[str, Any]) -> tuple[Lineage, list[str]] | None:
+    """Build an ephemeral `Lineage` and ordered intent keys from a verified decide payload."""
     ledger = payload.get("intent_ledger")
     if not isinstance(ledger, list) or not ledger:
         return None
@@ -301,6 +316,7 @@ def build_planner_overview(
         scope = "planner"
     lineage = Lineage(scope)
     seen: set[str] = set()
+    ordered_keys: list[str] = []
     for item in ledger:
         if not isinstance(item, Mapping):
             continue
@@ -313,6 +329,7 @@ def build_planner_overview(
                     continue
                 key = iid.strip()
                 seen.add(key)
+                ordered_keys.append(key)
                 desc = _clean_text(str(sub.get("subject") or ""), key)
                 lineage.set_goal(key, desc)
                 ticket = lineage.begin(key)
@@ -333,6 +350,7 @@ def build_planner_overview(
             continue
         key = iid.strip()
         seen.add(key)
+        ordered_keys.append(key)
         desc = _clean_text(str(item.get("subject") or item.get("profile") or ""), key)
         lineage.set_goal(key, desc)
         ticket = lineage.begin(key)
@@ -345,8 +363,23 @@ def build_planner_overview(
             },
             evidence=(f"ledger:{key}",),
         )
-    if not seen:
+    if not ordered_keys:
         return None
+    return lineage, ordered_keys
+
+
+def build_planner_overview(
+    payload: Mapping[str, Any], *, max_bytes: int = DEFAULT_OVERVIEW_MAX_BYTES,
+) -> dict[str, Any] | None:
+    """Build a byte-bounded `intent_lineage.Overview` JSON view from a verified decide payload.
+
+    Reads only the already-filtered `intent_ledger` rows so excluded or tombstoned records
+    never enter the overview. Returns None when no readable intent rows exist.
+    """
+    built = _lineage_from_ledger(payload)
+    if built is None:
+        return None
+    lineage, _ordered_keys = built
     view = lineage.overview()
     # Reserve space for pretty-JSON separators and wrapper fields (`truncated`, `max_bytes`)
     # so the final serialized bytes inside the planner request never exceed `max_bytes`.
@@ -368,6 +401,63 @@ def build_planner_overview(
             return None
         budget = next_budget
     return None
+
+
+def build_planner_focus(
+    payload: Mapping[str, Any],
+    *,
+    max_bytes: int = DEFAULT_OVERVIEW_MAX_BYTES,
+    snapshot_last: bool = True,
+) -> dict[str, Any] | None:
+    """Build a byte-bounded `intent_lineage.Focus` JSON view from a verified decide payload.
+
+    Uses `Focus.render(..., snapshot_last=True)` (intent-lineage v0.8.1+) so the changing
+    top-level `snapshot` fingerprint is placed after `rows` for prefix-cache stability.
+    When all ledger keys do not fit in `max_bytes`, retains the largest recent suffix of
+    keys in chronological order that fits strictly within `max_bytes`.
+    """
+    if max_bytes < 64:
+        return None
+    built = _lineage_from_ledger(payload)
+    if built is None:
+        return None
+    lineage, ordered_keys = built
+
+    def _try_render(keys: list[str]) -> dict[str, Any] | None:
+        focus_view = lineage.focus(keys)
+        budget = max_bytes
+        while budget >= 64:
+            try:
+                rendered = focus_view.render(limit=budget, snapshot_last=snapshot_last)
+            except FocusTooSmall:
+                return None
+            decoded = json.loads(rendered)
+            encoded_size = len(json.dumps(decoded, ensure_ascii=False).encode("utf-8"))
+            if encoded_size <= max_bytes:
+                return decoded
+            overflow = encoded_size - max_bytes
+            next_budget = budget - max(overflow, 64)
+            if next_budget >= budget:
+                return None
+            budget = next_budget
+        return None
+
+    full = _try_render(ordered_keys)
+    if full is not None:
+        return full
+
+    # Binary-search the largest recent suffix of keys that fits within `max_bytes`.
+    lo, hi = 1, len(ordered_keys) - 1
+    best: dict[str, Any] | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = _try_render(ordered_keys[-mid:])
+        if candidate is not None:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 class LineageArchiveSink:
