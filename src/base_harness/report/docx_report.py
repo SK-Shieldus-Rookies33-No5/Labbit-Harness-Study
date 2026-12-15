@@ -227,11 +227,16 @@ def _table(col_widths: Sequence[int], rows_xml: Sequence[str]) -> str:
     )
 
 
-def _row(cells_xml: Sequence[str], *, is_header: bool = False) -> str:
-    trpr_parts = ["<w:cantSplit/>"]
+def _row(
+    cells_xml: Sequence[str], *, is_header: bool = False, allow_split: bool = False
+) -> str:
+    trpr_parts: list[str] = []
+    if not allow_split:
+        trpr_parts.append("<w:cantSplit/>")
     if is_header:
         trpr_parts.append("<w:tblHeader/>")
-    return f"<w:tr><w:trPr>{''.join(trpr_parts)}</w:trPr>{''.join(cells_xml)}</w:tr>"
+    trpr = f"<w:trPr>{''.join(trpr_parts)}</w:trPr>" if trpr_parts else ""
+    return f"<w:tr>{trpr}{''.join(cells_xml)}</w:tr>"
 
 
 def _verdict_label(category: str, verdict: str, tier: str) -> str:
@@ -596,7 +601,8 @@ def render_report_docx_from_payload(
             [
                 _cell("점검 목표", width_dxa=meta_w[0], header=True),
                 _cell(objective_text or "기록 없음", width_dxa=meta_w[1] + meta_w[2] + meta_w[3], colspan=3),
-            ]
+            ],
+            allow_split=True,
         ),
     ]
     if final_synthesis:
@@ -605,7 +611,8 @@ def render_report_docx_from_payload(
                 [
                     _cell("최종 요약", width_dxa=meta_w[0], header=True),
                     _cell(final_synthesis, width_dxa=meta_w[1] + meta_w[2] + meta_w[3], colspan=3),
-                ]
+                ],
+                allow_split=True,
             )
         )
     body_blocks.append(_table(meta_w, meta_rows))
@@ -689,7 +696,8 @@ def render_report_docx_from_payload(
                     [
                         _cell("판정 근거", width_dxa=vd_w[0], header=True),
                         _cell(v["rationale"] or "기록 없음", width_dxa=vd_w[1] + vd_w[2] + vd_w[3], colspan=3),
-                    ]
+                    ],
+                    allow_split=True,
                 ),
             ]
             if v["remediation"]:
@@ -698,7 +706,8 @@ def render_report_docx_from_payload(
                         [
                             _cell("개선 권고", width_dxa=vd_w[0], header=True),
                             _cell(v["remediation"], width_dxa=vd_w[1] + vd_w[2] + vd_w[3], colspan=3),
-                        ]
+                        ],
+                        allow_split=True,
                     )
                 )
             if v["missing"]:
@@ -707,7 +716,8 @@ def render_report_docx_from_payload(
                         [
                             _cell("누락 증거", width_dxa=vd_w[0], header=True),
                             _cell("\n".join(f"- {m}" for m in v["missing"]), width_dxa=vd_w[1] + vd_w[2] + vd_w[3], colspan=3),
-                        ]
+                        ],
+                        allow_split=True,
                     )
                 )
             body_blocks.append(_table(vd_w, rows))
@@ -841,7 +851,8 @@ def render_report_docx_from_payload(
                             [
                                 _cell("요청 원문", width_dxa=ev_w[0], header=True),
                                 _cell(req_val, width_dxa=ev_w[1] + ev_w[2] + ev_w[3], colspan=3, mono=True, size_half_pt=14, shade="FAFAFA"),
-                            ]
+                            ],
+                            allow_split=True,
                         )
                     )
                 if resp_h or resp_b:
@@ -853,7 +864,8 @@ def render_report_docx_from_payload(
                             [
                                 _cell("응답 원문", width_dxa=ev_w[0], header=True),
                                 _cell(resp_val, width_dxa=ev_w[1] + ev_w[2] + ev_w[3], colspan=3, mono=True, size_half_pt=14, shade="FAFAFA"),
-                            ]
+                            ],
+                            allow_split=True,
                         )
                     )
                 body_blocks.append(_table(ev_w, rows))

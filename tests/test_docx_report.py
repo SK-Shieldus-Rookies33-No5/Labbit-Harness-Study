@@ -138,6 +138,15 @@ def test_docx_valid_ooxml_xml_and_masking() -> None:
     assert "J-001" in doc_xml
     assert "5,800" in doc_xml
     assert "secret-docx-token-9876543210" not in doc_xml
+    # Long rows such as 점검 목표 must allow page splitting (no <w:cantSplit/> on that row).
+    root = ET.fromstring(doc_xml)
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    obj_rows = [
+        tr for tr in root.findall(".//w:tr", ns)
+        if "점검 목표" in "".join(tr.itertext())
+    ]
+    assert len(obj_rows) == 1
+    assert obj_rows[0].find("w:trPr/w:cantSplit", ns) is None
 
 
 def test_export_run_dir_docx_and_cli(tmp_path: Path) -> None:
