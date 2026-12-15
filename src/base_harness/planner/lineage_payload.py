@@ -49,9 +49,9 @@ from base_harness.intent_context import (
 )
 from base_harness.retry_requests import RetryLedger, retry_projection, sweep_marker
 from base_harness.types import (
+    COMPACTION_CONTEXT_MODES,
     CONTEXT_MODE_INTENT_LINEAGE,
     CONTEXT_MODE_LEGACY,
-    CONTEXT_MODE_PI_COMPACTION,
     CONTEXT_MODES,
 )
 
@@ -110,7 +110,7 @@ def _check_mode(context_mode: object) -> str:
     legacy decision schema and prompts, so it resolves to legacy here."""
     if type(context_mode) is not str or context_mode not in CONTEXT_MODES:
         raise ValueError("context_mode must be one of " + ", ".join(CONTEXT_MODES))
-    if context_mode == CONTEXT_MODE_PI_COMPACTION:
+    if context_mode in COMPACTION_CONTEXT_MODES:
         return CONTEXT_MODE_LEGACY
     return context_mode
 

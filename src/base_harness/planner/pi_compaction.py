@@ -53,8 +53,13 @@ from base_harness.errors import ModelError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import ModelClient, complete_phase, decision_outcome
 from base_harness.types import (
+    CONTEXT_MODE_NORMA_COMPACTION,
+    CONTEXT_MODE_PI_COMPACTION,
+    CONTEXT_MODE_STRIX_COMPACTION,
+    NORMA_COMPACTION_KEEP_RECENT_MESSAGES_DEFAULT,
     PI_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT,
     PI_COMPACTION_RESERVE_TOKENS_DEFAULT,
+    STRIX_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT,
     FinishReason,
     Message,
     ModelResponse,
@@ -185,12 +190,13 @@ class PiCompactionError(Exception):
 # ----------------------------------------------------------------------------- settings
 @dataclass(frozen=True, slots=True)
 class PiCompactionSettings:
-    """Pi's `CompactionSettings` plus the context window it is checked against."""
+    """Compaction settings for Pi, NORMA (message-count), and Strix (8K-token) modes."""
 
     enabled: bool = True
     reserve_tokens: int = PI_COMPACTION_RESERVE_TOKENS_DEFAULT
     keep_recent_tokens: int = PI_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT
     context_window: int | None = None
+    keep_recent_messages: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -203,15 +209,43 @@ class PiCompactionSettings:
             type(self.context_window) is not int or self.context_window < 1
         ):
             raise ValueError("context_window must be a positive integer or None")
+        if self.keep_recent_messages is not None and (
+            type(self.keep_recent_messages) is not int or self.keep_recent_messages < 1
+        ):
+            raise ValueError("keep_recent_messages must be a positive integer or None")
 
     @classmethod
-    def from_config(cls, config: PiCompactionConfig | None) -> PiCompactionSettings:
+    def from_config(
+        cls,
+        config: PiCompactionConfig | None,
+        *,
+        context_mode: str = CONTEXT_MODE_PI_COMPACTION,
+    ) -> PiCompactionSettings:
+        default_keep_tokens = (
+            STRIX_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT
+            if context_mode == CONTEXT_MODE_STRIX_COMPACTION
+            else PI_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT
+        )
+        default_keep_messages = (
+            NORMA_COMPACTION_KEEP_RECENT_MESSAGES_DEFAULT
+            if context_mode == CONTEXT_MODE_NORMA_COMPACTION
+            else None
+        )
         if config is None:
-            return cls()
+            return cls(
+                keep_recent_tokens=default_keep_tokens,
+                keep_recent_messages=default_keep_messages,
+            )
         return cls(
             reserve_tokens=config.reserve_tokens,
-            keep_recent_tokens=config.keep_recent_tokens,
+            keep_recent_tokens=(
+                default_keep_tokens
+                if context_mode == CONTEXT_MODE_STRIX_COMPACTION
+                and config.keep_recent_tokens == PI_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT
+                else config.keep_recent_tokens
+            ),
             context_window=config.context_window,
+            keep_recent_messages=default_keep_messages,
         )
 
 
@@ -392,6 +426,26 @@ def find_cut_point(
         if accumulated >= keep_recent_tokens:
             cut_index = next((c for c in cut_points if c >= i), cut_points[-1])
             break
+    starts_turn = _is_turn_start(messages[cut_index])
+    turn_start = -1 if starts_turn else find_turn_start_index(messages, cut_index, start_index)
+    return CutPointResult(cut_index, turn_start, not starts_turn and turn_start != -1)
+
+
+def find_cut_point_by_messages(
+    messages: Sequence[PiMessage], start_index: int, end_index: int, keep_recent_messages: int
+) -> CutPointResult:
+    """NORMA v0.4.3 message-count compaction boundary over `messages[start_index:end_index]`.
+
+    Keeps the most recent `keep_recent_messages` (default 8) messages and snaps to the
+    closest valid cut point at or after that boundary so tool results are never orphaned.
+    """
+    cut_points = [i for i in range(start_index, end_index) if _is_cut_point(messages[i])]
+    if not cut_points:
+        return CutPointResult(start_index, -1, False)
+    target = max(start_index, end_index - keep_recent_messages)
+    if target <= start_index:
+        return CutPointResult(start_index, -1, False)
+    cut_index = next((c for c in cut_points if c >= target), cut_points[-1])
     starts_turn = _is_turn_start(messages[cut_index])
     turn_start = -1 if starts_turn else find_turn_start_index(messages, cut_index, start_index)
     return CutPointResult(cut_index, turn_start, not starts_turn and turn_start != -1)
@@ -592,7 +646,12 @@ def prepare_compaction(
     """
     if messages and isinstance(messages[-1], CompactionSummaryMessage):
         return None
-    cut = find_cut_point(messages, 0, len(messages), settings.keep_recent_tokens)
+    if settings.keep_recent_messages is not None:
+        cut = find_cut_point_by_messages(
+            messages, 0, len(messages), settings.keep_recent_messages
+        )
+    else:
+        cut = find_cut_point(messages, 0, len(messages), settings.keep_recent_tokens)
     history_end = cut.turn_start_index if cut.is_split_turn else cut.first_kept_index
 
     def context(items: Sequence[PiMessage]) -> tuple[PiMessage, ...]:

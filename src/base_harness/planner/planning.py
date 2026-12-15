@@ -62,7 +62,7 @@ from base_harness.protocols import (
 )
 from base_harness.scan_selection import decode_scan_profiles, is_category_scan_tool
 from base_harness.types import (
-    CONTEXT_MODE_PI_COMPACTION,
+    COMPACTION_CONTEXT_MODES,
     LEDGER_PROJECTION_DEFAULT,
     EventType,
     ExplorationState,
@@ -1127,7 +1127,7 @@ class Planner:
         input_budget = input_token_budget(getattr(self._model, "model_config", None))
         # Iter53: a pi_compaction round sends the whole payload only as its first message and
         # bounds the conversation by Pi compaction, so the payload is built uncompacted.
-        pi_mode = normalized_spec.constraints.context_mode == CONTEXT_MODE_PI_COMPACTION
+        pi_mode = normalized_spec.constraints.context_mode in COMPACTION_CONTEXT_MODES
         payload_budget = None if pi_mode else input_budget
         ledger_projector = self._spec_ledger_projector(
             normalized_spec, normalized_state.run_id,
@@ -2372,7 +2372,9 @@ class Planner:
                 initial_content=messages[1].content,
                 withholding=pi_withholding(state),
                 model=self._model,
-                settings=PiCompactionSettings.from_config(spec.pi_compaction),
+                settings=PiCompactionSettings.from_config(
+                    spec.pi_compaction, context_mode=spec.constraints.context_mode
+                ),
                 extra_messages=briefs,
                 on_event=on_event,
                 on_usage=record_usage,

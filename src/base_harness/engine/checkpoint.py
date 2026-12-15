@@ -43,7 +43,7 @@ from base_harness.run_checkpoint import (
     sha256_hex,
 )
 from base_harness.types import (
-    CONTEXT_MODE_PI_COMPACTION,
+    COMPACTION_CONTEXT_MODES,
     LEDGER_PROJECTION_DEFAULT,
     PLANNER_PROMPT_MODE_DEFAULT,
     EngineEventType,
@@ -714,7 +714,7 @@ def compat_document(
     """The closed-grammar compatibility document of 3.6."""
     policy = None if assurance_policy is None else getattr(assurance_policy, "policy_version", "")
     participants = dict(PARTICIPANT_VERSIONS)
-    if context_mode == CONTEXT_MODE_PI_COMPACTION:
+    if context_mode in COMPACTION_CONTEXT_MODES:
         # Iter53: only a pi_compaction run names its optional participant; every other mode
         # keeps the bytes it had.
         participants.update(OPTIONAL_PARTICIPANT_VERSIONS)

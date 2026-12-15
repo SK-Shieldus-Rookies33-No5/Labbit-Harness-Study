@@ -176,8 +176,8 @@ from base_harness.run_checkpoint import (
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
 from base_harness.types import (
+    COMPACTION_CONTEXT_MODES,
     CONTEXT_MODE_INTENT_LINEAGE,
-    CONTEXT_MODE_PI_COMPACTION,
     AssurancePolicy,
     EngineEvent,
     EngineEventType,
@@ -949,7 +949,7 @@ class ExplorationEngine:
         # restored on resume; a store without it continues with a fresh conversation (its
         # first message then carries the whole restored state).
         pi_export = None
-        if constraints.context_mode == CONTEXT_MODE_PI_COMPACTION:
+        if constraints.context_mode in COMPACTION_CONTEXT_MODES:
             # Round numbers alone cannot distinguish a prior run under the same ID.
             planner_reset = getattr(self._planner, "pi_transcript_reset", None)
             if callable(planner_reset):

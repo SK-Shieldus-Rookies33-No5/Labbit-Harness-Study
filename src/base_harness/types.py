@@ -1104,8 +1104,22 @@ CONTEXT_MODE_INTENT_LINEAGE = "intent_lineage"
 # Iter53 opt-in A/B baseline: the legacy decision schema with Pi coding agent's chronological
 # full-text stacking and LLM compaction of the planner conversation (`planner.pi_compaction`).
 CONTEXT_MODE_PI_COMPACTION = "pi_compaction"
+# Iter94 opt-in A/B baselines: NORMA v0.4.3 (recent 8 messages) & Strix e458d8a (recent 8K tokens).
+CONTEXT_MODE_NORMA_COMPACTION = "norma_compaction"
+CONTEXT_MODE_STRIX_COMPACTION = "strix_compaction"
+COMPACTION_CONTEXT_MODES: tuple[str, ...] = (
+    CONTEXT_MODE_PI_COMPACTION,
+    CONTEXT_MODE_NORMA_COMPACTION,
+    CONTEXT_MODE_STRIX_COMPACTION,
+)
+NORMA_COMPACTION_KEEP_RECENT_MESSAGES_DEFAULT = 8
+STRIX_COMPACTION_KEEP_RECENT_TOKENS_DEFAULT = 8_000
 CONTEXT_MODES: tuple[str, ...] = (
-    CONTEXT_MODE_LEGACY, CONTEXT_MODE_INTENT_LINEAGE, CONTEXT_MODE_PI_COMPACTION,
+    CONTEXT_MODE_LEGACY,
+    CONTEXT_MODE_INTENT_LINEAGE,
+    CONTEXT_MODE_PI_COMPACTION,
+    CONTEXT_MODE_NORMA_COMPACTION,
+    CONTEXT_MODE_STRIX_COMPACTION,
 )
 # Upper bound of RunConstraints.max_retries_per_reason / max_retries_per_target.
 MAX_RETRY_CAP = 10

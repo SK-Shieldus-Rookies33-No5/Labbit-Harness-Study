@@ -738,7 +738,13 @@ def test_a_store_without_the_participant_still_restores_and_legacy_compat_is_unc
 
 
 def test_context_mode_enum_and_spec_settings() -> None:
-    assert CONTEXT_MODES == ("legacy", "intent_lineage", PI)
+    assert CONTEXT_MODES == (
+        "legacy",
+        "intent_lineage",
+        PI,
+        "norma_compaction",
+        "strix_compaction",
+    )
     assert RunConstraints(context_mode=PI).context_mode == PI
     assert to_jsonable(RunConstraints(context_mode=PI))["context_mode"] == PI
     plain = ObjectiveSpec("o")
