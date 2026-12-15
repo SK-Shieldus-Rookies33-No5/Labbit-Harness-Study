@@ -1,5 +1,6 @@
 # Labbit Loop 개발 보고서
 작성 일시: 2026-12-15 16:58 KST (UTC+09:00)
+수정 일시: 2026-12-15 17:04 KST (UTC+09:00)
 
 **대상** · `base-harness` / `main` / `9722372`
 
@@ -84,17 +85,52 @@ flowchart TD
 
 ## 4. 타 에이전트 하네스(ARTEX/Norma · Strix)와의 아키텍처 비교
 
-외부 두 열은 2026년 12월 11일자 Notion 자료 「Intent Lineage vs ARTEX 컨텍스트 아키텍처 비교 분석」과 「Intent Lineage vs Strix 컨텍스트 · 에이전트 아키텍처 비교 분석」의 기술 범위에 한정한다. 당시 비교 기준은 `484956b`였다. Labbit Loop 열은 `9722372`에 맞춰 갱신했다. 여기서 ARTEX/Norma는 비교 대상인 `artex-ko-plus`를 가리키며, 이 저장소의 화면 이름은 `artex-web`이다.
+### 하네스별 작업 조정과 기록 관리
 
-| 비교 기준 | ARTEX/Norma | Strix | Labbit Loop |
+아래 표의 ARTEX와 Strix 열은 2026년 12월 11일자 Notion 자료 「Intent Lineage vs ARTEX 컨텍스트 아키텍처 비교 분석」과 「Intent Lineage vs Strix 컨텍스트 · 에이전트 아키텍처 비교 분석」의 기술 범위에 한정한다. 당시 비교 기준은 `484956b`였다. Labbit Loop 열은 `9722372`에 맞춰 갱신했다. 비교 대상인 ARTEX(`artex-ko-plus`)와 이 저장소의 조회 화면(`artex-web`)을 구분한다.
+
+| 비교 기준 | ARTEX (artex-ko-plus) | Strix | Labbit Loop |
 | --- | --- | --- | --- |
 | 작업 조정 | 이벤트가 계획기를 깨우고 진행 중 작업에 개입 | 부모·자식 에이전트 트리와 비동기 메시지 | 계획기가 라운드별 작업을 배정하고 호스트가 결과를 수집 |
 | 기억의 소유자 | PostgreSQL의 노드·관계와 회사·자산 그래프 | 에이전트별 SQLite 대화와 공동 노트·작업 공간 | 실행 단위 호스트 원장, 선택된 이력 뷰와 별도 SQLite 판본 |
 | 전달 방식 | 에이전트가 필요한 그래프와 자산을 조회 | 부모 이력 상속, 메시지와 공동 자료 조회 | 계획기가 선언한 이전 작업 참조를 호스트가 검토해 제한된 뷰로 제공 |
-| 긴 이력 처리 | 비활성 노드를 비동기 모델 요약으로 통합 | 큰 도구 출력을 파일에 따로 보관 | 구조화된 이력 접기와 Focus 또는 별도 대화 요약 방식 |
+| 그래프·도구 출력·작업 이력 관리 | 비활성 노드를 비동기 모델 요약으로 통합 | 큰 도구 출력을 파일에 따로 보관 | 구조화된 이력 접기와 Focus 또는 별도 대화 요약 방식 |
 | 인수 시 추적 단위 | 그래프의 파생 관계와 요약 노드 | 세션, 메시지와 작업 공간 기록 | 작업 ID, 증거 참조, 판정 등급, 게시 리비전과 정산 |
 
-그래프에서는 자산 관계의 갱신 이력이 중요하고, 세션 중심 구조에서는 대화와 공유 파일의 연결이 중요하다. Labbit Loop에서는 요약 과정에 생략된 정보와 실제 증거의 경계를 유지해야 한다. 12월 11일 자료의 메모리 전용 설명은 현재의 선택적 SQLite 보관과 영수증 대조를 포함하지 않는다. 당시 개선 과제로 언급한 인증 문맥 확인도 현재 [호스트 모듈](../../src/base_harness/tools/builtin/common/auth_handoff.py)의 `ensure_account_context`에서 처리한다. 외부 두 시스템을 동일 조건으로 실행한 결과는 없으므로 속도·정확도 순위를 매기지 않았다.
+그래프에서는 자산 관계의 갱신 이력이 중요하고, 세션 중심 구조에서는 대화와 공유 파일의 연결이 중요하다. Labbit Loop에서는 요약 과정에 생략된 정보와 실제 증거의 경계를 유지해야 한다. 12월 11일 자료의 메모리 전용 설명은 현재의 선택적 SQLite 보관과 영수증 대조를 포함하지 않는다. 당시 개선 과제로 언급한 인증 문맥 확인도 현재 [호스트 모듈](../../src/base_harness/tools/builtin/common/auth_handoff.py)의 `ensure_account_context`에서 처리한다.
+
+### 판본별 컨텍스트 비교
+
+2026년 12월 15일자 연구 부록 「장기 작업에서 다음 입력을 고르는 기준」의 비교표다. NORMA와 Strix는 대화에서 요약할 앞부분과 원문으로 남길 뒷부분의 경계를 정한다. 독립 라이브러리 Intent Lineage는 업무를 재개할 때 어떤 기록을 다시 검토해야 하는지 계산한다.
+
+| 비교 기준 | NORMA v0.4.3 · ARTEX에서 사용 | Strix · e458d8a | Intent Lineage 0.8.1 · 독립 라이브러리 |
+|---|---|---|---|
+| 보존 범위를 정하는 기준 | 최근 메시지 수 | 최근 대화의 추정 토큰 수 | 호출자가 선택한 업무와 그 의존 관계 |
+| 기본 동작 | 자동 요약 시 최근 메시지 8개를 기준으로 구간을 나눈다. | 최근 약 8,000토큰을 목표로 하며 호출과 결과가 갈라지면 경계를 조정한다. | 마지막 확인 판본과 검토 진행 상태를 바탕으로 변경된 항목과 범위에서 빠진 항목을 구분한다. |
+| 다음 단계에 넘기는 내용 | 이전 대화 요약과 최근 메시지 | 이전 구간의 체크포인트와 최근 대화 원문 | 아직 확인할 항목과 이탈 목록. 실제로 모델에 보낼 범위는 호출자가 정한다. |
+
+**해석 범위** · 메시지 8개와 약 8,000토큰은 단위가 다른 기본 보존 기준이다. 이전 요약과 필요한 지시까지 합친 전체 입력의 상한을 나타내지 않는다. 세 방식을 같은 과제와 조건에서 실행해 성능을 대조한 자료는 없다. 5절의 네 실행은 모두 Labbit Loop 내부 사례다.
+
+**독립 실험의 한계** · 강좌 일정 실험에서 판본마다 강의실을 교체하고 현재 항목 두 개를 먼저 검토하는 조건을 살폈다. 이전 강의실의 이탈 확인을 계속 미룬 결과, 4,096회 교체 직후 현재 항목은 강좌 하나와 강의실 하나뿐이어도 미확인 이탈은 4,096개가 남았다. 현재 업무의 크기만으로 밀린 검토량을 알 수 없다는 사례다. 이 수치는 해당 실험 조건에 한정되며 LABBIT의 적용 성과로 인용할 수 없다.
+
+### 현행 LABBIT의 증분과 스냅샷
+
+원본 발표 자료의 「장기 작업의 컨텍스트 관리」 부록 1~2쪽에 따르면 LABBIT은 작업 원장에 진행 상태를 기록하고 결과와 결정을 보관한다. 계획기가 다음 입력을 만들 때 직전 상태에서 달라진 항목과 현재까지 누적된 작업 상태를 구분한다.
+
+| 전달 방식 | 다음 요청에 담는 작업 상태 | 입력량에 영향을 주는 요소 |
+| --- | --- | --- |
+| 증분 | 이전 대화를 이어갈 때 새 메시지에는 변경된 항목만 담는다 | 변경 항목의 크기 |
+| 스냅샷 | 해당 시점의 누적 작업 상태를 한 번에 전달한다 | 원장·결과·결정에 포함된 기록의 수와 길이 |
+
+기준 커밋의 [라운드 세션](../../src/base_harness/planner/round_session.py)은 첫 라운드와 세션 초기화 직후에 스냅샷을 사용한다. 세션을 이어갈 때는 [변경 목록](../../src/base_harness/planner/round_delta.py)을 직전 상태에 적용해 현재 상태가 정확히 복원되는지 확인한다. 3.2절의 패키지 연동과 Focus 출력은 이 저장소에서 확인한 구현이다. 독립 실험의 검토 순서와 이탈 확인 절차 전체를 현행 LABBIT에 적용했다는 근거는 없다.
+
+### 판본별 출처
+
+- [ARTEX의 NORMA 의존 버전](https://github.com/bdg9412/artex-ko-plus/blob/556495c52ce724f02858b02d0efd61af93dcac1b/go.mod#L6) · [NORMA 기본 설정](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L35-L73) · [최근 구간 경계](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L224-L245) · [요약과 최근 대화 배치](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L299-L339)
+- [Strix 기본 설정](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/config/settings.py#L169-L171) · [메시지 경계 조정](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/llm/compaction.py#L208-L222) · [체크포인트와 최근 대화](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/llm/compaction.py#L340-L401)
+- [Intent Lineage의 의존 관계와 재개](https://github.com/ctype-lab/intent-lineage/blob/daa31b7490d3809181ff3e31e86223f9e5f665f8/README.md#L16-L119) · [검토 진행과 이탈 확인](https://github.com/ctype-lab/intent-lineage/blob/daa31b7490d3809181ff3e31e86223f9e5f665f8/src/intent_lineage/focus.py#L280-L337)
+- 독립 실험은 연구 자료집 `intent-lineage-resume/report.md` 「장기 작업을 재개할 때 무엇을 다시 읽을까?」 2절의 ‘2개, 현재 항목 먼저’ 조건을 참조했다.
+- LABBIT의 전달 방식은 발표 자료집 `intent-lineage-appendix/컨텍스트비교_부록2장.pdf` 1~2쪽을 따랐다. 위 두 자료집은 저장소 외부에 별도 보관한다.
 
 ## 5. 네 실행의 관측 결과
 
