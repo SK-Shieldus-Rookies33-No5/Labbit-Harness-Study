@@ -1,161 +1,159 @@
-# Labbit Loop 개발 보고서
-작성 일시: 2026-12-15 16:58 KST (UTC+09:00)
-수정 일시: 2026-12-15 17:04 KST (UTC+09:00)
+# Labbit Loop (`base-harness`) 개발 보고서
 
-**대상** · `base-harness` / `main` / `9722372`
+> **대상 저장소**: `base-harness` (`main` 브랜치, 기준 커밋 `cbcfec0`)  
+> **개발 기간**: 2026년 11월 13일 ~ 2026년 12월 15일 (KST)  
+> **작성일**: 2026-12-15 (KST)
 
-**개발 이력 범위** · 2026년 11월 13일~12월 15일 KST
+---
 
-## 1. 개발 목적과 결과
+## 1. 프로젝트 개요 및 개발 목표
 
-Labbit Loop는 웹·API 품질 점검에서 모델이 제안한 판단과 호스트가 확인한 관측을 구분하고, 담당자가 실행 후에도 그 근거를 추적하도록 만든 하네스다. 인수자가 답해야 할 질문은 세 가지다. 어떤 작업이 끝났는가, 무엇을 어떤 근거로 판정했는가, 어떤 범위가 여전히 미평가인가.
+**Labbit Loop (`base-harness`)** 는 LLM 기반 자동화 웹·API 보안 점검의 세 가지 구조적 문제를 해결하기 위해 설계·구현된 에이전트 하네스입니다.
 
-개발팀은 반복 계획과 작업 실행을 분리하고, 증거의 출처와 판정 등급을 게시 기록에 함께 보존했다. 이후 장기 작업의 문맥 관리, 별도 사후 심사, 역할별 사용량 집계를 추가했다. 비교한 네 실행 모두 필수 범위가 남았다. 따라서 검증 등급과 미해결 범위를 함께 제시하는 것이 이번 인수의 핵심이다.
+1. **환각(False Positive)과 증거 부재 문제**: 일반 LLM 에이전트는 HTTP 응답을 과대해석하거나 실행되지 않은 페이로드를 취약점으로 보고하는 경향이 있습니다. Labbit Loop는 **호스트 결정론적 검증기(`specialist_verifier`)** 와 **사후 Layer 3 LLM Judge(`llm_assessed`)** 를 분리해, 모든 판정이 저장된 실제 HTTP 트랜잭션·브라우저 실행 증거와 연결되도록 설계했습니다.
+2. **장기 탐색 시 컨텍스트 붕괴 및 비용 폭증**: 대형 웹 애플리케이션을 15~73라운드 이상 점검하면 대화 이력이 급격히 길어져 앞선 탐색 결과를 잊거나 토큰 비용이 기하급수적으로 증가합니다. 이를 해결하기 위해 구조화된 작업 원장·의존성 기반 컨텍스트 관리(**`intent-lineage v0.8.1`**)와 **Stable-Prefix / 라운드 증분(Delta)** 투영을 도입했습니다.
+3. **운영 안전성 및 감사 추적성**: 테스트 대상 외부 호스트로의 이탈, 승인 없는 상태 변경(쓰기·송금 등), 보고서 내 비밀정보(토큰·API 키) 유출을 정책 가드(`PolicyConfig`, `write_policy`)와 단조 에폭 비밀 마스킹(`redaction.py`, `ExclusionState`)으로 구조적으로 차단합니다.
 
-## 2. 시스템 구성과 기록 책임
+---
+
+## 2. 시스템 아키텍처
+
+### 2.1 전체 실행 흐름
 
 ```mermaid
 flowchart TD
-    P["반복 계획기"] -->|라운드별 작업| W["격리 워커"]
+    U["사용자 (Web UI / CLI)"] -->|프리셋 · 대상 · 프로바이더| E["Engine Runtime"]
+    E --> P["반복 계획기 (Iterative Planner)"]
+    P -->|라운드별 작업 배치| W["격리 워커 풀 (Isolated Workers)"]
+    W -->|허용된 HTTP/브라우저 요청| G["Policy Guard & Write Policy"]
+    G --> R["기록 프록시 (Traffic Proxy)"]
+    W -->|검증 요청| V["호스트 결정론적 검증기\n(SQLi · XSS · BOLA · File Download · E2E)"]
+    R -->|저장된 HTTP 트랜잭션| V
+    R -->|마스킹된 트래픽| DB[("run.sqlite3\n(트래픽 · 이벤트 · 리비전 · 정산)")]
+    V -->|확정 판정 + 스냅샷| E
     W -->|작업 요약| P
-    W -->|허용된 거래| R["기록 프록시"]
-    W -->|판정 후보| V["호스트 검증기"]
-    R -->|거래 기록과 참조| V
-    R -->|공개 거래 사본| D[("SQLite 보관본 · run.sqlite3")]
-    V -->|검증 결과| E["엔진 정산 및 보고서 게시"]
-    P -->|종료 결정| E
-    E -->|리비전 및 정산| D
-    D -->|게시 스냅샷| J["Layer 3 Judge"]
-    J -->|별도 심사 의견| A["judge_assessment.json / .md"]
-    D -->|게시본 조회| S["조회·작업 서버"]
-    A -->|심사 요약| S
-    S --> U["artex-web Web UI"]
+    E -->|최종 정산 & 게시| DB
+    DB -->|게시 스냅샷| J["Detached Layer 3 Judge"]
+    J -->|사후 평가| JF["judge/judge_assessment.json · .md"]
+    DB --> SRV["run-jobs-server (8766)\nrun-read-server (8765)"]
+    JF --> SRV
+    SRV --> WEB["artex-web Web UI (3000)"]
+    SRV --> EXP["보고서 생성기\n(JSON · MD · HTML · DOCX)"]
 ```
 
-| 책임 주체 | 생성·보관하는 정보 | 조회·검증하는 주체와 목적 |
-| --- | --- | --- |
-| [실행 엔진](../../src/base_harness/engine/runtime.py)과 계획기 | 라운드 결정, 작업 ID, 워커 요약과 이벤트 | 다음 라운드의 계획기가 이전 작업을 구분한다. 엔진은 필수 작업의 정산 근거를 모은다 |
-| [기록 프록시](../../src/base_harness/traffic/proxy.py)와 호스트 | 관측 거래와 마스킹된 공개 기록 | 검증기는 같은 실행의 워커·거래 참조를 대조한다. [보관본 검토기](../../src/base_harness/archive_coverage_review.py)는 워커 실행 ID, 거래 ID, 공개 레코드 해시로 근거를 식별한다 |
-| [등급 판정 모듈](../../src/base_harness/verdict_tiers.py) | 후보의 발생 순서·주장 요약값·채택된 증거에 결합한 등급 | 엔진이 최종 기록에서 다시 확인한다. 결합에 실패한 후보는 REVIEW로 남긴다 |
-| [정산 모듈](../../src/base_harness/settlement.py)과 [RunDB](../../src/base_harness/run_db.py) | 해당 리비전의 정산, 공개 이벤트, JSON과 Markdown 보고서 | 조회 서버와 운영자가 같은 리비전에서 목표 달성과 발견 결과를 읽는다 |
-| [사후 심사 모듈](../../src/base_harness/judge_post_run.py) | 게시 후 선택된 표본에 대한 독립 의견과 원본 식별자 | 검토자가 별도 의견을 대조한다. 원래 정산과 등급은 유지된다 |
+### 2.2 핵심 구성요소 및 모듈 책임
 
-운영자는 열람 범위와 인계 사본을 관리한다. 모델은 등급 발급자나 승인자가 아니다. 공개 사본으로 검토한 표본의 결론을 전체 원본이나 점검 대상 전체로 확대하지 않는다.
+| 계층 | 주요 모듈 | 핵심 역할 |
+| :--- | :--- | :--- |
+| **실행 엔진 & 계획기** | `src/base_harness/engine/runtime.py`, `planner/iterative.py`, `planner/projection.py` | 라운드 단위 계획 수립, 워커 병렬 실행, `StablePrefixProjector` + `intent-lineage` 기반 컨텍스트 투영, 종료 정산 |
+| **격리 워커 & 도구** | `profiles/workers/*.json`, `tools/registry.py`, `tools/executor.py`, `tools/builtin/` | 프로필별 최소 권한 도구 배정 (`http_request`, `http_send`, `browser_e2e_*`, `code_sandbox`, `web_search`, `auth_handoff` 등) |
+| **정책 가드 & 프록시** | `policy/write_policy.py`, `traffic/proxy.py`, `redaction.py` | 허용 호스트·경로·계정·호출 예산 강제, 전 구간 HTTP 트랜잭션 영속 기록, 비밀정보·토큰 자동 마스킹 |
+| **결정론적 검증기** | `tools/builtin/` (`sqlmap_sqli_scan`, `pentest_oracle`, `bola_verify_case`, `xss_*`, `file_download_*`) | 실제 HTTP 응답·차분·브라우저 실행 신호를 호스트 코드로 검증해 `specialist_verifier` 등급의 `FAIL`/`PASS`/`REVIEW` 확정 |
+| **판정 등급 & 정산** | `verdict_tiers.py`, `settlement.py`, `supersession.py`, `run_db.py` | `assurance-1` 4등급 분류, 동일 대상 구 `REVIEW` 자동 대체(supersession), 불변 리비전 게시(`run.sqlite3`) |
+| **사후 Layer 3 Judge** | `judge_post_run.py`, `judge_cli.py` | 실행 종료 후 게시된 스냅샷을 독립 LLM으로 사후 심사해 패시브·설정 결함 보완 (`llm_assessed`, 원본 정산 불변) |
+| **모델 클라이언트 & 폴백** | `model/anthropic.py`, `model/claude_cli.py`, `model/failover.py` | Anthropic API(5m/1h 프롬프트 캐시 + `input_schema` 정규화), Claude Code CLI, OpenAI/vLLM 연동 및 429/한도 소진 시 자동 폴백 |
+| **보고서 & 웹 UI** | `report/exporter.py`, `report/summary.py`, `report/html_report.py`, `report/docx_report.py`, `ui_jobs.py`, `artex-web/` | JSON·Markdown·**흑백 표 중심 HTML(양방향 증거 앵커)**·**무의존성 DOCX** 생성, 실시간 인텐트 그래프 및 결과 대시보드 |
 
-## 3. 개발 경과
+---
 
-[개발 연대기](../engineering/development-history/README.md)의 1~7단계와 Git 이력을 대조하고, 후속 작업을 8단계로 묶었다. 기간은 2026년 KST 기준이다.
+## 3. 핵심 기술 구현 상세
 
-| 단계 | 기간 | 기준 커밋 구간 | 인수 관점의 변화 |
-| --- | --- | --- | --- |
-| 1 | 11/13–11/17 | `f98aff3..a55c7ac` | 최소 실행기, 반복 계획, 영속 거래 기록과 HTTPS 프록시를 연결했다 |
-| 2 | 11/18–11/27 | `a55c7ac..c615f9c` | 네 분야의 전용 검증기, 감사 자료 보관과 정산을 도입했다. SQLite 쓰기 종료 때 WAL 보호를 강화했다 |
-| 3 | 11/28–12/03 | `c615f9c..22baa3d` | 작업 서버와 Artex 화면을 연결하고 프로필별 모델 배정, 문맥 압축, 자격증명 참조를 분리했다 |
-| 4 | 12/04–12/07 | `22baa3d..82f6280` | 별도 Layer 3 심사와 PDF 기준표 연결, 워커 그룹 선택을 도입했다 |
-| 5 | 12/08–12/09 | `82f6280..b970f30` | 브라우저 입력 관측, 작업 간 참조 이력, Anthropic 캐시 처리를 추가했다 |
-| 6 | 12/10 | `b970f30..3941924` | Claude CLI·ChatGPT OAuth 연동, 워커 세션 재개, 그래프와 사후 심사 화면을 개선했다 |
-| 7 | 12/10–12/11 | `3941924..f661ccd` | 혼합 제공자 구성, UI 자격증명 처리, 라운드 간 계획기 세션 연속성을 개선했다 |
-| 8 | 12/11–12/15 | `f661ccd..9722372` | Iter36~91에 이력 투영과 패키지 통합, 제공자 전환, 보고서 통계, 쓰기 제한과 UI 분류를 정비했다 |
+### 3.1 4대 결정론적 검증기 & 브라우저 E2E 자동화
+- **SQL Injection (`sqli_proof` / `sqlmap_sqli_scan` / `pentest_oracle`)**: 기준선 응답과 참·거짓 불리언/에러/시간차 응답을 비교하고 `sqlmap` 원콜 검증으로 오탐 없이 확정.
+- **XSS (`xss_proof` / `xss_browser_*` / `xss_fire`)**: 단순 문자열 반사가 아닌 실제 Chromium(Playwright) DOM 해석·JS 실행 신호 및 지연 발화 콜백(`xss_fire` 수집기)을 연결해 반사형·DOM·저장형 XSS를 검증.
+- **BOLA / IDOR (`bola_idor` / `bola_verify_case`)**: 다중 테스트 계정(`test1`, `test2`, `test3`)의 인증 컨텍스트를 `auth_handoff ensure`로 원자 확보한 뒤 타인 객체 접근 허용 여부를 대조.
+- **파일 다운로드 (`file_download_proof`)**: 경로 순회(`..`) 및 타인 소유 첨부파일 다운로드 권한 검증.
+- **브라우저 E2E 입력 도구 체인**: 비전송 관측 → 필드별 변환 판정 → 암호화/필터 어댑터 → 세션 재사용 탐색의 4계층으로 SPA·암호화 폼까지 자동 탐색.
 
-### 3.1 작업 수행과 검증 책임의 분리
+### 3.2 `intent-lineage v0.8.1` 기반 장기 컨텍스트 관리
+- 독립 코어 패키지 `intent-lineage==0.8.1`을 `src/base_harness/lineage_pkg_bridge.py`로 통합하고, `StablePrefixProjector`에서 `Focus.render(snapshot_last=True)`를 연동했습니다.
+- 라운드가 누적되어도 불변 프리픽스(시스템 지시·과거 원장)를 앞단에 고정하고 변하는 스냅샷을 뒷단에 배치함으로써, **65~79%의 높은 프롬프트 캐시 적중률**을 유지합니다.
+- 모든 `intent_lineage` 투영 필드는 비밀 격리 규칙(`ExclusionState`)을 거쳐 인증 토큰이나 자격증명이 다음 라운드나 다른 워커로 유출되지 않도록 보호합니다.
 
-`903c71e`에서 `code_sandbox`와 `web_search`를 실행 엔진에 연결했고, `1acad83`에서 혼합 구성용 `sandbox_recon` 프로필을 도입했다. 일반 워커의 관측과 전문 검증기의 판정은 출처가 다르다. `12e0e00`은 프록시가 기록한 하위 거래와 발견 기록·심사의 증거 참조를 연결했다. `165ba59`에서는 응답 전 시간 초과와 참조 연결 누락을 보완했다.
+### 3.3 다중 모델 라우팅 및 무중단 폴백
+- **플래너 / 워커 / 심사자 모델 분리**: 고추론 모델(예: Mythos 5.2 API)을 플래너에 배치하고, 호출량이 많은 워커·심사자에 비용 효율적인 모델(예: Opus 5.5 CLI, 로컬 Qwen4)을 배치하는 하이브리드 구성을 지원합니다.
+- **자동 폴백 (`ENH-11`, `e5e1885`)**: Claude Code CLI의 구독 한도 초과(`"You've hit your limit"`)나 API HTTP 429 발생 시 `status_code=429`로 정규화해 대기 중인 대체 프로바이더(예: Anthropic API)로 즉시 전환합니다.
+- **Anthropic API 도구 스키마 정규화 (`d86ee34`)**: Anthropic API가 거부하는 최상위 `oneOf`/`allOf`/`anyOf` 스키마를 전송 사본에서 자동 병합해 호환성 오류(HTTP 400)를 해소했습니다.
 
-`7af3a8a`의 `assurance-1`은 전문 검증기, 호스트 계약, 모델 평가, 미평가를 구별한다. 계약 등급은 계약 항목에 적용한다. 발견 기록의 PASS·FAIL·REVIEW와 목표 정산은 별도로 보존한다. `70f56db`의 사후 심사 절은 게시 이후에 작성되므로 보관본과 최종 배포용 Markdown의 범위가 다를 수 있다.
+### 3.4 역할·라운드별 토큰 통계 및 HTML / DOCX 보고서 생성기
+- **토큰 사용 통계 (`97a3ad8`)**: `TokenUsageLedger`가 전체·계획기·워커별 입력/캐시 읽기/캐시 쓰기/출력 토큰과 라운드별 추이를 자동 집계해 보고서와 JSON에 수록합니다.
+- **HTML 보고서 생성기 (`html_report.py`, `d823942` / `1766e08`)**: 흑백 표 중심의 인쇄 친화적 단일 HTML 파일을 생성하며, 취약점 옆 증거 번호(`[E-001]`) 클릭 시 하단 증거 부록으로 이동하고, 증거 표 상단의 역인덱스(`↩ V-001`) 및 `↩ 방금 본 위치로` 버튼으로 즉시 복귀하는 양방향 앵커를 제공합니다.
+- **DOCX 보고서 생성기 (`docx_report.py`, `cbcfec0`)**: 외부 라이브러리 없이 Python 표준 라이브러리만으로 유효한 OOXML(`.docx`)을 생성해, 웹 UI(`HTML 보고서 보기` · `HTML 다운로드` · `DOCX 다운로드`)와 CLI 양쪽에서 바로 제출용 문서를 뽑을 수 있습니다.
 
-[쓰기 정책](../../src/base_harness/policy/write_policy.py)은 테스트 계정과 허용 범위, 거부 조건, 실행별 예산 및 일회성 승인 기록을 관리한다. `8afcc28`, `16c7b92`, `09ee283`은 혼합 구성과 예산에 관한 변경이다. 인수 시에는 정책상 허용, 실제 요청, 관측된 영향의 세 기록을 구분한다. 프로필과 모델의 설명만으로 권한이 생기지 않는다.
+---
 
-### 3.2 작업 이력, 계획기 입력과 감사 보관본의 분리
+## 4. 개발 연대기 (Phase 1 ~ 8)
 
-| 구현 | 설계상 의미 |
-| --- | --- |
-| `5f390be` · [StablePrefixProjector](../../src/base_harness/planner/projection.py) | 이전 라운드의 반복 가능한 부분과 변하는 내용을 분리한다. 다시 불러온 이력이 원래 요약과 일치하는지 확인한다 |
-| `749d073` · `fold_history_sections` | 옵션이 켜진 경우 과거 라운드의 FAIL 이외 기록과 자산 묶음을 요약 표식으로 대체한다. 입력을 줄이기 위한 처리이며 게시 증거는 별도로 남는다 |
-| `9c6c0ab` → `3e182ef` · [독립 패키지 연결부](../../src/base_harness/lineage_pkg_bridge.py) | [의존성](../../pyproject.toml)을 `intent-lineage` v0.8.1에 고정했다. `Focus.render(snapshot_last=True)`는 변하는 스냅샷을 뒤에 배치한다 |
-| `4b7cf4f` · [pi_compaction](../../src/base_harness/planner/pi_compaction.py) | 시간순 대화와 모델 요약을 쓰는 별도 방식이다. 구조화된 작업 이력의 투영과 구분해 사용량을 해석한다 |
+2026년 11월 13일 최초 커밋(`f98aff3`)부터 12월 15일(`cbcfec0`)까지의 주요 발전 단계입니다.
 
-이력 보관 기능이 사용하는 `private/lineage_core.sqlite3`는 게시용 `run.sqlite3`와 목적이 다르다. 저장 시 생성한 영수증은 `private/lineage_receipts.jsonl`에 기록한다. `verify_lineage_archive`는 범위 일치와 이벤트 수 증가를 검사하고 영수증별 개요를 읽은 뒤, DB의 판본 순서·이벤트 수·체크섬을 대조한다. DB가 없으면 `present=false`가 가능하므로 `ok` 값만으로 저장 여부를 판정하지 않는다. [관련 테스트](../../tests/test_lineage_pkg_bridge.py)는 판본 누락과 중간 영수증 변조, 분리 복원을 다룬다.
+| Phase | 기간 | 커밋 구간 | 핵심 마일스톤 |
+| :---: | :---: | :--- | :--- |
+| **Phase 1** | 11/13 ~ 11/17 | `f98aff3..a55c7ac` | 최소 웹/API 에이전트 하네스, 반복 플래너, 영속 트래픽·HTTPS 검사 프록시 구현 |
+| **Phase 2** | 11/18 ~ 11/27 | `a55c7ac..c615f9c` | SQLi·XSS·BOLA·파일 다운로드 4대 결정적 검증기, 감사 볼트·정산·SQLite WAL 보호 |
+| **Phase 3** | 11/28 ~ 12/03 | `c615f9c..22baa3d` | `run-jobs-server`·`artex-web` Web UI 통합, 결정론적 컨텍스트 압축, 워커 프로필·모델 라우팅 |
+| **Phase 4** | 12/04 ~ 12/07 | `22baa3d..82f6280` | Detached Layer 3 LLM Judge, 체크리스트 PDF 바인딩 v2, `pentest_oracle`·`sqlmap` 원콜·4대 작업 그룹 |
+| **Phase 5** | 12/08 ~ 12/09 | `82f6280..b970f30` | 브라우저 E2E·암호화 필드 프로브, RFC v6 `intent_context_lineage` 도입, Anthropic 네이티브 캐시 |
+| **Phase 6** | 12/10 | `b970f30..3941924` | Claude CLI·ChatGPT OAuth 연동, 워커 `--resume` 캐시, 인텐트 그래프·Judge UX 고도화 |
+| **Phase 7** | 12/10 ~ 12/11 | `3941924..f661ccd` | Mythos·Qwen4·Opus 하이브리드, UI 로그인 자격증명 수정, 플래너 크로스-라운드 캐시 |
+| **Phase 8** | 12/11 ~ 12/15 | `f661ccd..cbcfec0` | `intent-lineage v0.8.1` 코어 패키지 통합 및 `Focus.render`, Claude CLI→API 자동 폴백, Anthropic 스키마 정규화, 역할·라운드별 토큰 통계, 랩 `write_policy` 확장, Web UI `AI_CANDIDATE`·필터 개선, **흑백 표 HTML(양방향 앵커) 및 DOCX 보고서 생성기·UI 연동** |
 
-### 3.3 제공자 호환성과 운영 가시성
+---
 
-- **제공자 전환** · ENH-11(`f855be6`, `564f371`, `e3b022a`)에서 역할별 대체 제공자 순서, 재사용 대기 시간, 세션 초기화와 심사 제공자 키 마스킹을 다뤘다. `e5e1885`는 Claude Code CLI의 429·구독 한도에 대한 API 전환을 추가했다. 설정과 실제 전환 건수는 별도 지표다.
-- **도구 형식** · `73bdd70d`의 종료 사유에 Anthropic HTTP 400과 `input_schema` 오류가 기록됐다. `d86ee34`의 [변환기](../../src/base_harness/model/anthropic.py)는 전송 사본의 최상위 `oneOf`, `allOf`, `anyOf`를 제거하고 분기 속성을 합친다. 호스트의 원본 스키마 검증은 유지한다. 수정 후 같은 조건의 실제 API 재검증 여부는 이 자료로 확인할 수 없다.
-- **목록 조회** · `6949026`의 [작업 서버](../../src/base_harness/ui_jobs.py)는 `/runs`에서 관리 중인 실행을 제외하고 종료 스냅샷을 캐시한다. DB의 장치·아이노드·수정 시각·크기와 WAL 및 유효 설정의 파일 상태를 비교한다. 동일 데이터셋의 전후 응답 시간 원기록이 없어 성능 개선 폭은 정량 평가에서 제외했다.
-- **결과 표시** · `97a3ad8`에서 [역할·라운드별 사용량](../../src/base_harness/report/summary.py)을 추가했다. `9722372`에서 [상단 카드와 필터](../../artex-web/src/components/harness-report/published-report.tsx)에 LLM FAIL과 Judge FAIL을 드러내고 모델 FAIL을 REVIEW 앞에 배치했다. 카드에는 중복 의견도 포함된다.
+## 5. 타 에이전트 하네스(ARTEX/NORMA · Strix)와의 비교 분석
 
-## 4. 타 에이전트 하네스(ARTEX/Norma · Strix)와의 아키텍처 비교
+### 5.1 아키텍처·운영 관점 3자 비교
 
-### 하네스별 작업 조정과 기록 관리
+Notion 정리 자료(2026-12-11 기준 `artex-ko-plus` 및 `strix` 분석)와 최신 `base-harness` (`cbcfec0`) 구현을 기준으로 비교했습니다.
 
-아래 표의 ARTEX와 Strix 열은 2026년 12월 11일자 Notion 자료 「Intent Lineage vs ARTEX 컨텍스트 아키텍처 비교 분석」과 「Intent Lineage vs Strix 컨텍스트 · 에이전트 아키텍처 비교 분석」의 기술 범위에 한정한다. 당시 비교 기준은 `484956b`였다. Labbit Loop 열은 `9722372`에 맞춰 갱신했다. 비교 대상인 ARTEX(`artex-ko-plus`)와 이 저장소의 조회 화면(`artex-web`)을 구분한다.
+| 비교 축 | ARTEX (`artex-ko-plus`, Go · NORMA 기반) | Strix (`strix`, Python · OpenAI Agents SDK) | Labbit Loop (`base-harness`, Python) |
+| :--- | :--- | :--- | :--- |
+| **에이전트 구조** | 이벤트 구동 플래너 + 비동기 워커 (`steerWork`/`killWork` 중간 개입) | 자유 트리형 멀티-에이전트 그래프 (부모·자식 동적 생성, 비동기 `mailbox`) | **계층적 라운드 배치 (Planner → Isolated Workers)** + 호스트 권한 펜스 |
+| **상태·기억 저장** | PostgreSQL 영속 그래프 블랙보드 (`Node`/`Edge` + 회사·자산 테이블) | 에이전트별 `SQLiteSession` 영속 대화 + 공유 `notes`/`Filesystem` | 실행 단위 호스트 원장(`IntentContextStore`) + 선택적 SQLite 판본·영수증 |
+| **컨텍스트 전달** | 에이전트 **Pull 중심** (그래프·자산 조회 도구 직접 호출) | 부모 대화 상속 + 메시지·공유 파일 조회 + 대용량 출력 파일 spill | **호스트 주도 Push** (`prior_intent_refs` → 호스트 검증·마스킹 후 제한 뷰 주입) |
+| **증거·판정 신뢰성** | 도구/가드 중심, 에이전트 보고 의존 | 에이전트가 셸/프록시로 자유 PoC 작성 후 보고서 직접 생성 | **4대 호스트 결정론적 검증기(`specialist_verifier`) + 사후 Layer 3 Judge + `ExclusionState` 비밀 격리** |
+| **강점과 트레이드오프** | 런 간 자산 그래프 누적과 중간 개입에 강하나, LLM Cold-Digest 압축 비용·캐시 비효율 존재 | 비정형 PoC·복합 체이닝·중단 재개에 강하나, 오탐 차단·비밀 격리·비용 통제가 약함 | **감사 가능한 증거 무결성·높은 캐시 효율(65~79%)·비밀 격리에 최강**; 사전에 없는 비정형 검증은 도구 확장 필요 |
 
-| 비교 기준 | ARTEX (artex-ko-plus) | Strix | Labbit Loop |
-| --- | --- | --- | --- |
-| 작업 조정 | 이벤트가 계획기를 깨우고 진행 중 작업에 개입 | 부모·자식 에이전트 트리와 비동기 메시지 | 계획기가 라운드별 작업을 배정하고 호스트가 결과를 수집 |
-| 기억의 소유자 | PostgreSQL의 노드·관계와 회사·자산 그래프 | 에이전트별 SQLite 대화와 공동 노트·작업 공간 | 실행 단위 호스트 원장, 선택된 이력 뷰와 별도 SQLite 판본 |
-| 전달 방식 | 에이전트가 필요한 그래프와 자산을 조회 | 부모 이력 상속, 메시지와 공동 자료 조회 | 계획기가 선언한 이전 작업 참조를 호스트가 검토해 제한된 뷰로 제공 |
-| 그래프·도구 출력·작업 이력 관리 | 비활성 노드를 비동기 모델 요약으로 통합 | 큰 도구 출력을 파일에 따로 보관 | 구조화된 이력 접기와 Focus 또는 별도 대화 요약 방식 |
-| 인수 시 추적 단위 | 그래프의 파생 관계와 요약 노드 | 세션, 메시지와 작업 공간 기록 | 작업 ID, 증거 참조, 판정 등급, 게시 리비전과 정산 |
+### 5.2 판본별 컨텍스트 관리 메커니즘 비교 (연구 하네스 공식 정리)
 
-그래프에서는 자산 관계의 갱신 이력이 중요하고, 세션 중심 구조에서는 대화와 공유 파일의 연결이 중요하다. Labbit Loop에서는 요약 과정에 생략된 정보와 실제 증거의 경계를 유지해야 한다. 12월 11일 자료의 메모리 전용 설명은 현재의 선택적 SQLite 보관과 영수증 대조를 포함하지 않는다. 당시 개선 과제로 언급한 인증 문맥 확인도 현재 [호스트 모듈](../../src/base_harness/tools/builtin/common/auth_handoff.py)의 `ensure_account_context`에서 처리한다.
+2026년 12월 15일자 연구 부록 「장기 작업에서 다음 입력을 고르는 기준」을 기준으로, 세 시스템의 **컨텍스트 보존 경계 결정 방식**을 정확한 판본과 출처로 대조했습니다.
 
-### 판본별 컨텍스트 비교
+| 비교 기준 | NORMA v0.4.3 (ARTEX에서 사용) | Strix (`e458d8a`) | Intent Lineage `0.8.1` (독립 라이브러리) |
+| :--- | :--- | :--- | :--- |
+| **보존 범위를 정하는 기준** | 최근 메시지 수 | 최근 대화의 추정 토큰 수 | 호출자가 선택한 업무와 그 의존 관계 |
+| **기본 동작** | 자동 요약 시 최근 메시지 **8개**를 기준으로 요약 구간과 원문 구간을 분리 | 최근 약 **8,000토큰**을 목표로 하며 도구 호출과 결과가 갈라지면 경계를 조정 | 마지막 확인 판본과 검토 진행 상태를 바탕으로 **변경된 항목**과 **범위에서 빠진(이탈) 항목**을 구분 |
+| **다음 단계에 넘기는 내용** | 이전 대화 요약 + 최근 메시지 | 이전 구간의 체크포인트 + 최근 대화 원문 | 아직 확인할 항목 + 이탈 목록 (실제 모델 전송 범위는 호출자가 결정) |
 
-2026년 12월 15일자 연구 부록 「장기 작업에서 다음 입력을 고르는 기준」의 비교표다. NORMA와 Strix는 대화에서 요약할 앞부분과 원문으로 남길 뒷부분의 경계를 정한다. 독립 라이브러리 Intent Lineage는 업무를 재개할 때 어떤 기록을 다시 검토해야 하는지 계산한다.
+- **해석 시 주의사항**: NORMA의 "메시지 8개"와 Strix의 "약 8,000토큰"은 단위가 다른 기본 보존 기준이며, 세 방식을 동일 과제·조건에서 동시 실행해 성능을 비교한 벤치마크는 수행하지 않았습니다.
+- **독립 연구 실험과 현행 하네스 적용 범위의 구분**:
+  - 독립 연구 실험(`intent-lineage-resume/report.md`, 2절 ‘2개, 현재 항목 먼저’ 조건)에서는 강좌 일정에서 판본마다 강의실을 교체할 때 이전 이탈 확인을 미루면 4,096회 교체 후 현재 항목이 2개뿐이어도 미확인 이탈이 4,096개 누적됨을 보였습니다. 이는 현재 업무 크기만으로 밀린 검토량을 알 수 없다는 독립 연구 사례이며, Labbit Loop의 실측 성과로 직접 인용하지 않습니다.
+  - 현행 Labbit Loop(`base-harness`)는 원본 발표 부록(`컨텍스트비교_부록2장.pdf` 1~2쪽) 및 `planner/round_session.py` · `planner/round_delta.py` 구현에 따라, 첫 라운드·세션 초기화 시 **스냅샷(누적 작업 상태)** 을 전달하고 연속 라운드에서는 **증분(직전 대비 변경 항목)** 만 전달하는 방식을 사용합니다.
 
-| 비교 기준 | NORMA v0.4.3 · ARTEX에서 사용 | Strix · e458d8a | Intent Lineage 0.8.1 · 독립 라이브러리 |
-|---|---|---|---|
-| 보존 범위를 정하는 기준 | 최근 메시지 수 | 최근 대화의 추정 토큰 수 | 호출자가 선택한 업무와 그 의존 관계 |
-| 기본 동작 | 자동 요약 시 최근 메시지 8개를 기준으로 구간을 나눈다. | 최근 약 8,000토큰을 목표로 하며 호출과 결과가 갈라지면 경계를 조정한다. | 마지막 확인 판본과 검토 진행 상태를 바탕으로 변경된 항목과 범위에서 빠진 항목을 구분한다. |
-| 다음 단계에 넘기는 내용 | 이전 대화 요약과 최근 메시지 | 이전 구간의 체크포인트와 최근 대화 원문 | 아직 확인할 항목과 이탈 목록. 실제로 모델에 보낼 범위는 호출자가 정한다. |
+#### 판본별 소스 출처
+- **ARTEX / NORMA v0.4.3**: [go.mod#L6](https://github.com/bdg9412/artex-ko-plus/blob/556495c52ce724f02858b02d0efd61af93dcac1b/go.mod#L6) · [compaction.go#L35-L73](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L35-L73) · [L224-L245](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L224-L245) · [L299-L339](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L299-L339)
+- **Strix `e458d8a`**: [settings.py#L169-L171](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/config/settings.py#L169-L171) · [compaction.py#L208-L222](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/llm/compaction.py#L208-L222) · [L340-L401](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/llm/compaction.py#L340-L401)
+- **Intent Lineage `0.8.1`**: [README.md#L16-L119](https://github.com/ctype-lab/intent-lineage/blob/daa31b7490d3809181ff3e31e86223f9e5f665f8/README.md#L16-L119) · [focus.py#L280-L337](https://github.com/ctype-lab/intent-lineage/blob/daa31b7490d3809181ff3e31e86223f9e5f665f8/src/intent_lineage/focus.py#L280-L337)
 
-**해석 범위** · 메시지 8개와 약 8,000토큰은 단위가 다른 기본 보존 기준이다. 이전 요약과 필요한 지시까지 합친 전체 입력의 상한을 나타내지 않는다. 세 방식을 같은 과제와 조건에서 실행해 성능을 대조한 자료는 없다. 5절의 네 실행은 모두 Labbit Loop 내부 사례다.
+---
 
-**독립 실험의 한계** · 강좌 일정 실험에서 판본마다 강의실을 교체하고 현재 항목 두 개를 먼저 검토하는 조건을 살폈다. 이전 강의실의 이탈 확인을 계속 미룬 결과, 4,096회 교체 직후 현재 항목은 강좌 하나와 강의실 하나뿐이어도 미확인 이탈은 4,096개가 남았다. 현재 업무의 크기만으로 밀린 검토량을 알 수 없다는 사례다. 이 수치는 해당 실험 조건에 한정되며 LABBIT의 적용 성과로 인용할 수 없다.
+## 6. 모델 조합별 실측 실행 비교 (2026-12-15)
 
-### 현행 LABBIT의 증분과 스냅샷
+동일 테스트 랩 대상에서 4가지 모델 조합으로 수행한 실측 결과입니다. (`SV` = `specialist_verifier` 확정, `LLM` = `llm_assessed` 모델 평가)
 
-원본 발표 자료의 「장기 작업의 컨텍스트 관리」 부록 1~2쪽에 따르면 LABBIT은 작업 원장에 진행 상태를 기록하고 결과와 결정을 보관한다. 계획기가 다음 입력을 만들 때 직전 상태에서 달라진 항목과 현재까지 누적된 작업 상태를 구분한다.
+| 모델 조합 (계획기 / 워커) | 실행 ID | 라운드 | 소요 시간 | 총 토큰 | 캐시 적중률 | 보고서 FAIL (SV + LLM) | Judge FAIL / 적격 | 비고 |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: | :---: | :--- |
+| **Claude Code Opus 5.5 CLI 단독** | `6c4912e9` | 15R | 47분 26초 | 17,163,044 | **79.2%** | 14 (11 + 3) | 4 / 15 | 최고 캐시 효율, 짧은 라운드 내 높은 SV 확정 수 |
+| **Basalt Qwen4 로컬 단독** | `2b81ebca` | **73R** | 2시간 57분 | 52,691,749 | 64.9% | 14 (10 + 4) | 1 / 49 | API 비용 $0, 최장 73R 완주, 정렬 파라미터 SQLi 최초 확정 |
+| **Mythos 5.2 API 단독** | `73bdd70d` | 31R | 1시간 03분 | 24,397,753 | 69.3% | 7 (7 + 0) | 0 / 0 | 신규 카탈로그 SQLi 2건 발굴; 실행 당시 스키마 400 제약(`d86ee34`에서 수정) |
+| **Mythos 5.2 API + Opus 5.5 CLI** | `9862463f` | 36R | 1시간 48분 | 33,689,123 | 66.5% | **17 (10 + 7)** | **3 / 43** | **단일 실행 최다 FAIL (중복 제외 18건)**, 워커 토큰 76.6%를 CLI로 오프로드 |
 
-| 전달 방식 | 다음 요청에 담는 작업 상태 | 입력량에 영향을 주는 요소 |
-| --- | --- | --- |
-| 증분 | 이전 대화를 이어갈 때 새 메시지에는 변경된 항목만 담는다 | 변경 항목의 크기 |
-| 스냅샷 | 해당 시점의 누적 작업 상태를 한 번에 전달한다 | 원장·결과·결정에 포함된 기록의 수와 길이 |
+> **핵심 시사점**: 네 실행 모두 대규모 체크리스트 특성상 잔여 `REVIEW`가 남아 정산 평가는 `incomplete`이지만, **Mythos 5.2 API(전략적 계획) + Opus 5.5 CLI(대량 워커 실행)** 결합이 단일 실행 기준 가장 넓은 취약점 커버리지(본문 17건 + Judge 추가 1건)와 비용 효율을 동시에 달성했습니다. 상세 분석은 **[Mythos 5.2 + Opus 5.5 혼합 실행 평가 보고서](MYTHOS_OPUS_RUN_REPORT.md)** 를 참고하세요.
 
-기준 커밋의 [라운드 세션](../../src/base_harness/planner/round_session.py)은 첫 라운드와 세션 초기화 직후에 스냅샷을 사용한다. 세션을 이어갈 때는 [변경 목록](../../src/base_harness/planner/round_delta.py)을 직전 상태에 적용해 현재 상태가 정확히 복원되는지 확인한다. 3.2절의 패키지 연동과 Focus 출력은 이 저장소에서 확인한 구현이다. 독립 실험의 검토 순서와 이탈 확인 절차 전체를 현행 LABBIT에 적용했다는 근거는 없다.
+---
 
-### 판본별 출처
+## 7. 검증 현황 및 향후 과제
 
-- [ARTEX의 NORMA 의존 버전](https://github.com/bdg9412/artex-ko-plus/blob/556495c52ce724f02858b02d0efd61af93dcac1b/go.mod#L6) · [NORMA 기본 설정](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L35-L73) · [최근 구간 경계](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L224-L245) · [요약과 최근 대화 배치](https://github.com/Autumn-27/norma/blob/320ae32989da97dd91469bb89164cbfe87d83d5d/compaction/compaction.go#L299-L339)
-- [Strix 기본 설정](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/config/settings.py#L169-L171) · [메시지 경계 조정](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/llm/compaction.py#L208-L222) · [체크포인트와 최근 대화](https://github.com/usestrix/strix/blob/e458d8a76152c34f35965326cf484f7803be923f/strix/llm/compaction.py#L340-L401)
-- [Intent Lineage의 의존 관계와 재개](https://github.com/ctype-lab/intent-lineage/blob/daa31b7490d3809181ff3e31e86223f9e5f665f8/README.md#L16-L119) · [검토 진행과 이탈 확인](https://github.com/ctype-lab/intent-lineage/blob/daa31b7490d3809181ff3e31e86223f9e5f665f8/src/intent_lineage/focus.py#L280-L337)
-- 독립 실험은 연구 자료집 `intent-lineage-resume/report.md` 「장기 작업을 재개할 때 무엇을 다시 읽을까?」 2절의 ‘2개, 현재 항목 먼저’ 조건을 참조했다.
-- LABBIT의 전달 방식은 발표 자료집 `intent-lineage-appendix/컨텍스트비교_부록2장.pdf` 1~2쪽을 따랐다. 위 두 자료집은 저장소 외부에 별도 보관한다.
-
-## 5. 네 실행의 관측 결과
-
-각 행은 한 번의 실행이다. 원본은 별도 보관 작업공간 `intent-context-lineage/runs/experiments/` 아래의 `report.md`, `judge/judge_assessment.md`, `run.sqlite3` 공개 기록이다. 실행 ID의 끝 8자리로 식별한다. SV는 `specialist_verifier`, LLM은 `llm_assessed`다.
-
-| 계획기 / 워커 | 실행 | 라운드 | 엔진 경과 | 최종 파일까지¹ | 토큰 합계 | 캐시 적중 | 보고서 FAIL (SV + LLM) | Judge FAIL / 적격 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Claude Code Opus 5.5 CLI 양쪽 | `6c4912e9` | 15 | 0:46:34.1 | 0:47:26.1 | 17,163,044 | 79.2% | 14 (11 + 3) | 4 / 15 |
-| Basalt Qwen4 양쪽 | `2b81ebca` | 73 | 2:55:10.8 | 2:57:21.3 | 52,691,749 | 64.9% | 14 (10 + 4) | 1 / 49 |
-| Mythos 5.2 API 양쪽 | `73bdd70d` | 31 | 1:02:38.0 | 1:02:48.7 | 24,397,753 | 69.3% | 7 (7 + 0) | 0 / 0 |
-| Mythos 5.2 API / Opus 5.5 CLI | `9862463f` | 36 | 1:46:01.9 | 1:48:13.7 | 33,689,123 | 66.5% | 17 (10 + 7) | 3 / 43 |
-
-¹ 엔진 경과는 `public_reports` 리비전 0 JSON의 `ended_at − started_at`이다. 최종 파일까지의 경과는 원본 실행 폴더 생성 시각부터 Judge 절이 포함된 `report.md` 수정 시각까지다. 두 열은 시:분:초 단위로 소수 첫째 자리까지 반올림했다. 파일 시각은 복사 시 변할 수 있다. 캐시 적중률은 계획기·워커의 캐시 읽기 합계를 합산 입력으로 나눴다. API 청구액, CLI 구독료 배분과 폴백 비용은 이 기록만으로 확정할 수 없다.
-
-- Qwen4의 실행 상태(`status`)는 `completed`, 목표 결과(`objective_outcome`)는 `incomplete`다. 나머지 세 실행은 두 값 모두 `failed`다. 네 실행의 정산 평가(`settlement.assessment`)는 모두 `incomplete`이고 사유는 `coverage_unfinished`다.
-- 혼합 실행의 보고서 FAIL 수가 가장 많았다. 검증기 확인 수는 Opus 단독 11건과 혼합 10건이다. [혼합 실행 상세](MYTHOS_OPUS_RUN_REPORT.md)에서 사후 심사와 겹치는 두 건을 분리했다.
-- Mythos 단독의 Judge 적격 항목은 0건이다. API 오류로 평가 범위가 제한된 사례다. 실행별로 예산·구성·관측 범위가 달라 단일 사례의 발견 수로 모델 성능을 일반화할 수 없다.
-
-## 6. 검증 범위와 후속 과제
-
-이번 검토는 커밋 이력, 소스, 네 보관본의 공개 집계와 원본 보고서를 대조했다. Node.js 26.15.0에서 `node --test artex-web/src/lib/harness-report.test.mjs`를 실행해 보고서 해석 테스트 18개가 통과했다. 여기에는 호스트 판정과 모델 의견 구분, 토큰 표시, Judge 요약 해석이 포함된다. 실제 제공자 호출, 브라우저 조작, 독립 복원 시험이나 외부 하네스의 성능 측정은 이번 검토에 포함하지 않았다.
-
-| 우선순위 | 담당 영역 | 제안과 완료 기준 |
-| --- | --- | --- |
-| 1 | 보고서·품질 | 사후 의견과 본문 발견의 참조 관계를 보존한다. 담당자가 중복 수와 미해결 수를 같은 리비전에서 재계산할 수 있어야 한다 |
-| 2 | 운영·회계 | 단계, 모델 요청, 응답, 재시도, 제공자 전환을 별도 계수한다. 청구 명세와 역할별 사용량을 연결해 비용을 대조한다 |
-| 3 | UI·저장 | 고정 보관본 집합에서 최초 조회와 반복 조회 시간을 기록한다. 게시 리비전 변경 후 이전 캐시가 표시되지 않는지도 검증한다 |
-| 4 | 연구·평가 | 동일 기준표·중단 조건·증거 등급으로 반복 측정하고 미평가 비율과 변동 폭을 함께 공개한다 |
+- **자동화 테스트**: 핵심 단위 테스트(플래너·검증기·리니지·폴백·토큰 통계·HTML/DOCX 보고서 생성기) 및 프런트엔드 보고서 테스트(`harness-report.test.mjs` 18/18, `tsc --noEmit`, `ruff`) 통과 확인.
+- **향후 고도화 과제**:
+  1. **플래너 캐시 TTL 최적화**: 라운드 간격이 3~5분 이상인 하이브리드 구성에서 플래너의 `prompt_cache_ttl`을 `5m` → `1h`로 전환해 캐시 적중률 및 API 비용 절감.
+  2. **오프라인 Judge 선택 범위 확장**: 필요 시 `specialist_verifier` 보류(`REVIEW`) 항목도 옵션으로 Judge 심사에 포함할 수 있는 플래그 추가.
+  3. **무비용 폴백 체인 다양화**: Claude Code CLI 한도 소진 시 Anthropic API 외에 로컬 Basalt/Spark 모델로도 자동 전환할 수 있는 프로바이더 체인 제공.

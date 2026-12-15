@@ -1,101 +1,218 @@
-# Labbit Loop 사용자 및 운영 설명서
-작성 일시: 2026-12-15 16:56 KST (UTC+09:00)
+# Labbit Loop (`base-harness`) 사용자 및 운영 설명서
 
-**적용 범위** · `base-harness` 기준 커밋 `9722372`. 이미 발행된 결과를 읽고, 인수받은 설정과 판정의 의미를 확인하는 운영자를 위한 안내서다. 대상 시스템을 점검하는 실행 절차는 다루지 않는다.
+> **대상 독자**: 이 저장소를 처음 내려받아 설치·실행하거나, 웹 UI와 CLI로 보안 점검을 운영하고 보고서를 검토하는 사용자  
+> **기준 버전**: `base-harness` `main` (`cbcfec0`, 2026-12-15 KST)
 
-## 1. 인수 직후 확인할 사항
+---
 
-1. 인계자에게 실행 ID, 게시 리비전, 결과 폴더와 열람 권한을 확인한다. 원본은 보존하고, 별도 장비로 넘길 때는 쓰기가 끝난 `run.sqlite3` 또는 일관된 백업을 사용한다. 사용 중인 SQLite 파일만 복사하면 WAL에 남은 변경을 놓칠 수 있다.
-2. 운영 중인 로컬 UI의 [실행 보관본·보고서 조회](http://127.0.0.1:3000/function/archive/)에서 실행 ID를 연다. 목록에 없으면 **실행 ID로 직접 열기**를 사용한다.
-3. **현재 상태**와 **현재 목표 판정**을 따로 기록한다. 보고서 탭의 **게시 리비전**에서 인수 번호를 선택한다. 기본 표시가 최신 리비전이므로 과거 결과를 비교할 때는 번호를 고정한다.
-4. 결과 요약에서 검증 등급을 확인하고, 점검 기준표에서 미평가 범위를 확인한다. 사후 심사가 있다면 원본 실행 ID·리비전·스냅샷 해시를 대조한다.
+## 1. Labbit Loop란 무엇인가?
 
-### 조회 환경과 구성요소
+Labbit Loop는 **사전 승인된 웹·API 대상**에 대해 LLM 플래너와 격리된 워커 에이전트가 반복적으로 표면을 탐색하고, 호스트의 결정론적 검증기(SQLi · XSS · BOLA/IDOR · 파일 다운로드 · 브라우저 E2E)와 사후 Layer 3 Judge로 증거 기반 보안 점검 보고서를 생성하는 자동화 하네스입니다.
 
-| 구분 | 인수 기준 |
-| --- | --- |
-| 저장소 | [Python 프로젝트 정의](../../pyproject.toml)의 Python 3.12 이상, [저장소 안내](../../README.md)의 `uv sync` 의존성 관리 방식과 `uv.lock` 확인 |
-| 웹 화면 | [기동 스크립트](../../start-server.sh)가 검사하는 Node.js 22 이상과 npm. [프런트엔드](../../artex-web/package.json)의 개발·빌드·서비스 스크립트를 구분 |
-| 기본 주소 | [Labbit Loop](http://127.0.0.1:3000/)는 `artex-web` 화면이다. `ARTEX_UI_PORT` 값이 변경된 환경에서는 인수받은 주소를 사용 |
-| 작업 관리 | `run-jobs-server`는 기본 포트 `8766`에서 작업과 제공자 목록을 관리한다. 단순 보관본 조회에는 작업 시작 권한이 필요하지 않다 |
-| 보관본 조회 | `run-read-server`는 기본 포트 `8765`에서 게시 기록을 제공한다. `start-server.sh`는 해당 포트가 비어 있으면 조회 서버도 시작한다. 기존 서비스가 있으면 그 서비스의 결과 폴더를 확인 |
-| 포트 확인 | `HARNESS_JOBS_PORT`, `HARNESS_READ_PORT`, `HARNESS_READ_OUT_DIR`를 인수 목록과 대조한다. 기본 조회 폴더는 `runs`다 |
-
-이미 설치된 환경에서 엔진을 시작하지 않고 게시된 목표 판정을 확인할 수 있다. 다음 명령의 경로는 인수받은 실행 폴더 또는 데이터베이스 파일로 바꾼다.
-
-```sh
-uv run --no-sync run-plan status "<실행 폴더 또는 run.sqlite3>"
+```
+[사용자 (Web UI / CLI)]
+   │  점검 대상 URL · 프리셋 JSON · LLM 프로바이더 선택
+   ▼
+[반복 계획기 (Planner)] ──라운드별 작업 배정──▶ [격리 워커 (Workers)]
+   ▲                                                │
+   │           작업 요약 · 미해결 항목 전달          │ HTTP / 브라우저 / 샌드박스 도구 호출
+   └────────────────────────────────────────────────┤
+                                                    ▼
+                                     [정책 가드 · 기록 프록시 · 호스트 검증기]
+                                                    │
+                                                    ▼
+                                     [run.sqlite3 + 사후 Layer 3 Judge]
+                                                    │
+                            ┌───────────────────────┼───────────────────────┐
+                            ▼                       ▼                       ▼
+                    Web UI (3000)           HTML 보고서 (.html)     Word 보고서 (.docx)
 ```
 
-[CLI 구현](../../src/base_harness/run_plan.py)은 게시된 정산을 JSON으로 출력하고 목표 판정에 따른 종료 코드를 반환한다. 판정이 없거나 손상되면 조회 오류가 발생한다. 오류를 목표 미달이나 무결점으로 기록하지 않는다.
+---
 
-| 명령 이름 | 기록을 인수할 때 구별할 사항 |
-| --- | --- |
-| `run-plan check` | 설정 검증과 유효 설정 출력이다. 모델 응답이나 실제 서비스 가용성을 입증하지 않는다 |
-| `run-plan run` | 실제 작업을 시작한다. 이전 실행을 조회할 때 사용하지 않는다 |
-| `run-plan status` | 보관본의 정산을 읽는다. 새 작업을 만들지 않는다 |
-| `run-judge` | 게시 후 수행하는 별도 모델 심사다. 이미 작성된 결과는 `judge/judge_assessment.md`에서 읽는다 |
+## 2. 사전 요구사항 및 설치
 
-### 설정과 비밀정보 인수
+### 2.1 시스템 요구사항
 
-`.env`는 버전 관리와 인계 문서에서 제외한다. 비밀값은 승인된 별도 관리 경로로 전달한다. 운영 기록에는 변수의 **이름과 설정 여부**만 남긴다. 환경 변수와 파일 양쪽에 같은 이름이 있으면 프로세스 환경이 우선한다. [제공자 설정](../../src/base_harness/config.py)은 `provider-1` JSON의 `api_key_env`로 키의 변수명을 참조한다.
+| 항목 | 최소 요구 버전 | 용도 |
+| :--- | :--- | :--- |
+| **Python** | 3.12 이상 | 코어 엔진, 검증기, CLI, 작업/조회 서버 |
+| **uv** | 최신 권장 | `pyproject.toml` / `uv.lock` 기반 가상환경 및 의존성 관리 |
+| **Node.js / npm** | Node.js 22 이상 | `artex-web` 웹 UI (Next.js) 실행 및 빌드 |
+| **Chromium / Playwright** | 선택 (권장) | XSS 브라우저 실행 검증 및 E2E 폼·암호화 입력 탐색 |
 
-- 제공자 파일 변수는 `LLM_PROVIDER_FILE`, `LLM_PLANNER_PROVIDER_FILE`, `LLM_WORKER_PROVIDER_FILE`이다. Anthropic 제공자 예시에 쓰인 변수명은 `ANTHROPIC_API_KEY`다.
-- 검색 관련 변수명은 `WEB_SEARCH_PROVIDER`, `SEARXNG_BASE_URL`, `BRAVE_API_KEY`, `TAVILY_API_KEY`다. 로그·스크린샷·지원 요청에 실제 값을 붙이지 않는다.
+### 2.2 설치 절차
 
-## 2. 게시 결과를 읽는 순서
+```bash
+# 1. 저장소 진입 및 Python 가상환경·의존성 설치
+cd base-harness
+uv sync --locked --extra browser
 
-### 판정과 검증 등급
+# 2. (브라우저 검증 사용 시) Playwright Chromium 설치
+uv run --locked --extra browser python -m playwright install chromium
 
-`PASS`, `FAIL`, `REVIEW`는 판정이고 [assurance-1](../../src/base_harness/verdict_tiers.py)은 그 근거를 분류한다. 실행 종료와 목표 달성 여부는 게시 정산에서 확인한다. [보고서 생성기](../../src/base_harness/report/exporter.py)는 실행 상태(`status`), 목표 결과(`objective_outcome`), 판정(`settlement.assessment`)을 각각 표시한다. `2b81ebca`는 순서대로 `completed` · `incomplete` · `incomplete`이고 `9862463f`는 `failed` · `failed` · `incomplete`다.
+# 3. 프런트엔드 의존성 설치
+cd artex-web
+npm install
+cd ..
+```
 
-| 등급 | 근거와 해석 |
-| --- | --- |
-| `specialist_verifier` | 호스트가 전용 검증기의 결과와 증거를 대조했다. 확인된 표본과 범위까지만 인정한다 |
-| `host_contract` | 호스트 계약 항목에 대한 판정이다. 개별 발견 기록의 등급과 구분한다 |
-| `llm_assessed` | 증거 요건을 충족한 모델 평가다. 검증기 확인 여부와 분리하여 검토한다 |
-| `unassessed` | 미평가 또는 근거가 부족한 REVIEW다. 호스트가 채택하지 않은 모델 제안도 포함한다 |
+### 2.3 환경 변수 및 API 키 설정 (`.env`)
 
-### Web UI 카드와 필터
+프로젝트 루트에 `.env` 파일을 생성해 사용할 모델 프로바이더의 키를 등록합니다. (`.env`는 Git 추적 제외 대상이며, 외부 공유·문서 첨부를 금지합니다.)
 
-- **결과 요약**의 확정 FAIL을 먼저 연다. 검증 등급과 재검증 상태를 함께 확인한다. `not_run`은 추가 재검증을 하지 않았다는 뜻이다.
-- **LLM · Judge FAIL / AI 추정** 카드는 미승인 후보(`AI_CANDIDATE`), LLM FAIL과 Judge FAIL을 합쳐 보여 준다. 같은 문제를 두 계층이 지적할 수 있다. 카드 숫자를 고유 결함 수로 옮기지 않는다.
-- **LLM FAIL** 필터는 결과 요약 표에서 모델 FAIL과 미승인 후보를 보여 준다. 현 버전은 필터 숫자에 미승인 후보를 더하지 않아 표시 행 수가 다를 수 있다. Judge 결과는 별도 **Layer 3 사후 AI 판정**에서 읽는다.
-- **REVIEW**는 후속 판정으로 대체된 건수와 미해결 건수를 구별한다. **PASS**를 검토할 때도 모델 평가와 검증기 확인을 구분한다.
+| 환경 변수 | 용도 | 비고 |
+| :--- | :--- | :--- |
+| `ANTHROPIC_API_KEY` | Anthropic Claude API (Mythos 5.2, Opus 5.5 등) | `providers/anthropic-*.json`에서 참조 |
+| `OPENAI_API_KEY` | OpenAI API | `providers/openai-*.json`에서 참조 |
+| `OPENROUTER_API_KEY` | OpenRouter 경유 모델 | OpenRouter 프로바이더 사용 시 |
+| `WEB_SEARCH_PROVIDER` | 워커 웹 검색 백엔드 (`searxng`, `brave`, `tavily` 등) | 선택 사항 |
+| `SEARXNG_BASE_URL` / `BRAVE_API_KEY` / `TAVILY_API_KEY` | 선택된 웹 검색 백엔드 접속 정보 | 선택 사항 |
 
-화면의 분류와 필터 구현은 [요약 컴포넌트](../../artex-web/src/components/harness-report/published-report.tsx)와 [보고서 해석기](../../artex-web/src/lib/harness-report.ts)에 있다.
+> **팁**: Claude Code CLI(`providers/claude-cli-*.json`)를 사용하면 별도 API 키 없이 로컬 Claude Code 인증으로 실행할 수 있으며, 한도 소진 시 Anthropic API로 자동 전환하는 폴백 체인(`providers/claude-cli-opus-5-5-api-fallback.json`)도 기본 제공됩니다.
 
-### 기준표·증거·사후 심사
+---
 
-**점검 기준표**에서는 항목 ID별 판정을 읽는다. `supporting_evidence`에는 같은 점검 계열의 참고 기록이 포함될 수 있다. 호스트가 항목에 귀속한 근거를 확인하고, `NOT_APPLICABLE`은 적용 대상에서 분리한다. 한 항목에 여러 발견이 연결되므로 행 수와 발견 수는 다르다.
+## 3. 웹 UI 실행 및 사용법 (가장 쉬운 방법)
 
-**취약점·증거**에서 게시된 참조를 확인한다. 기록 프록시가 남긴 거래의 마스킹된 공개 사본과 승인된 원본은 열람 범위가 다르다. 트래픽 탭의 일부 페이지나 일부 응답만 확인했다면 검토 범위도 그만큼으로 제한한다. 공유 시 실행 ID·리비전·발견 ID만 남기고 원문은 복사하지 않는다.
+### 3.1 서버 일괄 기동
 
-**Layer 3**는 심사 대상 수, 상한 제외 수, 판정과 보류 사유를 확인한다. Judge의 의견은 게시 정산·종료 코드·확정 집계를 바꾸지 않는다. 미실행, 적격 항목 없음, 심사 실패를 각각 구분한다.
+```bash
+./start-server.sh
+```
 
-### 토큰 통계
+기동이 완료되면 아래 서비스가 로컬에서 함께 실행됩니다.
 
-[보고서 생성기](../../src/base_harness/report/summary.py)는 사용량이 있을 때 **LLM 토큰 사용 통계**를 표시한다. 역할 표의 전체는 계획기와 워커의 합이다. 출력은 입력에 더하고 캐시 읽기·쓰기는 입력에 포함한다. 적중률은 캐시 읽기 ÷ 입력, 역할 비중은 역할 합계 ÷ 전체 합계다.
+| 서비스 | 기본 주소 | 역할 |
+| :--- | :--- | :--- |
+| **Labbit Loop Web UI** | `http://127.0.0.1:3000/` | 작업 생성·실행·중지, 실시간 인텐트 그래프, 보고서 열람 및 HTML/DOCX 다운로드 |
+| **보관본 조회 뷰어** | `http://127.0.0.1:3000/function/archive/` | 기존 실행 폴더(`runs/`)의 읽기 전용 보관본 열람 |
+| **작업 관리 서버 (`run-jobs-server`)** | `http://127.0.0.1:8766` | 작업 실행, 프로바이더·프로필 관리, 게시 보고서(JSON/MD/HTML/DOCX) 제공 |
+| **보관본 조회 서버 (`run-read-server`)** | `http://127.0.0.1:8765` | `HARNESS_READ_OUT_DIR`(기본 `runs`) 내 완료된 실행 기록 조회 |
+| **XSS 발화 수집기** | `http://127.0.0.1:8787` | 저장형/지연형 XSS 콜백 발화 증거 수집 |
 
-라운드 자료가 있을 때 **라운드별 토큰 사용량**에서 계획기·워커 입력과 출력, 캐시 비율, 라운드 합계를 확인한다. 이전 게시본에는 실행 정보 한 줄만 있을 수 있다. 누락된 통계를 0으로 채우지 않는다. Judge의 사용량과 구독료는 별도 회계 자료로 대조한다.
+다른 디렉터리의 실행 결과를 UI에서 보고 싶으면 환경 변수를 지정해 기동합니다.
 
-## 3. 설정 기록과 안전 경계
+```bash
+HARNESS_READ_OUT_DIR=/path/to/runs ./start-server.sh
+```
 
-| 항목 | 기록 해석 |
-| --- | --- |
-| `budgets.context_mode` | `legacy`는 기존 방식이며 별도 지정이 없을 때 기본값이다. `intent_lineage`는 작업 이력과 참조 관계를 선별해 전달한다. `pi_compaction`은 대화의 이전 부분을 요약하고 최근 구간을 보존한다 |
-| `worker_profiles` | `sandbox_recon`, `bola_idor`는 개별 프로필이고 `group:machine_oracle`, `group:browser_verify`는 그룹 선택자다. 실제 권한 감사에는 당시 호스트가 고정한 프로필·도구 기록을 사용한다 |
-| `write_policy` | 테스트 랩과 계정 범위를 확인한다. `allow`는 일반 쓰기, `allow_value_transfer`는 가치 이전 관련 별도 범위, `deny`는 거부 범위다. 허용 목록만으로 작업이 수행됐다고 판단할 수 없다 |
-| 예산 | [정책 파서](../../src/base_harness/policy/write_policy.py)의 `max_writes_total` 기본 300·상한 10,000회, `max_writes_per_path` 기본 20회·상한은 전체 한도, `max_body_bytes` 기본 16,384·상한 1,048,576바이트다. 파서 상한과 실행별 승인량을 구별한다 |
-| 모델 전환 | `fallback_provider_files`는 대체 제공자 순서, `failover_cooldown_s`는 장애 제공자의 재사용 대기 시간이다. 설정 존재만으로 전환을 입증할 수 없다 |
-| 프롬프트 캐시 | Anthropic의 `prompt_cache_ttl`에 쓰이는 `5m`과 `1h`는 각각 5분과 1시간이다. UI의 파일 조회 캐시와 별개다 |
+### 3.2 웹 UI 주요 화면 안내
 
-## 4. 문제별 확인표
+1. **프로바이더 설정 (`/system/llm`)**: 사용할 LLM 모델(Anthropic API, Claude Code CLI, OpenAI, vLLM 로컬 모델 등)과 API 키·연결 상태를 확인합니다.
+2. **작업 목록 및 새 점검 실행 (`/function/tasks`)**:
+   - 점검 대상 URL, 허용 호스트(`allowed_hosts`), 쓰기 정책(`write_policy`), 라운드·도구 호출 예산, 플래너/워커/심사자 모델을 선택해 실행을 시작합니다.
+   - 실행 중에는 **인텐트 그래프** 탭에서 라운드별 작업 흐름과 상태를 실시간으로 확인할 수 있습니다.
+3. **실행 상세 및 게시 보고서 (`/function/tasks/detail?runId=...`)**:
+   - 실행이 종료되면 **게시 보고서** 패널에 요약 카드, 취약점 표, 점검 기준표, 토큰 통계, 사후 Judge 결과가 표시됩니다.
+   - 패널 우측 상단의 버튼으로 정식 보고서를 즉시 열람·저장할 수 있습니다:
+     - **`HTML 보고서 보기`**: 새 탭에서 흑백 표 중심의 정식 HTML 보고서를 엽니다(취약점 ↔ 증거 양방향 앵커 및 인쇄/PDF 지원).
+     - **`HTML 다운로드`**: `<run_id>.rev-0000.html` 단일 파일로 저장합니다.
+     - **`DOCX 다운로드`**: Word·한컴·LibreOffice에서 바로 편집·제출할 수 있는 `<run_id>.rev-0000.docx` 파일로 저장합니다.
 
-| 증상 | 우선 확인할 사항 |
-| --- | --- |
-| 목록과 상세 결과가 다름 | 같은 실행 ID·폴더·리비전인지 대조한다. [작업 서버](../../src/base_harness/ui_jobs.py)는 종료된 일부 실행의 DB·WAL·유효 설정 파일 상태로 목록 캐시를 재사용한다. 보고서 파일만 수정해서는 게시 정산이 바뀌지 않는다 |
-| 판정을 조회할 수 없음 | 원본을 보존하고 백업 일관성과 리비전 유무를 확인한다. 조회 오류와 정상적인 `incomplete`를 분리해 인계한다 |
-| Claude Code CLI 한도 경고 | 429 또는 구독 한도 기록, 실제 제공자 전환 기록, 비용 증빙을 함께 대조한다. [폴백 구현](../../src/base_harness/model/failover.py)의 전환 조건과 개별 실행의 성공 여부를 구분한다 |
-| `web_search` 미사용 | [검색 모듈](../../src/base_harness/tools/web_search.py)의 설정 누락 또는 지정한 제공자의 가용성 문제로 분류한다. 고정된 제공자는 다른 백엔드로 자동 전환하지 않는다 |
-| Judge 수치가 다름 | 원본 리비전과 Judge의 `source_revision`, 대상 수, 상한 제외, 사유 코드를 비교한다. 의견의 중복은 [혼합 실행 사례](MYTHOS_OPUS_RUN_REPORT.md)처럼 별도 표로 남긴다 |
+---
+
+## 4. CLI 실행 및 운영 가이드
+
+대규모 장기 실험이나 자동화 파이프라인에서는 CLI(`run-plan`)를 직접 사용할 수 있습니다.
+
+### 4.1 주요 CLI 명령어
+
+| 명령어 | 설명 |
+| :--- | :--- |
+| `uv run --no-sync run-plan check <프리셋.json>` | 실험 설정·호스트 정책·예산 유효성만 사전 검증 (실제 요청 없음) |
+| `uv run --no-sync run-plan run <프리셋.json> [옵션]` | 실제 보안 점검 실행 (완료 후 `run.sqlite3` 게시 및 사후 Judge 실행) |
+| `uv run --no-sync run-plan status <런_디렉터리>` | 종료된 실행의 게시 정산(settlement)과 목표 결과를 JSON으로 조회 |
+| `uv run --no-sync run-judge --run-dir <런_디렉터리> --judge-provider-file <프로바이더.json>` | 종료된 실행에 대해 Layer 3 LLM Judge를 오프라인으로 별도 실행 |
+
+### 4.2 CLI 실행 예시
+
+```bash
+# 1) 설정 유효성 사전 확인 (네트워크 호출 없음)
+uv run --no-sync run-plan check experiments/local-baseline.json
+
+# 2) 플래너(Mythos 5.2 API) + 워커(Opus 5.5 CLI) 혼합 구성으로 점검 실행
+uv run --no-sync run-plan run \
+  experiments/bank-full-checklist-mythos-5-2-planner-opus-5-5-worker-hybrid.json \
+  --planner-provider-file providers/anthropic-claude-mythos-5-2-5m.json \
+  --worker-provider-file providers/claude-cli-opus-5-5-api-fallback.json \
+  --judge-provider-file providers/claude-cli-opus-5-5-api-fallback.json \
+  --auto-approve-in-scope \
+  --out-dir runs/experiments
+
+# 3) 종료된 실행의 상태 및 정산 확인
+uv run --no-sync run-plan status runs/experiments/<실행_디렉터리>
+```
+
+### 4.3 HTML / DOCX 보고서 CLI 생성
+
+이미 완료된 실행 디렉터리(`run.sqlite3` 포함, `judge/judge_assessment.json` 자동 연동)에서 언제든 독립형 보고서를 생성할 수 있습니다.
+
+```bash
+# 흑백 표 중심 HTML 보고서 생성 (취약점 [E-001] ↔ 증거 ↩ V-001 양방향 앵커 포함)
+.venv/bin/python -m base_harness.report.html_report \
+  --run-dir runs/experiments/<실행_디렉터리> \
+  --out report.html
+
+# Word(.docx) 보고서 생성 (앵커·접기 없이 인쇄·제출용 선형 표 구성)
+.venv/bin/python -m base_harness.report.docx_report \
+  --run-dir runs/experiments/<실행_디렉터리> \
+  --out report.docx
+```
+
+---
+
+## 5. 보고서 및 판정 결과 해석법
+
+Labbit Loop 보고서는 **판정(Verdict)** 과 **검증 등급(Assurance Tier)** 을 분리해 표시합니다. 두 축을 함께 읽어야 오탐 없이 결과를 정확히 해석할 수 있습니다.
+
+### 5.1 판정(Verdict)의 의미
+
+| 판정 | 의미 | 해석 주의사항 |
+| :--- | :--- | :--- |
+| **`FAIL`** | 점검 대상에서 취약점 또는 보안 설정 미흡이 확인됨 | 검증 등급이 `specialist_verifier`인지 `llm_assessed`인지 확인 |
+| **`PASS`** | **점검한 입력·경로·조건 범위**에서 안전함이 확인됨 | 서비스 전체의 무결점을 의미하지 않으며 확인된 표본 범위에 한정 |
+| **`REVIEW`** | 증거 부족, 도구 제약, 인증 미완료 등으로 판정 보류 | **`PASS`로 간주하지 않으며**, 후속 확인 또는 수동 검토 대상으로 관리 |
+
+### 5.2 검증 등급(Assurance Tier)의 의미
+
+| 등급 | 결정 주체 | 의미 |
+| :--- | :--- | :--- |
+| **`specialist_verifier`** | 호스트 전용 검증기 | `sqlmap`, `bola_verify_case`, Playwright XSS 실행 관측, 파일 다운로드 검증기 등 결정론적 호스트 검증기가 원시 HTTP/브라우저 증거를 대조해 확정 |
+| **`host_contract`** | 호스트 계약 점검기 | 사전 정의된 계약(Contract) 규칙을 저장된 트래픽에 대조해 판정 |
+| **`llm_assessed`** | 워커 LLM 또는 Layer 3 Judge | 저장된 HTTP 응답·헤더 증거를 바탕으로 모델이 평가 (보안 헤더 누락, 정보 노출 등 패시브/설정 항목) |
+| **`unassessed`** | 미확정 | 근거 부족으로 보류된 `REVIEW` 항목 |
+
+### 5.3 Web UI 요약 카드와 필터
+
+- **확정 FAIL**: `specialist_verifier` 등급으로 확정된 최우선 조치 대상입니다.
+- **LLM · Judge FAIL / AI 추정**: 본문 `llm_assessed FAIL`과 사후 `Layer 3 Judge FAIL`을 한눈에 모아 보여줍니다. 두 계층이 같은 항목을 중복 지적할 수 있으므로, 고유 결함 수는 상세 표와 Judge 섹션을 대조해 집계합니다.
+- **원클릭 필터**: 결과 요약 표 상단의 `전체` · `확정 FAIL` · `LLM FAIL` · `REVIEW` · `PASS` 버튼으로 원하는 등급만 즉시 걸러 볼 수 있습니다.
+- **LLM 토큰 사용 통계**: 역할별(전체 · 계획기 · 워커) 입력/캐시 읽기(적중률)/캐시 쓰기/출력 토큰과 라운드별 추이를 표로 제공합니다.
+
+---
+
+## 6. 주요 설정 옵션 및 안전 경계
+
+실험 프리셋 JSON(`experiments/*.json`)에서 핵심 동작과 안전 범위를 제어합니다.
+
+| 설정 항목 | 설명 |
+| :--- | :--- |
+| `target.allowed_hosts` | 요청을 허용할 대상 호스트 화이트리스트. 범위 밖 요청은 정책 가드가 사전 차단 |
+| `write_policy` | 상태 변경 요청(`POST`/`PUT`/`PATCH`/`DELETE`)의 허용 경로(`allow`), 금지 경로(`deny`), 허용 테스트 계정(`accounts`), 전체/경로별 호출 상한(`max_writes_total`, `max_writes_per_path`), 본문 크기 상한(`max_body_bytes`) 제어 |
+| `budgets.context_mode` | 컨텍스트 관리 방식 선택: `intent_lineage` (권장, 구조적 원장·의존성 기반), `pi_compaction` (시간순 대화 요약), `legacy` |
+| `worker_profiles` | 워커에 허용할 도구 묶음 지정 (`sandbox_recon`, `bola_idor`, `sqli_proof`, `xss_proof`, `file_download_proof`, `group:machine_oracle`, `group:browser_verify` 등) |
+| `fallback_provider_files` | 주 프로바이더 장애·한도 초과(HTTP 429 등) 시 자동 전환할 대체 프로바이더 목록 및 재사용 대기 시간(`failover_cooldown_s`) |
+| `prompt_cache_ttl` | Anthropic 프롬프트 캐시 유지 시간 (`"5m"` 또는 `"1h"`). 라운드 간격이 긴 플래너에는 `"1h"`가 유리 |
+
+---
+
+## 7. 자주 겪는 문제와 해결 방법
+
+| 증상 | 원인 및 해결 방법 |
+| :--- | :--- |
+| **웹 UI가 열리지 않거나 포트가 충돌함** | `ARTEX_UI_PORT`(기본 3000), `HARNESS_JOBS_PORT`(8766), `HARNESS_READ_PORT`(8765) 점유 프로세스를 확인하고 다른 포트를 지정해 재기동 |
+| **기존 CLI 실행 결과가 UI 목록에 안 보임** | `start-server.sh` 실행 시 `HARNESS_READ_OUT_DIR`이 해당 `runs` 폴더를 가리키는지 확인 |
+| **Claude Code CLI 한도 초과 오류** | `providers/claude-cli-opus-5-5-api-fallback.json`처럼 `fallback_provider_files`를 연결하고 `.env`에 `ANTHROPIC_API_KEY`를 설정하면 자동 전환됨 |
+| **실행 중인 `run.sqlite3` 복사 시 데이터 누락** | SQLite WAL 모드를 사용하므로 반드시 실행 종료 후 복사하거나 일관된 백업 도구(`sqlite3 .backup`)를 사용 |
+| **목표 결과(`objective_outcome`)가 `incomplete` / `failed`** | `FAIL` 취약점이 없어서가 아니라, 점검 기준표 중 미완료(`REVIEW`) 또는 미탐색 범위가 남아 있음을 의미. 보고서의 `미완료 작업` 및 `REVIEW` 사유 코드를 확인 |

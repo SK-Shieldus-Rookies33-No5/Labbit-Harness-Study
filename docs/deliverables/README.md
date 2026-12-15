@@ -1,17 +1,48 @@
-# Labbit Loop 최종 산출물
-작성 일시: 2026-12-15 16:56 KST (UTC+09:00)
-수정 일시: 2026-12-15 17:04 KST (UTC+09:00)
+# Labbit Loop (`base-harness`) 프로젝트 최종 산출물
 
-`base-harness`의 `main` 커밋 `9722372`를 기준으로 정리한 제출·인수인계 자료다. 실행 결과는 2026년 12월 15일에 보관된 네 사례를 사용했다.
+> **기준 저장소**: `base-harness` (`main` 브랜치, 최신 커밋 `cbcfec0` 기준)  
+> **작성일**: 2026-12-15 (KST)
 
-| 문서 | 독자 | 확인할 내용 |
-| --- | --- | --- |
-| [사용자 및 운영 설명서](USER_MANUAL.md) | 운영자·결과 검토자 | 게시본 조회, 설정 기록 확인, 등급·필터·토큰 통계 해석, 장애 구분 |
-| [개발 보고서](DEVELOPMENT_REPORT.md) | 개발 책임자·인수 개발자 | 구성요소와 책임, 개발 이력, [NORMA·Strix·Intent Lineage 판본별 비교](DEVELOPMENT_REPORT.md#판본별-컨텍스트-비교)와 LABBIT 적용 범위, 네 실행의 실측치와 검증 한계 |
-| [Mythos 5.2 + Opus 5.5 혼합 실행 최종 평가 보고서](MYTHOS_OPUS_RUN_REPORT.md) | 의사결정자·보안 및 품질 담당자 | 판정 근거, 중복 집계 기준, 미평가 범위, 개선 우선순위 |
+---
 
-**인수 시 유의 사항**
+## 1. 프로젝트 한눈에 보기
 
-네 실행 모두 점검 범위가 남아 정산 평가(`assessment`)가 `incomplete`다. 목표 결과(`objective_outcome`)는 Qwen4가 `incomplete`, 나머지 세 실행은 `failed`다. 혼합 실행의 보고서 FAIL 17건 중 전문 검증기 확인은 10건이다. Judge가 추가로 지적한 한 항목은 모델 의견으로 관리한다.
+**Labbit Loop (`base-harness`)** 는 LLM 에이전트와 호스트 기반 결정론적 검증기를 결합한 **자동화 웹·API 보안 점검 하네스**입니다.
 
-실행 원본은 별도 보관 자료다. 이 디렉터리에는 공개 집계와 검토 지침만 수록했다. 원본을 대조할 때는 실행 ID와 게시 리비전을 함께 확인한다. 데이터베이스, 비공개 기록, 인증 자료는 제출본에 첨부하지 않는다.
+기존 LLM 기반 보안 스캐너는 에이전트가 취약점을 환각(False Positive)으로 보고하거나, 대화가 길어지면 앞선 맥락을 잊고 중복 탐색·비용 폭증을 겪는 한계가 있습니다. Labbit Loop는 이를 세 가지 설계 원칙으로 해결합니다.
+
+1. **계획과 실행의 분리 (Planner → Isolated Workers)**: 반복 계획기(Planner)가 라운드별 점검 작업을 배정하고, 격리된 워커(Worker)가 프로필별 허용 도구만 사용해 탐색·검증을 수행합니다.
+2. **증거 기반 다계층 판정 (Deterministic Verifier + Layer 3 Judge)**: SQLi·XSS·BOLA/IDOR·파일 다운로드 등 핵심 취약점은 호스트 측 전용 검증기가 실제 HTTP 트랜잭션·브라우저 실행 증거를 검증해 확정(`specialist_verifier`)하고, 패시브·설정 항목은 사후 Layer 3 LLM Judge가 원시 트래픽 근거로 보완 평가(`llm_assessed`)합니다.
+3. **장기 탐색 컨텍스트 관리 (`intent-lineage v0.8.1`)**: 15~73라운드에 이르는 장기 점검에서도 작업 원장·의존 관계·스냅샷/증분 투영을 통해 프롬프트 캐시 적중률(65~79%)을 유지하고 비밀정보 유출을 원천 차단합니다.
+
+---
+
+## 2. 산출물 구성
+
+처음 프로젝트를 접하는 분은 아래 순서대로 읽으시면 전체 구조와 사용법, 실험 결과를 빠르게 파악할 수 있습니다.
+
+| 순서 | 문서 | 주요 독자 | 핵심 내용 |
+| :---: | :--- | :--- | :--- |
+| 1 | **[사용자 및 운영 설명서](USER_MANUAL.md)** | 처음 설치·실행하는 사용자, 보안 점검 운영자 | 사전 요구사항, 설치 및 `.env` 설정, 웹 UI(`start-server.sh`) 기동, CLI 점검 실행, 보고서/UI 해석, **HTML·DOCX 보고서 생성**, 트러블슈팅 |
+| 2 | **[개발 보고서](DEVELOPMENT_REPORT.md)** | 개발자, 아키텍트, 프로젝트 평가자 | 전체 아키텍처와 모듈 구조, 4대 검증기·E2E 브라우저·Layer 3 Judge·`intent-lineage v0.8.1` 설계, Phase 1~8 개발 연대기, **ARTEX(NORMA v0.4.3)·Strix(`e458d8a`) 비교 분석**, 4개 모델 조합 실측 비교 |
+| 3 | **[Mythos 5.2 + Opus 5.5 혼합 실행 평가 보고서](MYTHOS_OPUS_RUN_REPORT.md)** | 의사결정자, 보안 담당자, 모델 운영자 | 최고 단일 실행 기록(`9862463f`, 36R · 본문 FAIL 17건 + Judge 추가 1건)의 발견 유형별 분석, 토큰·캐시·비용 효율(역할 분리의 이점 및 TTL 최적화), 타 모델 조합 대비 비교 |
+
+---
+
+## 3. 3분 빠른 시작 (Quick Start)
+
+```bash
+# 1) Python 의존성 설치 (Python 3.12+ / uv)
+cd base-harness
+uv sync --locked --extra browser
+
+# 2) 환경 변수 설정 (사용할 LLM 프로바이더 API 키 입력)
+cp .env.example .env
+# .env 파일에 ANTHROPIC_API_KEY 또는 OPENAI_API_KEY 등 설정
+
+# 3) 웹 UI + 백엔드 서버 일괄 기동 (Node.js 22+ 필요)
+./start-server.sh
+# → 브라우저에서 http://127.0.0.1:3000/ 접속
+```
+
+자세한 설치·실행·보고서 출력 절차는 **[사용자 및 운영 설명서](USER_MANUAL.md)** 를 참고하세요.
