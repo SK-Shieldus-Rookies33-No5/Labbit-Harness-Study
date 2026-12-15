@@ -1,8 +1,8 @@
-"""Self-contained HTML report generator with bidirectional vulnerability ↔ evidence anchors.
+"""Self-contained monochrome HTML report generator with bidirectional evidence anchors.
 
-Renders secret-masked, XSS-safe HTML from either an in-memory ``EngineRunResult``,
-a published ``run-report.json`` payload, or a completed ``run_dir`` containing
-``run.sqlite3`` (and optional ``judge/judge_assessment.json``).
+Renders a formal, print-friendly, black-and-white table-based security report from either
+an in-memory ``EngineRunResult``, a published ``run-report.json`` payload, or a completed
+``run_dir`` containing ``run.sqlite3`` (and optional ``judge/judge_assessment.json``).
 """
 # ruff: noqa: E501
 
@@ -101,7 +101,7 @@ def _badge_html(category: str, verdict: str, tier: str) -> str:
     else:
         label = verdict or "UNKNOWN"
         css = "badge-muted"
-    tier_html = f' <span class="tier-tag">{_esc(tier)}</span>' if tier else ""
+    tier_html = f'<div class="tier-tag">{_esc(tier)}</div>' if tier else ""
     return f'<span class="badge {css}">{_esc(label)}</span>{tier_html}'
 
 
@@ -219,24 +219,24 @@ def _render_token_usage_section(report_doc: Mapping[str, Any]) -> str:
         if round_rows:
             round_block = (
                 '<details class="collapsible">'
-                f"<summary>라운드별 토큰 사용량 ({len(round_rows)}개 라운드)</summary>"
-                '<div class="table-wrap"><table class="data-table compact">'
+                f"<summary>라운드별 토큰 사용량 상세 ({len(round_rows)}개 라운드)</summary>"
+                '<div class="table-wrap"><table class="report-table compact">'
                 "<thead><tr>"
-                "<th>라운드</th><th class=\"num\">플래너 입력/캐시</th><th class=\"num\">플래너 출력</th>"
-                "<th class=\"num\">워커 입력/캐시</th><th class=\"num\">워커 출력</th>"
-                "<th class=\"num\">합계</th>"
+                '<th>라운드</th><th class="num">플래너 입력/캐시</th><th class="num">플래너 출력</th>'
+                '<th class="num">워커 입력/캐시</th><th class="num">워커 출력</th>'
+                '<th class="num">합계</th>'
                 "</tr></thead>"
                 f"<tbody>{''.join(round_rows)}</tbody>"
                 "</table></div></details>"
             )
 
     return (
-        '<section id="sec-tokens" class="card">'
-        "<h2>LLM 토큰 사용 통계</h2>"
-        '<div class="table-wrap"><table class="data-table">'
+        '<section id="sec-tokens" class="report-section">'
+        "<h2>2. LLM 토큰 사용 통계</h2>"
+        '<div class="table-wrap"><table class="report-table">'
         "<thead><tr>"
-        "<th>구분</th><th class=\"num\">입력 토큰</th><th class=\"num\">캐시 읽기 (적중률)</th>"
-        "<th class=\"num\">캐시 쓰기</th><th class=\"num\">출력 토큰</th><th class=\"num\">합계 (비중)</th>"
+        '<th>구분</th><th class="num">입력 토큰</th><th class="num">캐시 읽기 (적중률)</th>'
+        '<th class="num">캐시 쓰기</th><th class="num">출력 토큰</th><th class="num">합계 (비중)</th>'
         "</tr></thead>"
         f"<tbody>{''.join(rows_html)}</tbody>"
         "</table></div>"
@@ -285,7 +285,6 @@ def _render_judge_section(
         reason_code = str(item.get("reason_code", ""))
         rationale = str(item.get("rationale", ""))
 
-        # Collect linked evidence codes if the judge item cites transaction IDs present in snapshots
         linked_codes: list[str] = []
         seen_codes: set[str] = set()
         for cite_key in ("transaction_ids", "cited_transaction_ids", "evidence_transaction_ids"):
@@ -310,21 +309,21 @@ def _render_judge_section(
         cat = "llm_fail" if verdict == "FAIL" else verdict.lower()
         rows.append(
             f'<tr id="{j_anchor}">'
-            f'<td><strong>{j_code}</strong></td>'
-            f'<td>{_badge_html(cat, verdict, "judge")}</td>'
+            f'<td class="col-id"><strong>{j_code}</strong></td>'
+            f'<td class="col-badge">{_badge_html(cat, verdict, "judge")}</td>'
             f"<td><code>{_esc(check)}</code></td>"
             f"<td><code>{_esc(item_id)}</code></td>"
-            f"<td>{ev_chips}</td>"
-            f"<td>{_esc(confidence)} / <code>{_esc(reason_code)}</code></td>"
+            f'<td class="cell-ev">{ev_chips}</td>'
+            f"<td>{_esc(confidence)}<br><code>{_esc(reason_code)}</code></td>"
             f"<td>{_esc(rationale)}</td>"
             "</tr>"
         )
 
     body = (
-        '<div class="table-wrap"><table class="data-table">'
+        '<div class="table-wrap"><table class="report-table">'
         "<thead><tr>"
         "<th>번호</th><th>판정</th><th>점검 항목</th><th>항목 ID</th>"
-        "<th>증거</th><th>신뢰도 / 사유</th><th>근거 요약</th>"
+        "<th>증거 번호</th><th>신뢰도 / 사유</th><th>근거 요약</th>"
         "</tr></thead>"
         f"<tbody>{''.join(rows)}</tbody>"
         "</table></div>"
@@ -333,9 +332,9 @@ def _render_judge_section(
     )
 
     section_html = (
-        '<section id="sec-judge" class="card">'
-        "<h2>Layer 3 · LLM 근거 기반 사후 판정 (참고용)</h2>"
-        '<p class="notice">'
+        '<section id="sec-judge" class="report-section">'
+        "<h2>5. Layer 3 · LLM 근거 기반 사후 판정 (참고용)</h2>"
+        '<p class="section-note">'
         f"FAIL <strong>{fail_count}</strong>건 · REVIEW <strong>{review_count}</strong>건 · "
         f"PASS <strong>{pass_count}</strong>건 "
         f"(심사 대상 {int(summary.get('eligible_items', len(assessments)) or 0)}건). "
@@ -352,7 +351,7 @@ def render_report_html_from_payload(
     *,
     judge_doc: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render a self-contained, XSS-safe, secret-masked HTML report from a report JSON dict."""
+    """Render a self-contained, monochrome, XSS-safe HTML report from a report JSON dict."""
     doc = mask_export_mapping(report_doc)
     judge_masked = mask_export_mapping(judge_doc) if isinstance(judge_doc, Mapping) else None
 
@@ -410,18 +409,17 @@ def render_report_html_from_payload(
     # Sort vulnerabilities: Verified FAIL -> LLM FAIL -> REVIEW -> PASS
     sorted_vulns = sorted(enumerate(vulns_list), key=_sort_key_vuln)
 
-    # Register any snapshot_ids referenced by vulnerabilities that weren't in evidence_snapshots
     for _orig_idx, v in sorted_vulns:
         for sid in v.get("snapshot_ids") or ():
             sid_str = str(sid)
             if sid_str and sid_str not in sid_to_code:
                 _register_snapshot(sid_str, None)
 
-    # 2. Build vulnerability rows, detail cards, and reverse evidence->vuln index
+    # 2. Build vulnerability summary rows, detail specification tables, and reverse index
     ev_backrefs: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
     counts = {"verified_fail": 0, "llm_fail": 0, "review": 0, "pass": 0, "other": 0}
     summary_rows_html: list[str] = []
-    detail_cards_html: list[str] = []
+    detail_tables_html: list[str] = []
 
     for seq, (_orig_idx, v) in enumerate(sorted_vulns, start=1):
         v_code = f"V-{seq:03d}"
@@ -465,67 +463,74 @@ def render_report_html_from_payload(
                 for code in ev_codes
             )
         else:
-            row_chips = '<span class="muted">없음</span>'
+            row_chips = '<span class="muted">-</span>'
             card_chips = '<span class="muted">연결된 저장 HTTP 증거 없음</span>'
 
         badge = _badge_html(category, verdict, tier)
         summary_rows_html.append(
             f'<tr id="{row_anchor}" data-cat="{category}">'
-            f'<td><a class="vuln-id-link" href="#{v_anchor}"><strong>{v_code}</strong></a></td>'
-            f"<td>{badge}</td>"
+            f'<td class="col-id"><a class="id-link" href="#{v_anchor}"><strong>{v_code}</strong></a></td>'
+            f'<td class="col-badge">{badge}</td>'
             f"<td><code>{_esc(check)}</code></td>"
-            f'<td class="cell-title"><a href="#{v_anchor}">{_esc(title)}</a>'
+            f'<td class="cell-title"><a href="#{v_anchor}"><strong>{_esc(title)}</strong></a>'
             f'<div class="cell-target"><code>{_esc(target)}</code></div></td>'
             f'<td class="cell-ev">{row_chips}</td>'
             f"<td><code>{_esc(reason_code) if reason_code else '-'}</code></td>"
             "</tr>"
         )
 
-        # Detail card
+        # Formal monochrome specification table per vulnerability
+        extra_rows: list[str] = []
+        if remediation:
+            extra_rows.append(
+                f'<tr><th>개선 권고</th><td colspan="3" class="pre-cell">{_esc(remediation)}</td></tr>'
+            )
         missing_ev = finding.get("missing_evidence")
-        missing_html = ""
         if isinstance(missing_ev, list) and missing_ev:
             items = "".join(f"<li>{_esc(m)}</li>" for m in missing_ev)
-            missing_html = f'<div class="kv"><h4>누락 증거</h4><ul>{items}</ul></div>'
+            extra_rows.append(
+                f'<tr><th>누락 증거</th><td colspan="3"><ul class="compact-list">{items}</ul></td></tr>'
+            )
 
-        remediation_html = (
-            f'<div class="kv"><h4>개선 권고</h4><p>{_esc(remediation)}</p></div>'
-            if remediation
-            else ""
-        )
-
-        detail_cards_html.append(
-            f'<article id="{v_anchor}" class="vuln-card cat-{category}" data-cat="{category}">'
-            '<header class="vuln-card-head">'
-            '<div class="vuln-head-left">'
-            f'<span class="vuln-num">{v_code}</span>'
-            f"{badge}"
-            f'<h3 class="vuln-title">{_esc(title)}</h3>'
+        detail_tables_html.append(
+            f'<article id="{v_anchor}" class="vuln-card spec-block" data-cat="{category}">'
+            '<div class="spec-caption">'
+            f'<div class="spec-caption-left"><span class="doc-num">{v_code}</span>'
+            f'{badge}<span class="spec-title">{_esc(title)}</span></div>'
+            '<div class="spec-caption-right">'
+            f'<a class="mini-link" href="#{row_anchor}">↑ 요약표</a>'
             "</div>"
-            '<div class="vuln-head-right">'
-            f'<span class="ev-label">증거:</span> {card_chips}'
-            f'<a class="mini-link" href="#{row_anchor}" title="요약 표로 이동">↑ 요약표</a>'
             "</div>"
-            "</header>"
-            '<div class="vuln-meta">'
-            f"<span><strong>항목:</strong> <code>{_esc(check)}</code></span>"
-            f"<span><strong>대상:</strong> <code>{_esc(target)}</code></span>"
-            f"<span><strong>ID:</strong> <code>{_esc(vuln_id)}</code></span>"
-            f"<span><strong>작업:</strong> <code>{_esc(intent_id)}</code></span>"
-            f"<span><strong>상태/재검증:</strong> <code>{_esc(v_status)}</code> / <code>{_esc(reval_status)}</code></span>"
-            + (f"<span><strong>사유 코드:</strong> <code>{_esc(reason_code)}</code></span>" if reason_code else "")
-            + "</div>"
-            f'<div class="kv"><h4>판정 근거</h4><p>{_esc(rationale) or "<span class=muted>기록 없음</span>"}</p></div>'
-            f"{remediation_html}"
-            f"{missing_html}"
+            '<table class="spec-table">'
+            "<tbody>"
+            "<tr>"
+            f'<th>점검 항목</th><td><code>{_esc(check)}</code></td>'
+            f'<th>사유 코드</th><td><code>{_esc(reason_code) if reason_code else "-"}</code></td>'
+            "</tr>"
+            "<tr>"
+            f'<th>점검 대상</th><td colspan="3"><code>{_esc(target)}</code></td>'
+            "</tr>"
+            "<tr>"
+            f'<th>취약점 ID / 작업</th><td><code>{_esc(vuln_id)}</code> / <code>{_esc(intent_id)}</code></td>'
+            f'<th>상태 / 재검증</th><td><code>{_esc(v_status)}</code> / <code>{_esc(reval_status)}</code></td>'
+            "</tr>"
+            "<tr>"
+            f'<th>연결 증거 번호</th><td colspan="3">{card_chips}</td>'
+            "</tr>"
+            "<tr>"
+            f'<th>판정 근거</th><td colspan="3" class="pre-cell">{_esc(rationale) or "<span class=muted>기록 없음</span>"}</td>'
+            "</tr>"
+            f"{''.join(extra_rows)}"
+            "</tbody>"
+            "</table>"
             "</article>"
         )
 
-    # 3. Render optional Layer 3 Judge section (adds any judge->evidence backrefs)
+    # 3. Render optional Layer 3 Judge section
     judge_html, judge_fail_count = _render_judge_section(judge_masked, tx_to_ev_codes, ev_backrefs)
 
-    # 4. Render Evidence Appendix with back-anchors to referencing vulnerabilities
-    evidence_cards_html: list[str] = []
+    # 4. Render Evidence Appendix as formal monochrome specification tables with back-anchors
+    evidence_tables_html: list[str] = []
     for sid, code in sid_to_code.items():
         snap = code_to_snap.get(code)
         backrefs = ev_backrefs.get(code, [])
@@ -559,73 +564,86 @@ def render_report_html_from_payload(
             if len(resp_body) > _MAX_BODY_PREVIEW_CHARS:
                 resp_body = resp_body[:_MAX_BODY_PREVIEW_CHARS] + "\n… (표시 길이 제한으로 생략됨)"
 
-            http_line = (
-                f'<div class="http-line">'
-                f'<span class="http-method">{_esc(method or "HTTP")}</span> '
-                f'<code class="http-url">{_esc(url or "(URL 기록 없음)")}</code>'
-                + (f' <span class="http-status">→ {_esc(status_txt)}</span>' if status_txt else "")
-                + "</div>"
+            http_summary = (
+                f"<strong>{_esc(method or 'HTTP')}</strong> "
+                f"<code>{_esc(url or '(URL 기록 없음)')}</code>"
+                + (f" → <strong>{_esc(status_txt)}</strong>" if status_txt else "")
             )
 
-            cite_bits: list[str] = []
-            if field:
-                cite_bits.append(f"<span><strong>근거 필드:</strong> <code>{_esc(field)}</code></span>")
-            if quote:
-                cite_bits.append(f"<span><strong>인용:</strong> <code>{_esc(quote[:400])}</code></span>")
+            cite_rows: list[str] = []
+            if field or quote:
+                cite_rows.append(
+                    "<tr>"
+                    f'<th>근거 필드</th><td><code>{_esc(field) if field else "-"}</code></td>'
+                    f'<th>인용 발췌</th><td><code>{_esc(quote[:400]) if quote else "-"}</code></td>'
+                    "</tr>"
+                )
             if note:
-                cite_bits.append(f"<span><strong>메모:</strong> {_esc(note)}</span>")
-            cite_html = f'<div class="ev-cite">{" ".join(cite_bits)}</div>' if cite_bits else ""
+                cite_rows.append(f'<tr><th>메모</th><td colspan="3">{_esc(note)}</td></tr>')
 
-            req_pre = ""
+            raw_blocks: list[str] = []
             if req_headers or req_body:
                 trunc_tag = " (수집 중 잘림)" if req_trunc else ""
                 req_text = "\n\n".join(p for p in (req_headers, req_body) if p)
-                req_pre = (
+                raw_blocks.append(
                     '<details class="collapsible">'
-                    f"<summary>요청 상세 (Request Headers / Body){trunc_tag}</summary>"
+                    f"<summary>요청 원문 보기 (Request Headers / Body){trunc_tag}</summary>"
                     f'<pre class="code-box">{_esc(req_text)}</pre>'
                     "</details>"
                 )
-            resp_pre = ""
             if resp_headers or resp_body:
                 trunc_tag = " (수집 중 잘림)" if resp_trunc else ""
                 resp_text = "\n\n".join(p for p in (resp_headers, resp_body) if p)
-                resp_pre = (
+                raw_blocks.append(
                     '<details class="collapsible">'
-                    f"<summary>응답 상세 (Response Headers / Body){trunc_tag}</summary>"
+                    f"<summary>응답 원문 보기 (Response Headers / Body){trunc_tag}</summary>"
                     f'<pre class="code-box">{_esc(resp_text)}</pre>'
                     "</details>"
                 )
-
-            meta_html = (
-                '<div class="ev-meta">'
-                f"<span><strong>snapshot_id:</strong> <code>{_esc(sid)}</code></span>"
-                f"<span><strong>call_id:</strong> <code>{_esc(call_id)}</code></span>"
-                f"<span><strong>transaction_id:</strong> <code>{_esc(tx_id)}</code></span>"
-                "</div>"
+            raw_row = (
+                f'<tr><th>HTTP 원문</th><td colspan="3">{"".join(raw_blocks)}</td></tr>'
+                if raw_blocks
+                else ""
             )
-            body_html = f"{http_line}{meta_html}{cite_html}{req_pre}{resp_pre}"
+
+            ev_rows_html = (
+                "<tr>"
+                f'<th>참조 취약점</th><td colspan="3">{back_links_html}</td>'
+                "</tr>"
+                "<tr>"
+                f'<th>HTTP 요약</th><td colspan="3">{http_summary}</td>'
+                "</tr>"
+                "<tr>"
+                f'<th>call_id</th><td><code>{_esc(call_id) or "-"}</code></td>'
+                f'<th>transaction_id</th><td><code>{_esc(tx_id) or "-"}</code></td>'
+                "</tr>"
+                f"{''.join(cite_rows)}"
+                f"{raw_row}"
+            )
         else:
-            body_html = (
-                '<div class="ev-meta">'
-                f"<span><strong>snapshot_id:</strong> <code>{_esc(sid)}</code></span>"
-                "</div>"
-                '<p class="muted">저장된 HTTP 스냅샷 본문이 이 보고서에 포함되어 있지 않습니다.</p>'
+            ev_rows_html = (
+                "<tr>"
+                f'<th>참조 취약점</th><td colspan="3">{back_links_html}</td>'
+                "</tr>"
+                "<tr>"
+                '<th>상태</th><td colspan="3" class="muted">저장된 HTTP 스냅샷 본문이 이 보고서에 포함되어 있지 않습니다.</td>'
+                "</tr>"
             )
 
-        evidence_cards_html.append(
-            f'<article id="evidence-{code}" class="ev-card">'
-            '<header class="ev-card-head">'
-            f'<div class="ev-head-left"><span class="ev-num">{code}</span>'
+        evidence_tables_html.append(
+            f'<article id="evidence-{code}" class="ev-card spec-block">'
+            '<div class="spec-caption">'
+            f'<div class="spec-caption-left"><span class="doc-num ev-num">{code}</span>'
             f'<code class="ev-sid">{_esc(sid)}</code></div>'
-            '<div class="ev-head-right">'
+            '<div class="spec-caption-right">'
             '<button type="button" class="btn-return hidden" data-return-btn '
             'title="방금 클릭한 취약점으로 돌아가기">↩ 방금 본 위치로</button>'
-            f'<a class="mini-link" href="#sec-vulns">↑ 취약점 목록</a>'
+            '<a class="mini-link" href="#sec-vulns">↑ 취약점 목록</a>'
             "</div>"
-            "</header>"
-            f'<div class="ev-backrefs"><span class="back-label">참조 취약점:</span> {back_links_html}</div>'
-            f"{body_html}"
+            "</div>"
+            '<table class="spec-table">'
+            f"<tbody>{ev_rows_html}</tbody>"
+            "</table>"
             "</article>"
         )
 
@@ -633,9 +651,9 @@ def render_report_html_from_payload(
     token_section_html = _render_token_usage_section(doc)
 
     vuln_table_html = (
-        '<div class="table-wrap"><table class="data-table" id="vuln-table">'
+        '<div class="table-wrap"><table class="report-table" id="vuln-table">'
         "<thead><tr>"
-        "<th>번호</th><th>판정</th><th>점검 항목</th><th>제목 / 대상</th>"
+        "<th>번호</th><th>판정</th><th>점검 항목</th><th>취약점 제목 및 점검 대상</th>"
         "<th>증거 번호</th><th>사유 코드</th>"
         "</tr></thead>"
         f"<tbody>{''.join(summary_rows_html)}</tbody>"
@@ -645,73 +663,68 @@ def render_report_html_from_payload(
     )
 
     detail_section_body = (
-        "".join(detail_cards_html)
-        if detail_cards_html
+        "".join(detail_tables_html)
+        if detail_tables_html
         else '<p class="muted">기록된 취약점 상세가 없습니다.</p>'
     )
     evidence_section_body = (
-        "".join(evidence_cards_html)
-        if evidence_cards_html
+        "".join(evidence_tables_html)
+        if evidence_tables_html
         else '<p class="muted">저장된 증거 스냅샷이 없습니다.</p>'
     )
 
-    nav_judge = '<a href="#sec-judge">사후 Judge</a>' if judge_html else ""
-    nav_tokens = '<a href="#sec-tokens">토큰 통계</a>' if token_section_html else ""
+    nav_judge = '<a href="#sec-judge">5. 사후 Judge</a>' if judge_html else ""
+    nav_tokens = '<a href="#sec-tokens">2. 토큰 통계</a>' if token_section_html else ""
+    ev_sec_num = "6" if judge_html else "5"
 
     return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>보안 점검 보고서 · {_esc(run_id)}</title>
+<title>웹·API 보안 점검 결과 보고서 · {_esc(run_id)}</title>
 <style>
 :root {{
-  --bg: #f8fafc;
+  --ink: #111111;
+  --ink-sub: #444444;
+  --muted: #666666;
+  --border: #cccccc;
+  --border-strong: #111111;
   --surface: #ffffff;
-  --border: #e2e8f0;
-  --text: #0f172a;
-  --muted: #64748b;
-  --primary: #2563eb;
-  --primary-soft: #eff6ff;
-  --fail: #dc2626;
-  --fail-bg: #fef2f2;
-  --llm-fail: #d97706;
-  --llm-fail-bg: #fffbeb;
-  --review: #4f46e5;
-  --review-bg: #eef2ff;
-  --pass: #15803d;
-  --pass-bg: #f0fdf4;
+  --head-bg: #f3f3f3;
+  --zebra: #fafafa;
+  --code-bg: #f5f5f5;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Roboto, sans-serif;
+  --sans: "Pretendard", "Noto Sans KR", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }}
 * {{ box-sizing: border-box; }}
 html {{ scroll-behavior: smooth; }}
 body {{
   margin: 0;
   font-family: var(--sans);
-  background: var(--bg);
-  color: var(--text);
-  line-height: 1.55;
-  font-size: 14px;
+  background: #f0f0f0;
+  color: var(--ink);
+  line-height: 1.6;
+  font-size: 13.5px;
 }}
-a {{ color: var(--primary); text-decoration: none; }}
-a:hover {{ text-decoration: underline; }}
+a {{ color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }}
+a:hover {{ background: #eaeaea; }}
 code {{
   font-family: var(--mono);
   font-size: 0.88em;
-  background: #f1f5f9;
-  padding: 1px 5px;
-  border-radius: 4px;
+  background: var(--code-bg);
+  border: 1px solid #e2e2e2;
+  padding: 1px 4px;
+  border-radius: 2px;
   word-break: break-all;
 }}
 .topbar {{
   position: sticky;
   top: 0;
   z-index: 50;
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--border);
-  padding: 10px 20px;
+  background: #ffffff;
+  border-bottom: 2px solid var(--border-strong);
+  padding: 9px 24px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -720,7 +733,8 @@ code {{
 }}
 .topbar-title {{
   font-weight: 700;
-  font-size: 15px;
+  font-size: 14px;
+  letter-spacing: -0.01em;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -729,371 +743,404 @@ code {{
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  font-size: 13px;
+  gap: 14px;
+  font-size: 12.5px;
 }}
+.topbar-nav a {{ text-decoration: none; font-weight: 600; color: var(--ink-sub); }}
+.topbar-nav a:hover {{ color: var(--ink); text-decoration: underline; background: none; }}
 .btn-print {{
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  padding: 5px 10px;
-  border-radius: 6px;
-  cursor: pointer;
-  font-size: 12px;
-}}
-.btn-print:hover {{ background: #f1f5f9; }}
-.container {{
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}}
-.card {{
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 18px 20px;
-  scroll-margin-top: 68px;
-}}
-.card h2 {{
-  margin: 0 0 12px;
-  font-size: 17px;
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 8px;
-}}
-.kpi-grid {{
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px;
-  margin-bottom: 14px;
-}}
-.kpi {{
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px 14px;
-  background: #f8fafc;
-}}
-.kpi-label {{ font-size: 12px; color: var(--muted); }}
-.kpi-val {{ font-size: 24px; font-weight: 700; margin-top: 2px; }}
-.kpi.fail {{ background: var(--fail-bg); border-color: #fecaca; color: var(--fail); }}
-.kpi.llm-fail {{ background: var(--llm-fail-bg); border-color: #fde68a; color: var(--llm-fail); }}
-.kpi.review {{ background: var(--review-bg); border-color: #c7d2fe; color: var(--review); }}
-.kpi.pass {{ background: var(--pass-bg); border-color: #bbf7d0; color: var(--pass); }}
-.meta-grid {{
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 8px 16px;
-  font-size: 13px;
-}}
-.meta-item strong {{ color: var(--muted); font-weight: 600; margin-right: 4px; }}
-.objective-box {{
-  margin-top: 12px;
-  padding: 10px 12px;
-  background: #f8fafc;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font-size: 13px;
-  white-space: pre-wrap;
-}}
-.filter-bar {{
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 12px;
-}}
-.filter-btn {{
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  padding: 5px 11px;
-  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  color: var(--ink);
+  padding: 4px 10px;
+  border-radius: 2px;
   cursor: pointer;
   font-size: 12px;
   font-weight: 600;
 }}
-.filter-btn.active {{
-  background: var(--primary);
-  border-color: var(--primary);
-  color: #ffffff;
+.btn-print:hover {{ background: var(--ink); color: #ffffff; }}
+.page {{
+  max-width: 1120px;
+  margin: 24px auto 48px;
+  background: var(--surface);
+  border: 1px solid #d4d4d4;
+  padding: 40px 44px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
+}}
+.doc-header {{
+  border-bottom: 2px solid var(--border-strong);
+  padding-bottom: 18px;
+  margin-bottom: 28px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 12px;
+}}
+.doc-header h1 {{
+  margin: 0;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}}
+.doc-subtitle {{
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}}
+.doc-meta-right {{
+  text-align: right;
+  font-size: 12px;
+  color: var(--ink-sub);
+}}
+.report-section {{
+  margin-bottom: 34px;
+  scroll-margin-top: 64px;
+}}
+.report-section h2 {{
+  margin: 0 0 12px;
+  font-size: 16px;
+  font-weight: 700;
+  padding-bottom: 6px;
+  border-bottom: 1.5px solid var(--border-strong);
+}}
+.section-note {{
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  background: var(--zebra);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  font-size: 12.5px;
+  color: var(--ink-sub);
 }}
 .table-wrap {{ overflow-x: auto; }}
-.data-table {{
+.report-table, .spec-table {{
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
+  border-top: 2px solid var(--border-strong);
+  border-bottom: 1.5px solid var(--border-strong);
 }}
-.data-table th, .data-table td {{
-  border-bottom: 1px solid var(--border);
-  padding: 8px 10px;
+.report-table th, .report-table td,
+.spec-table th, .spec-table td {{
+  border: 1px solid var(--border);
+  padding: 7px 10px;
   text-align: left;
   vertical-align: top;
 }}
-.data-table th {{
-  background: #f8fafc;
-  font-weight: 600;
-  color: var(--muted);
-  white-space: nowrap;
-}}
-.data-table .num {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}
-.data-table .row-total {{ background: #f8fafc; }}
-.data-table tr:target {{
-  background: #eff6ff;
-  outline: 2px solid var(--primary);
-}}
-.cell-target {{ margin-top: 3px; font-size: 12px; color: var(--muted); }}
-.cell-ev {{ white-space: nowrap; }}
-.badge {{
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
+.report-table th {{
+  background: var(--head-bg);
   font-weight: 700;
+  color: var(--ink);
   white-space: nowrap;
 }}
-.badge-fail {{ background: var(--fail-bg); color: var(--fail); border: 1px solid #fecaca; }}
-.badge-llm-fail {{ background: var(--llm-fail-bg); color: var(--llm-fail); border: 1px solid #fde68a; }}
-.badge-review {{ background: var(--review-bg); color: var(--review); border: 1px solid #c7d2fe; }}
-.badge-pass {{ background: var(--pass-bg); color: var(--pass); border: 1px solid #bbf7d0; }}
-.badge-muted {{ background: #f1f5f9; color: var(--muted); border: 1px solid var(--border); }}
-.tier-tag {{
-  display: inline-block;
-  margin-left: 4px;
-  font-size: 11px;
-  color: var(--muted);
-  font-family: var(--mono);
+.report-table tbody tr:nth-child(even) {{ background: var(--zebra); }}
+.report-table .row-total {{ background: var(--head-bg) !important; font-weight: 700; }}
+.report-table .num {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+.report-table tr:target {{
+  background: #e9e9e9 !important;
+  outline: 2px solid var(--border-strong);
 }}
-.ev-chip {{
-  display: inline-block;
-  padding: 2px 7px;
-  margin: 1px 3px 1px 0;
-  border-radius: 5px;
-  background: var(--primary-soft);
-  border: 1px solid #bfdbfe;
-  color: var(--primary);
-  font-family: var(--mono);
-  font-size: 12px;
+.kpi-table th, .kpi-table td {{ text-align: center; }}
+.kpi-table td {{ font-size: 18px; font-weight: 800; padding: 10px 8px; }}
+.spec-table {{
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+}}
+.spec-table th {{
+  width: 145px;
+  background: var(--head-bg);
   font-weight: 700;
+  color: var(--ink);
   white-space: nowrap;
 }}
-.ev-chip:hover {{
-  background: var(--primary);
-  color: #ffffff;
-  text-decoration: none;
+.spec-block {{
+  margin-bottom: 18px;
+  scroll-margin-top: 68px;
 }}
-.back-chip {{
-  display: inline-block;
-  padding: 2px 8px;
-  margin: 2px 4px 2px 0;
-  border-radius: 5px;
-  background: #f1f5f9;
-  border: 1px solid #cbd5e1;
-  color: #1e293b;
-  font-size: 12px;
-  font-weight: 600;
+.spec-block:target {{
+  outline: 2px solid var(--border-strong);
+  outline-offset: 3px;
+  background: #f5f5f5;
 }}
-.back-chip:hover {{
-  background: #1e293b;
-  color: #ffffff;
-  text-decoration: none;
-}}
-.btn-return {{
-  border: 1px solid #93c5fd;
-  background: var(--primary-soft);
-  color: var(--primary);
-  padding: 3px 9px;
-  border-radius: 5px;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}}
-.btn-return:hover {{ background: var(--primary); color: #ffffff; }}
-.hidden {{ display: none !important; }}
-.vuln-card, .ev-card {{
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 14px 16px;
-  margin-bottom: 12px;
-  background: #ffffff;
-  scroll-margin-top: 72px;
-  transition: box-shadow 0.2s ease, outline-color 0.2s ease;
-}}
-.vuln-card.cat-verified_fail {{ border-left: 4px solid var(--fail); }}
-.vuln-card.cat-llm_fail {{ border-left: 4px solid var(--llm-fail); }}
-.vuln-card.cat-review {{ border-left: 4px solid var(--review); }}
-.vuln-card.cat-pass {{ border-left: 4px solid var(--pass); }}
-.ev-card {{ border-left: 4px solid var(--primary); }}
-.vuln-card:target, .ev-card:target {{
-  outline: 2px solid var(--primary);
-  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.16);
-}}
-.vuln-card-head, .ev-card-head {{
+.spec-caption {{
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 8px;
+  padding: 7px 10px;
+  background: #ececec;
+  border: 1px solid var(--border-strong);
+  border-bottom: none;
 }}
-.vuln-head-left, .ev-head-left {{
+.spec-caption-left, .spec-caption-right {{
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }}
-.vuln-head-right, .ev-head-right {{
+.doc-num {{
+  font-family: var(--mono);
+  font-weight: 800;
+  font-size: 12.5px;
+  padding: 1px 7px;
+  background: var(--ink);
+  color: #ffffff;
+  border-radius: 2px;
+}}
+.ev-num {{
+  background: #ffffff;
+  color: var(--ink);
+  border: 1.5px solid var(--ink);
+}}
+.spec-title {{ font-weight: 700; font-size: 14px; }}
+.col-id {{ width: 64px; white-space: nowrap; }}
+.col-badge {{ width: 105px; white-space: nowrap; }}
+.cell-target {{ margin-top: 3px; font-size: 12px; color: var(--muted); }}
+.cell-ev {{ white-space: nowrap; }}
+.pre-cell {{ white-space: pre-wrap; }}
+.compact-list {{ margin: 0; padding-left: 18px; }}
+.badge {{
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 2px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  letter-spacing: 0.01em;
+}}
+.badge-fail {{
+  background: #111111;
+  color: #ffffff;
+  border: 1px solid #111111;
+}}
+.badge-llm-fail {{
+  background: #ffffff;
+  color: #111111;
+  border: 1.5px solid #111111;
+}}
+.badge-review {{
+  background: #ededed;
+  color: #222222;
+  border: 1px solid #888888;
+}}
+.badge-pass {{
+  background: #ffffff;
+  color: #555555;
+  border: 1px solid #bbbbbb;
+}}
+.badge-muted {{
+  background: #f5f5f5;
+  color: #666666;
+  border: 1px solid #cccccc;
+}}
+.tier-tag {{
+  font-size: 10.5px;
+  color: var(--muted);
+  font-family: var(--mono);
+  margin-top: 2px;
+}}
+.filter-bar {{
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: 6px;
+  margin-bottom: 10px;
 }}
-.vuln-num, .ev-num {{
-  font-family: var(--mono);
-  font-weight: 700;
-  font-size: 13px;
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: #0f172a;
+.filter-btn {{
+  border: 1px solid #999999;
+  background: #ffffff;
+  color: var(--ink);
+  padding: 4px 10px;
+  border-radius: 2px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}}
+.filter-btn.active {{
+  background: var(--ink);
+  border-color: var(--ink);
   color: #ffffff;
 }}
-.ev-num {{ background: var(--primary); }}
-.vuln-title {{ margin: 0; font-size: 15px; }}
-.vuln-meta, .ev-meta {{
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  font-size: 12px;
-  color: var(--muted);
-  margin-bottom: 8px;
-}}
-.ev-backrefs {{
-  padding: 7px 10px;
-  background: #f8fafc;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  margin-bottom: 10px;
-  font-size: 12px;
-}}
-.back-label, .ev-label {{ font-weight: 600; color: var(--muted); margin-right: 4px; }}
-.mini-link {{ font-size: 12px; color: var(--muted); margin-left: 6px; }}
-.kv {{ margin-top: 8px; }}
-.kv h4 {{ margin: 0 0 4px; font-size: 12px; color: var(--muted); text-transform: uppercase; }}
-.kv p {{ margin: 0; white-space: pre-wrap; }}
-.kv ul {{ margin: 0; padding-left: 18px; }}
-.http-line {{
-  font-size: 13px;
-  margin-bottom: 6px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}}
-.http-method {{
-  font-family: var(--mono);
-  font-weight: 700;
+.ev-chip {{
+  display: inline-block;
   padding: 1px 6px;
-  border-radius: 4px;
-  background: #e2e8f0;
-  color: #0f172a;
+  margin: 1px 3px 1px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  background: #ffffff;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
 }}
-.http-status {{ font-family: var(--mono); font-weight: 600; color: #334155; }}
-.ev-cite {{
+.ev-chip:hover {{
+  background: var(--ink);
+  color: #ffffff;
+  text-decoration: none;
+}}
+.back-chip {{
+  display: inline-block;
+  padding: 1px 7px;
+  margin: 1px 4px 1px 0;
+  border: 1px solid #666666;
+  border-radius: 2px;
+  background: #ffffff;
+  color: var(--ink);
   font-size: 12px;
-  background: #fefce8;
-  border: 1px solid #fef08a;
-  border-radius: 6px;
-  padding: 6px 10px;
-  margin-bottom: 8px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
+  font-weight: 600;
+  text-decoration: none;
 }}
+.back-chip:hover {{
+  background: var(--ink);
+  color: #ffffff;
+  text-decoration: none;
+}}
+.btn-return {{
+  border: 1px solid var(--border-strong);
+  background: var(--ink);
+  color: #ffffff;
+  padding: 2px 8px;
+  border-radius: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}}
+.btn-return:hover {{ background: #333333; }}
+.mini-link {{
+  font-size: 12px;
+  color: var(--ink-sub);
+  text-decoration: none;
+  font-weight: 600;
+}}
+.mini-link:hover {{ color: var(--ink); text-decoration: underline; background: none; }}
+.hidden {{ display: none !important; }}
 .collapsible {{
-  margin-top: 8px;
+  margin: 6px 0;
   border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 10px;
-  background: #f8fafc;
+  background: var(--zebra);
+  padding: 5px 9px;
 }}
 .collapsible summary {{
   cursor: pointer;
   font-weight: 600;
   font-size: 12px;
-  color: #334155;
+  color: var(--ink);
 }}
 .code-box {{
-  margin: 8px 0 2px;
-  padding: 10px;
-  background: #0f172a;
-  color: #e2e8f0;
-  border-radius: 6px;
+  margin: 6px 0 2px;
+  padding: 9px 10px;
+  background: #f7f7f7;
+  color: #111111;
+  border: 1px solid #d4d4d4;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 11.5px;
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
 }}
-.notice {{
-  padding: 9px 12px;
-  background: #f8fafc;
-  border-left: 3px solid var(--primary);
-  border-radius: 4px;
-  font-size: 13px;
-}}
 .muted {{ color: var(--muted); }}
+@media (max-width: 768px) {{
+  .page {{ padding: 20px 16px; margin: 0; border: none; }}
+  .spec-table th {{ width: 105px; }}
+}}
 @media print {{
+  body {{ background: #ffffff; font-size: 11.5px; }}
   .topbar, .filter-bar, .btn-return, .mini-link {{ display: none !important; }}
-  .card {{ break-inside: avoid; border: 1px solid #cbd5e1; }}
+  .page {{ max-width: 100%; margin: 0; padding: 0; border: none; box-shadow: none; }}
+  .spec-block {{ break-inside: avoid; }}
 }}
 </style>
 </head>
 <body>
 <header class="topbar">
   <div class="topbar-title">
-    <span>보안 점검 보고서</span>
+    <span>보안 점검 결과 보고서</span>
     <code>{_esc(run_id)}</code>
   </div>
   <nav class="topbar-nav">
-    <a href="#sec-summary">요약</a>
+    <a href="#sec-summary">1. 실행 요약</a>
     {nav_tokens}
-    <a href="#sec-vulns">취약점 목록 ({len(sorted_vulns)})</a>
-    <a href="#sec-details">취약점 상세</a>
+    <a href="#sec-vulns">3. 취약점 목록 ({len(sorted_vulns)})</a>
+    <a href="#sec-details">4. 취약점 상세</a>
     {nav_judge}
-    <a href="#sec-evidence">증거 부록 ({len(sid_to_code)})</a>
+    <a href="#sec-evidence">{ev_sec_num}. 증거 부록 ({len(sid_to_code)})</a>
     <button type="button" class="btn-print" onclick="window.print()">인쇄 / PDF</button>
   </nav>
 </header>
 
-<main class="container">
-  <section id="sec-summary" class="card">
-    <h2>실행 요약</h2>
-    <div class="kpi-grid">
-      <div class="kpi fail"><div class="kpi-label">확정 FAIL (검증기)</div><div class="kpi-val">{counts["verified_fail"]}</div></div>
-      <div class="kpi llm-fail"><div class="kpi-label">LLM FAIL</div><div class="kpi-val">{counts["llm_fail"]}</div></div>
-      <div class="kpi llm-fail"><div class="kpi-label">사후 Judge FAIL</div><div class="kpi-val">{judge_fail_count}</div></div>
-      <div class="kpi review"><div class="kpi-label">REVIEW</div><div class="kpi-val">{counts["review"]}</div></div>
-      <div class="kpi pass"><div class="kpi-label">PASS</div><div class="kpi-val">{counts["pass"]}</div></div>
-      <div class="kpi"><div class="kpi-label">증거 스냅샷</div><div class="kpi-val">{len(sid_to_code)}</div></div>
+<main class="page">
+  <div class="doc-header">
+    <div>
+      <h1>웹·API 보안 점검 결과 보고서</h1>
+      <p class="doc-subtitle">Automated Security Assessment Report · Bidirectional Evidence Traceability</p>
     </div>
-    <div class="meta-grid">
-      <div class="meta-item"><strong>실행 ID:</strong> <code>{_esc(run_id)}</code></div>
-      <div class="meta-item"><strong>상태 / 종료:</strong> <code>{_esc(status)}</code> / <code>{_esc(stop_reason)}</code></div>
-      <div class="meta-item"><strong>목표 결과:</strong> <code>{_esc(objective_outcome)}</code></div>
-      <div class="meta-item"><strong>탐색 라운드 / 작업:</strong> {_format_int(round_index)}R / {_format_int(intents_executed)}건</div>
-      <div class="meta-item"><strong>단계 (계획기):</strong> {_format_int(steps_used)} ({_format_int(planner_steps)})</div>
-      <div class="meta-item"><strong>도구 호출 (계획기):</strong> {_format_int(tool_calls_used)} ({_format_int(planner_tool_calls)})</div>
-      <div class="meta-item"><strong>시작 시각:</strong> {_esc(started_at) or "-"}</div>
-      <div class="meta-item"><strong>종료 시각:</strong> {_esc(ended_at) or "-"}</div>
+    <div class="doc-meta-right">
+      <div><strong>실행 ID:</strong> <code>{_esc(run_id)}</code></div>
+      <div><strong>점검 기간:</strong> {_esc(started_at) or "-"} ~ {_esc(ended_at) or "-"}</div>
     </div>
-    <div class="objective-box"><strong>점검 목표:</strong> {_esc(objective_text) or "기록 없음"}</div>
-    {f'<div class="objective-box"><strong>최종 요약:</strong> {_esc(final_synthesis)}</div>' if final_synthesis else ""}
+  </div>
+
+  <section id="sec-summary" class="report-section">
+    <h2>1. 실행 및 판정 요약</h2>
+    <div class="table-wrap" style="margin-bottom: 14px;">
+      <table class="report-table kpi-table">
+        <thead>
+          <tr>
+            <th>확정 FAIL (검증기)</th>
+            <th>LLM FAIL</th>
+            <th>사후 Judge FAIL</th>
+            <th>REVIEW</th>
+            <th>PASS</th>
+            <th>총 취약점 항목</th>
+            <th>증거 스냅샷</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>{counts["verified_fail"]}</td>
+            <td>{counts["llm_fail"]}</td>
+            <td>{judge_fail_count}</td>
+            <td>{counts["review"]}</td>
+            <td>{counts["pass"]}</td>
+            <td>{len(sorted_vulns)}</td>
+            <td>{len(sid_to_code)}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="table-wrap">
+      <table class="spec-table">
+        <tbody>
+          <tr>
+            <th>실행 상태 / 종료</th>
+            <td><code>{_esc(status)}</code> / <code>{_esc(stop_reason)}</code></td>
+            <th>목표 결과</th>
+            <td><code>{_esc(objective_outcome)}</code></td>
+          </tr>
+          <tr>
+            <th>탐색 라운드 / 작업</th>
+            <td>{_format_int(round_index)} 라운드 / {_format_int(intents_executed)} 작업</td>
+            <th>단계 / 도구 호출</th>
+            <td>{_format_int(steps_used)} 단계 (계획기 {_format_int(planner_steps)}) · {_format_int(tool_calls_used)} 호출 (계획기 {_format_int(planner_tool_calls)})</td>
+          </tr>
+          <tr>
+            <th>점검 목표</th>
+            <td colspan="3" class="pre-cell">{_esc(objective_text) or "기록 없음"}</td>
+          </tr>
+          {f'<tr><th>최종 요약</th><td colspan="3" class="pre-cell">{_esc(final_synthesis)}</td></tr>' if final_synthesis else ""}
+        </tbody>
+      </table>
+    </div>
   </section>
 
   {token_section_html}
 
-  <section id="sec-vulns" class="card">
-    <h2>취약점 요약 목록</h2>
+  <section id="sec-vulns" class="report-section">
+    <h2>3. 취약점 요약 목록</h2>
     <div class="filter-bar" role="group" aria-label="판정 필터">
       <button type="button" class="filter-btn active" data-filter="all">전체 ({len(sorted_vulns)})</button>
       <button type="button" class="filter-btn" data-filter="verified_fail">확정 FAIL ({counts["verified_fail"]})</button>
@@ -1104,18 +1151,18 @@ code {{
     {vuln_table_html}
   </section>
 
-  <section id="sec-details" class="card">
-    <h2>취약점 상세</h2>
+  <section id="sec-details" class="report-section">
+    <h2>4. 취약점 상세 내역</h2>
     {detail_section_body}
   </section>
 
   {judge_html}
 
-  <section id="sec-evidence" class="card">
-    <h2>증거 스냅샷 부록 (Evidence Appendix)</h2>
-    <p class="notice">
-      취약점 옆의 증거 번호(<code>[E-001]</code> 등)를 클릭하면 해당 증거로 이동하며,
-      각 증거 상단의 <strong>참조 취약점(↩ V-xxx)</strong> 또는 <strong>↩ 방금 본 위치로</strong> 버튼으로 원래 취약점으로 돌아갈 수 있습니다.
+  <section id="sec-evidence" class="report-section">
+    <h2>{ev_sec_num}. 증거 스냅샷 부록 (Evidence Appendix)</h2>
+    <p class="section-note">
+      취약점 옆의 증거 번호(<code>[E-001]</code> 등)를 클릭하면 해당 증거로 이동합니다.
+      각 증거 표의 <strong>참조 취약점(↩ V-xxx)</strong> 또는 <strong>↩ 방금 본 위치로</strong> 버튼을 클릭하면 원래 보던 취약점으로 즉시 돌아갈 수 있습니다.
     </p>
     {evidence_section_body}
   </section>
@@ -1260,7 +1307,7 @@ def export_run_dir_html(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate a standalone HTML report with bidirectional evidence anchors.",
+        description="Generate a standalone monochrome HTML report with bidirectional evidence anchors.",
     )
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--run-dir", type=Path, help="Completed run directory containing run.sqlite3")
