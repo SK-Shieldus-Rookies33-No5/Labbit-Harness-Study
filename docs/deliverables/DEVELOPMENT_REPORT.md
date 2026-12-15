@@ -12,7 +12,7 @@
 
 1. **환각(False Positive)과 증거 부재 문제**: 일반 LLM 에이전트는 HTTP 응답을 과대해석하거나 실행되지 않은 페이로드를 취약점으로 보고하는 경향이 있습니다. Labbit Loop는 **호스트 결정론적 검증기(`specialist_verifier`)** 와 **사후 Layer 3 LLM Judge(`llm_assessed`)** 를 분리해, 모든 판정이 저장된 실제 HTTP 트랜잭션·브라우저 실행 증거와 연결되도록 설계했습니다.
 2. **장기 탐색 시 맥락 손실과 비용 급증**: 대형 웹 애플리케이션을 15~73라운드 이상 점검하면 대화 이력이 급격히 길어져 앞선 탐색 결과를 잊거나 토큰 비용이 크게 늘어납니다. 이를 해결하기 위해 구조화된 작업 기록 관리(**`intent-lineage v0.8.1`**)와 고정 앞부분 유지·라운드별 변경분 전달 방식을 도입했습니다.
-3. **운영 안전성 및 감사 추적성**: 테스트 대상 외부 호스트로의 이탈, 승인 없는 상태 변경(쓰기·송금 등), 보고서 내 비밀정보(토큰·API 키) 유출을 정책 가드(`PolicyConfig`, `write_policy`)와 자동 비밀 마스킹(`redaction.py`, `ExclusionState`)으로 차단합니다.
+3. **운영 안전성 및 감사 추적성**: 테스트 대상 외부 호스트로의 이탈, 승인 없는 상태 변경(쓰기·송금 등), 보고서 내 비밀정보(토큰·API 키) 유출을 허용 범위·쓰기 정책 검사(`write_policy`)와 자동 비밀 마스킹으로 차단합니다.
 
 ---
 
@@ -45,40 +45,40 @@ flowchart TD
 
 | 계층 | 주요 모듈 | 핵심 역할 |
 | :--- | :--- | :--- |
-| **실행 엔진 & 계획기** | `src/base_harness/engine/runtime.py`, `planner/iterative.py`, `planner/projection.py` | 라운드 단위 계획 수립, 워커 병렬 실행, `StablePrefixProjector` + `intent-lineage` 기반 컨텍스트 투영, 종료 정산 |
+| **실행 엔진 & 계획기** | `src/base_harness/engine/runtime.py`, `planner/iterative.py`, `planner/projection.py` | 라운드 단위 계획 수립, 워커 병렬 실행, 작업 기록 기반 맥락 구성(`intent-lineage`), 종료 정산 |
 | **격리 워커 & 도구** | `profiles/workers/*.json`, `tools/registry.py`, `tools/executor.py`, `tools/builtin/` | 프로필별 최소 권한 도구 배정 (`http_request`, `http_send`, `browser_e2e_*`, `code_sandbox`, `web_search`, `auth_handoff` 등) |
 | **정책 가드 & 프록시** | `policy/write_policy.py`, `traffic/proxy.py`, `redaction.py` | 허용 호스트·경로·계정·호출 예산 강제, 전 구간 HTTP 트랜잭션 영속 기록, 비밀정보·토큰 자동 마스킹 |
 | **결정론적 검증기** | `tools/builtin/` (`sqlmap_sqli_scan`, `pentest_oracle`, `bola_verify_case`, `xss_*`, `file_download_*`) | 실제 HTTP 응답·차분·브라우저 실행 신호를 호스트 코드로 검증해 `specialist_verifier` 등급의 `FAIL`/`PASS`/`REVIEW` 확정 |
 | **판정 등급 & 정산** | `verdict_tiers.py`, `settlement.py`, `supersession.py`, `run_db.py` | `assurance-1` 4등급 분류, 동일 대상 구 `REVIEW` 자동 대체(supersession), 불변 리비전 게시(`run.sqlite3`) |
 | **사후 Layer 3 Judge** | `judge_post_run.py`, `judge_cli.py` | 실행 종료 후 게시된 스냅샷을 독립 LLM으로 사후 심사해 패시브·설정 결함 보완 (`llm_assessed`, 원본 정산 불변) |
-| **모델 클라이언트 & 폴백** | `model/anthropic.py`, `model/claude_cli.py`, `model/failover.py` | Anthropic API(5m/1h 프롬프트 캐시 + `input_schema` 정규화), Claude Code CLI, OpenAI/vLLM 연동 및 429/한도 소진 시 자동 폴백 |
-| **보고서 & 웹 UI** | `report/exporter.py`, `report/summary.py`, `report/html_report.py`, `report/docx_report.py`, `ui_jobs.py`, `artex-web/` | JSON · Markdown · HTML(양방향 증거 앵커) · Word(DOCX) 보고서 생성, 실시간 인텐트 그래프 및 결과 대시보드 |
+| **보고서 & 웹 UI** | `report/exporter.py`, `report/summary.py`, `report/html_report.py`, `report/docx_report.py`, `ui_jobs.py`, `artex-web/` | JSON · Markdown · HTML · Word(DOCX) 보고서 생성, 실시간 인텐트 그래프 및 결과 대시보드            |
 
 ---
 
 ## 3. 핵심 기술 구현 상세
 
-### 3.1 4대 결정론적 검증기 & 브라우저 E2E 자동화
+### 3.1 4대 결정론적 검증기 & 브라우저 E2E 암호화 입력 자동화
 - **SQL Injection (`sqli_proof` / `sqlmap_sqli_scan` / `pentest_oracle`)**: 기준선 응답과 참·거짓 불리언/에러/시간차 응답을 비교하고 `sqlmap` 원콜 검증으로 오탐 없이 확정.
 - **XSS (`xss_proof` / `xss_browser_*` / `xss_fire`)**: 단순 문자열 반사가 아닌 실제 Chromium(Playwright) DOM 해석·JS 실행 신호 및 지연 발화 콜백(`xss_fire` 수집기)을 연결해 반사형·DOM·저장형 XSS를 검증.
 - **BOLA / IDOR (`bola_idor` / `bola_verify_case`)**: 다중 테스트 계정(`test1`, `test2`, `test3`)의 로그인 세션을 `auth_handoff ensure`로 안전하게 확보한 뒤 타인 객체 접근 허용 여부를 대조.
 - **파일 다운로드 (`file_download_proof`)**: 경로 순회(`..`) 및 타인 소유 첨부파일 다운로드 권한 검증.
 - **브라우저 E2E 입력 도구 체인**: 화면 폼 탐색 → 입력값 변환 분석 → 암호화 필드 대응 → 로그인 세션 재사용의 4단계로 SPA·암호화 폼까지 자동 탐색.
 
-### 3.2 `intent-lineage v0.8.1` 기반 장기 컨텍스트 관리
-- 독립 코어 패키지 `intent-lineage==0.8.1`을 `src/base_harness/lineage_pkg_bridge.py`로 통합하고, `StablePrefixProjector`에서 `Focus.render(snapshot_last=True)`를 연동했습니다.
-- 라운드가 누적되어도 변하지 않는 앞부분(시스템 지시·기존 작업 기록)을 고정하고, 매 라운드 바뀌는 요약 정보만 맨 뒤에 배치해 **65~79%의 높은 프롬프트 캐시 적중률**을 유지합니다.
-- 모든 `intent_lineage` 투영 필드는 비밀 격리 규칙(`ExclusionState`)을 거쳐 인증 토큰이나 자격증명이 다음 라운드나 다른 워커로 유출되지 않도록 보호합니다.
+### 3.2 장기 점검을 위한 대화 기억 관리 (`intent-lineage v0.8.1`)
+점검이 수십 라운드 이상 길어지면 이전 대화를 통째로 다시 보내기 어렵고, AI로 요약해 덮어쓰면 앞선 조건을 잊거나 프롬프트 캐시가 깨집니다. 이를 해결하기 위해 별도 패키지(`intent-lineage v0.8.1`)를 연동해 다음과 같이 기억을 관리합니다.
+- **작업 단위 기록 유지**: 대화를 통째로 요약해 덮어쓰는 대신, 지금까지 완료한 작업과 남은 과제를 구조화된 목록으로 관리하고 매 라운드 새로 바뀐 내용만 이어 붙입니다.
+- **프롬프트 캐시 효율 유지**: 라운드가 쌓여도 변하지 않는 앞부분(시스템 지시와 기존 작업 기록)은 그대로 두고, 매 라운드 달라지는 현재 상태 요약만 맨 뒤에 배치해 **65~79%의 프롬프트 캐시 적중률**을 유지합니다.
+- **비밀정보 유출 차단**: 다음 라운드나 다른 워커로 맥락을 넘기기 전에 로그인 토큰·비밀번호·쿠키 같은 민감한 값이 섞이지 않도록 자동으로 걸러냅니다.
 
-### 3.3 다중 모델 라우팅 및 무중단 폴백
-- **플래너 / 워커 / 심사자 모델 분리**: 고추론 모델(예: Mythos 5.2 API)을 플래너에 배치하고, 호출량이 많은 워커·심사자에 비용 효율적인 모델(예: Opus 5.5 CLI, 로컬 Qwen4)을 배치하는 하이브리드 구성을 지원합니다.
-- **자동 폴백 (`ENH-11`, `e5e1885`)**: Claude Code CLI의 구독 한도 초과(`"You've hit your limit"`)나 API HTTP 429 발생 시 `status_code=429`로 정규화해 대기 중인 대체 프로바이더(예: Anthropic API)로 즉시 전환합니다.
-- **Anthropic API 도구 스키마 정규화 (`d86ee34`)**: Anthropic API가 거부하는 최상위 `oneOf`/`allOf`/`anyOf` 스키마를 전송 사본에서 자동 병합해 호환성 오류(HTTP 400)를 해소했습니다.
+### 3.3 다중 모델 역할 분리 및 자동 전환
+- **계획기 · 워커 · 심사자 모델 분리**: 전략 판단이 중요한 계획기에는 추론 성능이 높은 모델(예: Mythos 5.2 API)을 두고, 반복 호출이 많은 워커와 사후 심사에는 비용 효율적인 모델(예: Opus 5.5 CLI, 로컬 Qwen4)을 배치할 수 있습니다.
+- **한도 초과 시 자동 전환**: Claude Code CLI의 사용 한도에 도달하거나 API 호출 제한(HTTP 429)이 걸리면 점검을 중단하지 않고, 미리 지정한 예비 프로바이더(예: Anthropic API)로 자동 전환해 작업을 이어갑니다.
+- **모델별 도구 규격 자동 보정**: Anthropic API처럼 일부 JSON 스키마 문법(`oneOf`/`allOf`/`anyOf`)을 허용하지 않는 프로바이더에는 요청을 보내기 직전에 스키마를 자동으로 호환 형태로 변환해 오류(HTTP 400)를 방지합니다.
 
-### 3.4 역할·라운드별 토큰 통계 및 HTML / DOCX 보고서 생성기
-- **토큰 사용 통계 (`97a3ad8`)**: `TokenUsageLedger`가 전체·계획기·워커별 입력/캐시 읽기/캐시 쓰기/출력 토큰과 라운드별 추이를 자동 집계해 보고서와 JSON에 수록합니다.
-- **HTML 보고서 생성기 (`html_report.py`, `d823942` / `1766e08`)**: 인쇄·열람용 단일 HTML 보고서를 생성하며, 취약점 옆 증거 번호(`[E-001]`) 클릭 시 하단 증거 부록으로 이동하고, 증거 표 상단의 역인덱스(`↩ V-001`) 및 `↩ 방금 본 위치로` 버튼으로 즉시 복귀하는 양방향 앵커를 제공합니다.
-- **DOCX 보고서 생성기 (`docx_report.py`, `cbcfec0`)**: Word(DOCX) 보고서를 생성해 웹 UI(`HTML 보고서 보기` · `HTML 다운로드` · `DOCX 다운로드`)와 CLI 양쪽에서 바로 제출용 문서를 뽑을 수 있습니다.
+### 3.4 토큰 사용 통계 및 보고서 생성기
+- **역할·라운드별 토큰 집계**: 전체 실행뿐만 아니라 계획기와 워커 각각의 입력·캐시·출력 토큰 사용량과 라운드별 추이를 자동 집계해 보고서와 JSON 파일에 함께 기록합니다.
+- **HTML 보고서 생성기 (`html_report.py`)**: 브라우저에서 바로 열람·인쇄할 수 있는 단일 HTML 보고서를 생성합니다. 취약점 옆 증거 번호(`[E-001]`)를 누르면 하단 증거 부록으로 이동하고, 증거 표의 복귀 링크(`↩ V-001`)나 `↩ 방금 본 위치로` 버튼으로 원래 보던 취약점 위치로 바로 돌아올 수 있습니다.
+- **Word(DOCX) 보고서 생성기 (`docx_report.py`)**: 웹 UI(`HTML 보고서 보기` · `HTML 다운로드` · `DOCX 다운로드`)와 CLI 양쪽에서 바로 제출·편집용 Word 문서를 내려받을 수 있습니다.
 
 ---
 
