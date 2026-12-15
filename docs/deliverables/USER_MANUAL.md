@@ -1,7 +1,7 @@
 # Labbit Loop (`base-harness`) 사용자 및 운영 설명서
 
 > **대상 독자**: 이 저장소를 처음 내려받아 설치·실행하거나, 웹 UI와 CLI로 보안 점검을 운영하고 보고서를 검토하는 사용자  
-> **기준 버전**: `base-harness` `main` (`cbcfec0`, 2026-12-15 KST)
+> **기준 버전**: `base-harness` `main` (2026-12-15 KST)
 
 ---
 
@@ -212,7 +212,7 @@ CLI(`run-plan`) 실행에는 두 종류의 JSON 파일이 필요합니다:
 | `planner_provider_file` / `worker_provider_file` / `judge_provider_file` | 선택 | 역할별로 다른 모델을 배정할 때 지정 (생략 시 `provider_file` 사용) |
 | `worker_profiles` | 선택 | 활성화할 워커 프로필·그룹 목록 (`sandbox_recon`, `bola_idor`, `group:machine_oracle`, `group:browser_verify` 등) |
 | `budgets.max_rounds` | 필수 | 최대 탐색 라운드 수 (`0`으로 두면 플래너가 스스로 완료/중단할 때까지 진행) |
-| `budgets.context_mode` | 권장 | `"intent_lineage"` (권장) · `"pi_compaction"` · `"legacy"` 중 선택 |
+| `budgets.context_mode` | 권장 | `"intent_lineage"` (권장) · `"pi_compaction"` · `"norma_compaction"` · `"strix_compaction"` · `"legacy"` 중 선택 |
 | `write_policy` | 선택 | 상태 변경(`POST`/`PUT`/`PATCH`) 테스트가 필요할 때만 선언. 미선언 시 읽기 전용(GET)만 허용 |
 | `xss_browser.enabled` | 선택 | `true` 설정 시 실제 Chromium(Playwright)으로 XSS 실행 여부 검증 |
 | `checklist_pdf` | 선택 | 점검 기준표 PDF를 바인딩할 경우 `{"path": "..."}` 형태로 지정 |
@@ -359,7 +359,7 @@ Labbit Loop 보고서는 **판정(Verdict)** 과 **검증 등급(Assurance Tier)
 | :--- | :--- |
 | `target.allowed_hosts` | 요청을 허용할 대상 호스트 화이트리스트. 범위 밖 요청은 정책 가드가 사전 차단 |
 | `write_policy` | 상태 변경 요청(`POST`/`PUT`/`PATCH`/`DELETE`)의 허용 경로(`allow`), 금지 경로(`deny`), 허용 테스트 계정(`accounts`), 전체/경로별 호출 상한(`max_writes_total`, `max_writes_per_path`), 본문 크기 상한(`max_body_bytes`) 제어 |
-| `budgets.context_mode` | 컨텍스트 관리 방식 선택: `intent_lineage` (권장, 구조적 원장·의존성 기반), `pi_compaction` (시간순 대화 요약), `legacy` |
+| `budgets.context_mode` | 컨텍스트 관리 방식 선택: `intent_lineage` (권장, 구조적 작업 기록·변경분 기반), `pi_compaction` / `norma_compaction` / `strix_compaction` (대화 요약 기반 비교 모드), `legacy` |
 | `worker_profiles` | 워커에 허용할 도구 묶음 지정 (`sandbox_recon`, `bola_idor`, `sqli_proof`, `xss_proof`, `file_download_proof`, `group:machine_oracle`, `group:browser_verify` 등) |
 | `fallback_provider_files` | 주 프로바이더 장애·한도 초과(HTTP 429 등) 시 자동 전환할 대체 프로바이더 목록 및 재사용 대기 시간(`failover_cooldown_s`) |
 | `prompt_cache_ttl` | Anthropic 프롬프트 캐시 유지 시간 (`"5m"` 또는 `"1h"`). 라운드 간격이 긴 플래너에는 `"1h"`가 유리 |
