@@ -6,7 +6,7 @@
 
 ## 0. 주요 개선 성과 요약 (Before → After)
 
-단순히 "LLM에 보안 도구를 붙인 데모"에서 **실전 대형 웹·API를 1~3시간 동안 무중단으로 탐색·검증하는 엔터프라이즈급 하네스**로 진화하면서 우리가 직접 부딪히고 돌파한 핵심 수치입니다.
+Phase 1부터 Phase 8까지 개발과 실전 테스트를 반복하며 확인한 주요 병목과 개선 전후 실측 수치입니다.
 
 | 병목 / 장애 영역 | 초기 문제 (Before) | 해결 후 실측 (After) | 핵심 해결 기법 |
 | :--- | :--- | :--- | :--- |
@@ -22,8 +22,8 @@
 flowchart LR
     P1["Phase 1~2\n증거 우선 엔진 &\n4대 결정적 검증기"] --> P3["Phase 3~4\nWeb UI · 프로필 라우팅 &\nLayer 3 Judge"]
     P3 --> P5["Phase 5\n브라우저 E2E &\nintent_context_lineage"]
-    P5 --> P6["Phase 6~7\n프론티어 CLI 캐시 혁신\n(워커 95% · 플래너 87%)"]
-    P6 --> P8["Phase 8\nAPI 스키마 · 무중단 폴백 &\nHTML/DOCX 보고서 완성"]
+    P5 --> P6["Phase 6~7\n프론티어 CLI 캐시 개선\n(워커 95% · 플래너 87%)"]
+    P6 --> P8["Phase 8\nAPI 스키마 · 폴백 · UI 동기화 &\nHTML/DOCX 보고서 구현"]
 ```
 
 ---
@@ -148,12 +148,12 @@ def _attach_focus(
 ## Phase 6. 프론티어 모델 연동 & 대규모 실전 병목 해소 (12/10)
 
 ### 겪었던 난관과 시행착오
-1. **Claude Code CLI 워커 캐시 22.8%($604 수준) 비용 폭탄**
-   - 초기 `claude_cli` 연동은 매 턴 `--no-session-persistence`로 새 세션을 열어 대화 전체를 매번 새로 캐싱했고, 캐시 적중률이 22.8%에 그치며 비용과 지연이 폭증했습니다.
+1. **Claude Code CLI 워커 캐시 22.8%($604 수준) 비용 급증**
+   - 초기 `claude_cli` 연동은 매 턴 `--no-session-persistence`로 새 세션을 열어 대화 전체를 매번 새로 캐싱했고, 캐시 적중률이 22.8%에 머물며 비용과 지연이 커졌습니다.
 2. **Judge `NO_ADMISSIBLE_EVIDENCE` 32% 대량 탈락**
-   - 0바이트 응답·`HEAD` 응답·`http_extract` 재바인딩 누락 때문에 어렵게 수집한 증거의 1/3이 Judge 단계에서 버려졌습니다.
-3. **65자 Mythos `run_id` UI 실종 사건**
-   - UI 정규식이 `run_id`를 64자로 제한해 65자짜리 Mythos 실행이 UI 목록에서 아예 보이지 않는 버그를 찾아내 128자로 확장했습니다.
+   - 0바이트 응답·`HEAD` 응답·`http_extract` 재바인딩 누락 때문에 수집한 정상 증거의 약 1/3이 Judge 단계에서 제외되었습니다.
+3. **65자 Mythos `run_id` UI 목록 미표시**
+   - UI 정규식이 `run_id`를 64자로 제한해 65자짜리 Mythos 실행이 UI 목록에서 보이지 않는 문제가 있어 128자로 확장했습니다.
 
 ### 해결 및 구조 개선 (Iter32 ~ Iter34)
 
@@ -174,18 +174,18 @@ sequenceDiagram
     CLI-->>W: 다음 tool_calls / 최종 판정
 ```
 
-- **Iter33 결과**: 워커 캐시 적중률 **22.8% → 61~95%** 로 수직 상승.
-- **Iter32 결과**: Judge 증거 바인딩 대수술로 Opus 5.5 기준 **`NO_ADMISSIBLE_EVIDENCE` 32% → 0%** 달성.
-- **Iter34 결과**: 그래프 노드 더블클릭 시 워커의 턴별 사고(thinking)·응답·툴콜을 즉시 추적하는 `/node-trace` 팝업을 구현해 실전 디버깅 속도를 대폭 끌어올렸습니다.
+- **Iter33 결과**: 워커 캐시 적중률이 **22.8% → 61~95%** 로 개선되었습니다.
+- **Iter32 결과**: Judge 증거 바인딩 수정으로 Opus 5.5 기준 **`NO_ADMISSIBLE_EVIDENCE` 32% → 0%** 를 달성했습니다.
+- **Iter34 결과**: 그래프 노드 더블클릭 시 워커의 턴별 사고(thinking)·응답·툴콜을 바로 조회하는 `/node-trace` 팝업을 추가해 디버깅 시간을 크게 줄였습니다.
 
 ---
 
 ## Phase 7. 하이브리드 실전 튜닝 & Iter35 안정화 (12/10 ~ 12/11)
 
 ### 겪었던 난관과 시행착오
-1. **UI에서 실행하면 로그인 자체가 안 되던 버그 (Iter35-A)**
-   - CLI에서는 완벽하게 로그인되던 테스트 계정이 Web UI 작업 서버(`ui_jobs.py`)에서 실행하면 `browser_login` 스키마에서 `credential_id` 자체가 증발해 버렸습니다.
-   - 원인 추적 결과 `ui_jobs.py`가 `.env`에서 읽은 `base_config.login_credentials`를 UI 폼의 빈 `bearer_credentials`로 덮어쓰고 있었습니다.
+1. **UI 실행 시 로그인 자격증명 유실 (Iter35-A)**
+   - CLI에서는 정상 로그인되던 테스트 계정이 Web UI 작업 서버(`ui_jobs.py`)에서 실행하면 `browser_login` 스키마에서 `credential_id` 자체가 빠지는 문제가 발생했습니다.
+   - 원인 확인 결과 `ui_jobs.py`가 `.env`에서 읽은 `base_config.login_credentials`를 UI 폼의 빈 `bearer_credentials`로 덮어쓰고 있었습니다.
 2. **플래너 크로스-라운드 캐시 8.9% 추락 (Iter35-B)**
    - 워커 캐시를 잡았는데도 플래너는 매 라운드 전체 상태 JSON을 새 메시지로 덮어쓰고 매 라운드 새 스레드에서 실행돼, 매 라운드 300K 토큰을 `1h cache write`로 태우고 있었습니다.
 
@@ -216,19 +216,20 @@ def _job_login_credentials(
 
 ---
 
-## Phase 8. 실전 풀스캔 돌파, 무중단 폴백 및 HTML/DOCX 보고서 완성 (12/11 ~ 12/15)
+## Phase 8. 실전 풀스캔 안정화, CLI/UI 동기화 및 보고서 생성기 구현 (12/11 ~ 12/15)
 
 ### 겪었던 난관과 시행착오
 1. **Full Mythos 5.2 API 실행 중 Anthropic HTTP 400 연쇄 실패 (`73bdd70d`)**
-   - 31라운드 실전 실행 중 `sandbox_recon`, `bola_idor`, `xss_proof`, `file_download_proof` 4개 핵심 프로필이 Anthropic API의 *"input_schema does not support oneOf, allOf, or anyOf at the top level"* HTTP 400 오류로 연속 실패했습니다.
-2. **Claude Code CLI 구독 한도 99% 소진 시 폴백 미작동 사고**
-   - CLI 사용량이 한도에 걸려 `"You've hit your limit"` 메시지가 나왔으나 CLI가 `api_error_status: null`을 반환해, 폴백 엔진이 이를 HTTP 429로 인식하지 못하고 실험이 그대로 중단되었습니다.
-3. **블로커 1건에 걸리면 나머지 표면까지 포기하던 플래너 성향**
-   - 일부 엔드포인트가 쓰기 정책이나 도구 오류에 걸리면 플래너가 미방문 경로까지 전부 막혔다고 추측하고 조기 `abort`하는 문제가 관찰되었습니다.
-4. **플래너 `5m` 캐시 TTL 만료 교훈 (`9862463f`)**
-   - Mythos 5.2 API 플래너 + Opus 5.5 CLI 워커 결합 실행에서 단일 실행 역대 최다 **18건(중복 제외)** 의 취약점을 찾아냈으나, 라운드 간격이 3~5분을 넘기면서 `5m` TTL을 쓴 플래너 캐시 적중률이 25.9%에 머물렀습니다(워커는 78.7%).
-5. **웹 UI `AI_CANDIDATE` 0건 표시와 제출용 보고서(HTML/DOCX) 부재**
-   - 웹 UI 상단 카드가 `AI_CANDIDATE`를 `0`으로만 표시해 `LLM FAIL` 7건과 `Judge FAIL` 3건이 눈에 띄지 않았고, Markdown 원본은 606개 증거 스냅샷을 사람이 추적하기 어려웠습니다. 또한 최초 DOCX 생성 시 긴 `점검 목표` 셀에 `<w:cantSplit/>`이 걸려 페이지 경계에서 잘리는 문제가 있었습니다.
+   - 31라운드 실전 실행 중 `sandbox_recon`, `bola_idor`, `xss_proof`, `file_download_proof` 4개 프로필이 Anthropic API의 *"input_schema does not support oneOf, allOf, or anyOf at the top level"* HTTP 400 오류로 연속 실패했습니다.
+2. **Claude Code CLI 구독 한도 소진 시 폴백 미작동**
+   - CLI 사용량이 한도에 걸려 `"You've hit your limit"` 메시지가 반환됐으나 `api_error_status: null`이어서, 폴백 엔진이 이를 429 한도 초과로 인식하지 못하고 실행이 중단되었습니다.
+3. **일부 블로커 발생 시 플래너의 조기 중단**
+   - 일부 엔드포인트가 쓰기 정책이나 도구 오류에 걸리면 플래너가 미방문 경로까지 모두 막혔다고 추측하고 일찍 `abort`하는 문제가 확인되었습니다.
+4. **플래너 `5m` 캐시 TTL 만료 (`9862463f`)**
+   - Mythos 5.2 API 플래너 + Opus 5.5 CLI 워커 결합 실행에서 단일 실행 최다인 **18건(중복 제외)** 의 취약점을 탐지했으나, 라운드 간격이 3~5분을 넘으면서 `5m` TTL을 쓴 플래너 캐시 적중률이 25.9%에 머물렀습니다(워커 78.7%).
+5. **CLI 전용 옵션의 작업 서버 실행 차단 및 UI 표시 누락**
+   - `write_policy`, `checklist_pdf`, `contract_checks`가 켜진 작업 파일은 `run-jobs-server`가 HTTP 400으로 거부해 CLI에서만 실행할 수 있었습니다.
+   - 웹 UI 상단 `AI_CANDIDATE` 카드가 `0`으로 표시되어 본문 `LLM FAIL` 7건과 `Judge FAIL` 3건이 드러나지 않았고, Markdown 보고서는 606개 증거 스냅샷을 추적하기 불편했습니다. 최초 DOCX 생성 시에는 긴 `점검 목표` 행에 `<w:cantSplit/>`이 걸려 페이지 경계에서 잘리는 문제도 있었습니다.
 
 ### 해결 및 핵심 구현
 
@@ -276,7 +277,11 @@ if any(pattern in lowered for pattern in _QUOTA_LIMIT_MESSAGES):
     raise quota_exc
 ```
 
-#### ③ 제출용 흑백 표 HTML(양방향 증거 앵커) & 무의존성 DOCX 보고서 (`1766e08`, `cbcfec0`, `3d9728e`)
-- **HTML 보고서 (`html_report.py`)**: 취약점 옆 `[E-001]` 클릭 → 하단 증거 표(`#evidence-E-001`) 이동, 증거 표의 역인덱스(`↩ V-001`) 및 동적 `↩ 방금 본 위치로` 버튼으로 즉시 복귀.
-- **DOCX 보고서 (`docx_report.py`)**: 외부 패키지 없이 Python 표준 라이브러리(`zipfile` + OOXML)만으로 유효한 Word 문서를 생성하고, 긴 본문 행(`점검 목표`, `최종 요약`, `판정 근거`, `HTTP 원문`)에는 `allow_split=True`를 적용해 페이지 경계 행 나눔이 깨지지 않도록 마감했습니다.
-- **웹 UI 연동 (`f664a55`, `cbcfec0`)**: `게시 보고서` 상단에 **`HTML 보고서 보기` · `HTML 다운로드` · `DOCX 다운로드`** 버튼을 통합하고, `AI_CANDIDATE` 카드와 원클릭 필터(`9722372`)로 검토 UX를 완성했습니다.
+#### ③ 작업 서버 옵션 차단 해소 및 CLI/UI 동기화 (`2eeba1f`)
+- `ui_jobs.py`에서 `write_policy`, `checklist_pdf`, `contract_checks` 거부 분기를 제거하고 `run_plan.py`와 동일하게 바인딩·실행되도록 통합했습니다(`experiments/*.json` 25개 프리셋 전체 시작 거부 0건 확인).
+- `experiment-config-sheet.tsx`와 `ui_job_config.py`에 `core_compat`, `write_policy`, `checklist_pdf`, `contract_checks`, `xss_browser` 세부 옵션, 실행별 `judge_on_cancel` / `xss_browser_enabled`를 연동해 CLI와 UI 설정 차이를 해소했습니다.
+
+#### ④ 제출용 흑백 표 HTML(양방향 증거 앵커) & 무의존성 DOCX 보고서 (`1766e08`, `cbcfec0`, `3d9728e`)
+- **HTML 보고서 (`html_report.py`)**: 취약점 옆 `[E-001]` 클릭 → 하단 증거 표(`#evidence-E-001`) 이동, 증거 표의 역인덱스(`↩ V-001`) 및 동적 `↩ 방금 본 위치로` 버튼으로 즉시 복귀할 수 있게 구현했습니다.
+- **DOCX 보고서 (`docx_report.py`)**: 외부 패키지 없이 Python 표준 라이브러리(`zipfile` + OOXML)만으로 Word 문서를 생성하고, 긴 본문 행(`점검 목표`, `최종 요약`, `판정 근거`, `HTTP 원문`)에는 `allow_split=True`를 적용해 페이지 경계 행 나눔이 자연스럽게 처리되도록 수정했습니다.
+- **웹 UI 연동 (`f664a55`, `cbcfec0`)**: `게시 보고서` 상단에 **`HTML 보고서 보기` · `HTML 다운로드` · `DOCX 다운로드`** 버튼을 추가하고, `AI_CANDIDATE` 카드와 원클릭 필터(`9722372`)를 반영했습니다.
