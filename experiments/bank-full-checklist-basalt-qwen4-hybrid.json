@@ -75,7 +75,7 @@
           "PUT",
           "PATCH"
         ],
-        "max_calls": 500
+        "max_calls": 10000
       }
     ],
     "allow_value_transfer": [
@@ -84,23 +84,23 @@
         "methods": [
           "POST"
         ],
-        "max_calls": 40
+        "max_calls": 1000
       },
       {
         "path": "/api/transfers/recipient-inquiry/institution",
         "methods": [
           "POST"
         ],
-        "max_calls": 40
+        "max_calls": 1000
       }
     ],
     "deny": [
       "/api/admin/**",
       "/api/transfers"
     ],
-    "max_writes_total": 500,
-    "max_writes_per_path": 100,
-    "max_body_bytes": 65536
+    "max_writes_total": 10000,
+    "max_writes_per_path": 2000,
+    "max_body_bytes": 1048576
   },
   "planner_guidance": [
     "bola",
