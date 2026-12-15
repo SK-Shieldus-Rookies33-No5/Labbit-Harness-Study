@@ -281,7 +281,7 @@ if any(pattern in lowered for pattern in _QUOTA_LIMIT_MESSAGES):
 - `ui_jobs.py`에서 `write_policy`, `checklist_pdf`, `contract_checks` 거부 분기를 제거하고 `run_plan.py`와 동일하게 바인딩·실행되도록 통합했습니다(`experiments/*.json` 25개 프리셋 전체 시작 거부 0건 확인).
 - `experiment-config-sheet.tsx`와 `ui_job_config.py`에 `core_compat`, `write_policy`, `checklist_pdf`, `contract_checks`, `xss_browser` 세부 옵션, 실행별 `judge_on_cancel` / `xss_browser_enabled`를 연동해 CLI와 UI 설정 차이를 해소했습니다.
 
-#### ④ 제출용 흑백 표 HTML(양방향 증거 앵커) & 무의존성 DOCX 보고서 (`1766e08`, `cbcfec0`, `3d9728e`)
+#### ④ 제출용 HTML(양방향 증거 앵커) 및 Word(DOCX) 보고서 생성기 (`1766e08`, `cbcfec0`, `3d9728e`)
 - **HTML 보고서 (`html_report.py`)**: 취약점 옆 `[E-001]` 클릭 → 하단 증거 표(`#evidence-E-001`) 이동, 증거 표의 역인덱스(`↩ V-001`) 및 동적 `↩ 방금 본 위치로` 버튼으로 즉시 복귀할 수 있게 구현했습니다.
 - **DOCX 보고서 (`docx_report.py`)**: 외부 패키지 없이 Python 표준 라이브러리(`zipfile` + OOXML)만으로 Word 문서를 생성하고, 긴 본문 행(`점검 목표`, `최종 요약`, `판정 근거`, `HTTP 원문`)에는 `allow_split=True`를 적용해 페이지 경계 행 나눔이 자연스럽게 처리되도록 수정했습니다.
 - **웹 UI 연동 (`f664a55`, `cbcfec0`)**: `게시 보고서` 상단에 **`HTML 보고서 보기` · `HTML 다운로드` · `DOCX 다운로드`** 버튼을 추가하고, `AI_CANDIDATE` 카드와 원클릭 필터(`9722372`)를 반영했습니다.

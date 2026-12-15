@@ -52,7 +52,7 @@ flowchart TD
 | **판정 등급 & 정산** | `verdict_tiers.py`, `settlement.py`, `supersession.py`, `run_db.py` | `assurance-1` 4등급 분류, 동일 대상 구 `REVIEW` 자동 대체(supersession), 불변 리비전 게시(`run.sqlite3`) |
 | **사후 Layer 3 Judge** | `judge_post_run.py`, `judge_cli.py` | 실행 종료 후 게시된 스냅샷을 독립 LLM으로 사후 심사해 패시브·설정 결함 보완 (`llm_assessed`, 원본 정산 불변) |
 | **모델 클라이언트 & 폴백** | `model/anthropic.py`, `model/claude_cli.py`, `model/failover.py` | Anthropic API(5m/1h 프롬프트 캐시 + `input_schema` 정규화), Claude Code CLI, OpenAI/vLLM 연동 및 429/한도 소진 시 자동 폴백 |
-| **보고서 & 웹 UI** | `report/exporter.py`, `report/summary.py`, `report/html_report.py`, `report/docx_report.py`, `ui_jobs.py`, `artex-web/` | JSON·Markdown·**흑백 표 중심 HTML(양방향 증거 앵커)**·**무의존성 DOCX** 생성, 실시간 인텐트 그래프 및 결과 대시보드 |
+| **보고서 & 웹 UI** | `report/exporter.py`, `report/summary.py`, `report/html_report.py`, `report/docx_report.py`, `ui_jobs.py`, `artex-web/` | JSON · Markdown · HTML(양방향 증거 앵커) · Word(DOCX) 보고서 생성, 실시간 인텐트 그래프 및 결과 대시보드 |
 
 ---
 
@@ -77,8 +77,8 @@ flowchart TD
 
 ### 3.4 역할·라운드별 토큰 통계 및 HTML / DOCX 보고서 생성기
 - **토큰 사용 통계 (`97a3ad8`)**: `TokenUsageLedger`가 전체·계획기·워커별 입력/캐시 읽기/캐시 쓰기/출력 토큰과 라운드별 추이를 자동 집계해 보고서와 JSON에 수록합니다.
-- **HTML 보고서 생성기 (`html_report.py`, `d823942` / `1766e08`)**: 흑백 표 중심의 인쇄 친화적 단일 HTML 파일을 생성하며, 취약점 옆 증거 번호(`[E-001]`) 클릭 시 하단 증거 부록으로 이동하고, 증거 표 상단의 역인덱스(`↩ V-001`) 및 `↩ 방금 본 위치로` 버튼으로 즉시 복귀하는 양방향 앵커를 제공합니다.
-- **DOCX 보고서 생성기 (`docx_report.py`, `cbcfec0`)**: 외부 라이브러리 없이 Python 표준 라이브러리만으로 유효한 OOXML(`.docx`)을 생성해, 웹 UI(`HTML 보고서 보기` · `HTML 다운로드` · `DOCX 다운로드`)와 CLI 양쪽에서 바로 제출용 문서를 뽑을 수 있습니다.
+- **HTML 보고서 생성기 (`html_report.py`, `d823942` / `1766e08`)**: 인쇄·열람용 단일 HTML 보고서를 생성하며, 취약점 옆 증거 번호(`[E-001]`) 클릭 시 하단 증거 부록으로 이동하고, 증거 표 상단의 역인덱스(`↩ V-001`) 및 `↩ 방금 본 위치로` 버튼으로 즉시 복귀하는 양방향 앵커를 제공합니다.
+- **DOCX 보고서 생성기 (`docx_report.py`, `cbcfec0`)**: Word(DOCX) 보고서를 생성해 웹 UI(`HTML 보고서 보기` · `HTML 다운로드` · `DOCX 다운로드`)와 CLI 양쪽에서 바로 제출용 문서를 뽑을 수 있습니다.
 
 ---
 
@@ -95,7 +95,7 @@ flowchart TD
 | **Phase 5** | 12/08 ~ 12/09 | `82f6280..b970f30` | 브라우저 E2E·암호화 필드 프로브, RFC v6 `intent_context_lineage` 도입, Anthropic 네이티브 캐시 |
 | **Phase 6** | 12/10 | `b970f30..3941924` | Claude CLI·ChatGPT OAuth 연동, 워커 `--resume` 캐시, 인텐트 그래프·Judge UX 고도화 |
 | **Phase 7** | 12/10 ~ 12/11 | `3941924..f661ccd` | Mythos·Qwen4·Opus 하이브리드, UI 로그인 자격증명 수정, 플래너 크로스-라운드 캐시 |
-| **Phase 8** | 12/11 ~ 12/15 | `f661ccd..HEAD` | `intent-lineage v0.8.1` 통합, Claude CLI→API 자동 폴백, Anthropic 스키마 정규화, 역할·라운드별 토큰 통계, 랩 `write_policy` 확장, Web UI `AI_CANDIDATE`·필터 개선, 흑백 표 HTML(양방향 앵커)·DOCX 보고서 생성기, CLI/UI 옵션 동기화 및 `norma`/`strix` 비교 모드 추가 |
+| **Phase 8** | 12/11 ~ 12/15 | `f661ccd..HEAD` | `intent-lineage v0.8.1` 통합, Claude CLI→API 자동 폴백, Anthropic 스키마 정규화, 역할·라운드별 토큰 통계, 랩 `write_policy` 확장, Web UI `AI_CANDIDATE`·필터 개선, HTML(양방향 증거 앵커)·DOCX 보고서 생성기, CLI/UI 옵션 동기화 및 `norma`/`strix` 비교 모드 추가 |
 
 ---
 

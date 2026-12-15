@@ -121,7 +121,7 @@
 ## 6. 원본 아티팩트 및 무결성 식별표
 
 - **보관 경로**: `intent-context-lineage/runs/experiments/bank-full-checklist-mythos-5-2-planner-opus-5-5-worker-hybrid/bank-full-checklist-mythos-5-2-planner-opus-5-5-worker-hybrid-9862463f/`
-- **정식 보고서 출력본**: `run-report.html` (흑백 표 · 양방향 증거 앵커), `run-report.docx` (Word 제출본)
+- **정식 보고서 출력본**: `run-report.html` (양방향 증거 앵커 HTML), `run-report.docx` (Word 제출본)
 
 | 원본 파일 / 기준 | SHA-256 |
 | :--- | :--- |

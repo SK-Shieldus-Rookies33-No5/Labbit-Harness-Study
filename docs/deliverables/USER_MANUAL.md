@@ -107,7 +107,7 @@ HARNESS_READ_OUT_DIR=/path/to/runs ./start-server.sh
 3. **실행 상세 및 게시 보고서 (`/function/tasks/detail?runId=...`)**:
    - 실행이 종료되면 **게시 보고서** 패널에 요약 카드, 취약점 표, 점검 기준표, 토큰 통계, 사후 Judge 결과가 표시됩니다.
    - 패널 우측 상단의 버튼으로 정식 보고서를 즉시 열람·저장할 수 있습니다:
-     - **`HTML 보고서 보기`**: 새 탭에서 흑백 표 중심의 정식 HTML 보고서를 엽니다(취약점 ↔ 증거 양방향 앵커 및 인쇄/PDF 지원).
+     - **`HTML 보고서 보기`**: 새 탭에서 정식 HTML 보고서를 엽니다(취약점 ↔ 증거 양방향 앵커 및 인쇄/PDF 지원).
      - **`HTML 다운로드`**: `<run_id>.rev-0000.html` 단일 파일로 저장합니다.
      - **`DOCX 다운로드`**: Word·한컴·LibreOffice에서 바로 편집·제출할 수 있는 `<run_id>.rev-0000.docx` 파일로 저장합니다.
 
@@ -308,7 +308,7 @@ uv run --no-sync run-plan status runs/experiments/<실행_디렉터리>
 이미 완료된 실행 디렉터리(`run.sqlite3` 포함, `judge/judge_assessment.json` 자동 연동)에서 언제든 독립형 보고서를 생성할 수 있습니다.
 
 ```bash
-# 흑백 표 중심 HTML 보고서 생성 (취약점 [E-001] ↔ 증거 ↩ V-001 양방향 앵커 포함)
+# HTML 보고서 생성 (취약점 [E-001] ↔ 증거 ↩ V-001 양방향 앵커 포함)
 .venv/bin/python -m base_harness.report.html_report \
   --run-dir runs/experiments/<실행_디렉터리> \
   --out report.html
