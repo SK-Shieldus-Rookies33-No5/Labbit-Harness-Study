@@ -1,5 +1,10 @@
 """실행 결과 보고서의 공개 인터페이스."""
 
+from .html_report import (
+    export_run_dir_html,
+    render_report_html,
+    render_report_html_from_payload,
+)
 from .json_reporter import JsonReporter
 from .markdown_reporter import MarkdownReporter
 from .reporter import (
@@ -30,8 +35,11 @@ __all__ = [
     "TrafficReporter",
     "VulnerabilityEvidenceOutcome",
     "VulnerabilityEvidenceStatus",
+    "export_run_dir_html",
     "load_report_history",
     "load_revalidation_history",
+    "render_report_html",
+    "render_report_html_from_payload",
     "summarize_findings",
     "write_reports",
 ]
