@@ -125,11 +125,142 @@ HARNESS_READ_OUT_DIR=/path/to/runs ./start-server.sh
 | `uv run --no-sync run-plan status <런_디렉터리>` | 종료된 실행의 게시 정산(settlement)과 목표 결과를 JSON으로 조회 |
 | `uv run --no-sync run-judge --run-dir <런_디렉터리> --judge-provider-file <프로바이더.json>` | 종료된 실행에 대해 Layer 3 LLM Judge를 오프라인으로 별도 실행 |
 
-### 4.2 CLI 실행 예시
+### 4.2 JSON 설정 파일 작성법
+
+CLI(`run-plan`) 실행에는 두 종류의 JSON 파일이 필요합니다:
+1. **실험(작업) 설정 파일 (`schema_version: "experiment-1"`)**: 점검 대상 URL, 목표, 예산, 워커 프로필, 쓰기 정책 등을 정의 (`experiments/*.json` 참고)
+2. **프로바이더 설정 파일 (`schema_version: "provider-1"`)**: 사용할 LLM 모델, API 형식, 키 환경변수명, 캐시 TTL, 폴백 체인을 정의 (`providers/*.json` 참고)
+
+> **팁**: `experiments/` 폴더의 기존 프리셋을 `work/my-scan.json` 등으로 복사한 뒤 `target`, `objective`, `provider_file`만 수정해서 쓰는 것이 가장 빠릅니다.
+
+#### ① 실험 설정 JSON (`experiment-1`) 최소 작성 예시
+
+```json
+{
+  "schema_version": "experiment-1",
+  "name": "my-web-security-scan",
+  "llm_admission": "admit",
+  "ledger_projection": "stable_prefix",
+  "core_compat": true,
+  "planner_prompt_mode": "compact_schema",
+  "target": {
+    "base_url": "http://127.0.0.1:8080/",
+    "allowed_hosts": ["127.0.0.1"]
+  },
+  "objective": "대상 웹·API의 SQLi, XSS, BOLA/IDOR, 파일 다운로드 및 보안 헤더 취약점을 점검하고 증거 기반으로 판정하라.",
+  "provider_file": "../providers/claude-cli-opus-5-5-api-fallback.json",
+  "planner_provider_file": "../providers/anthropic-claude-mythos-5-2-5m.json",
+  "worker_provider_file": "../providers/claude-cli-opus-5-5-api-fallback.json",
+  "judge_provider_file": "../providers/claude-cli-opus-5-5-api-fallback.json",
+  "worker_profiles": [
+    "sandbox_recon",
+    "group:machine_oracle",
+    "group:browser_verify",
+    "bola_idor"
+  ],
+  "budgets": {
+    "max_rounds": 15,
+    "max_intents_per_round": 6,
+    "max_concurrency": 4,
+    "max_total_steps": 5000,
+    "max_total_tool_calls": 6000,
+    "max_no_progress_rounds": 5,
+    "context_mode": "intent_lineage"
+  },
+  "loop": {
+    "max_steps": 60,
+    "max_tool_calls": 90,
+    "repeat_call_limit": 8
+  },
+  "timeouts": {
+    "run_s": 7200,
+    "planner_round_s": 600,
+    "request_s": 300,
+    "tool_s": 300,
+    "finalize_reserve_s": 180
+  },
+  "write_policy": {
+    "mode": "test_account",
+    "lab_confirmed": true,
+    "accounts": ["test1", "test2"],
+    "allow": [
+      { "path": "/api/**", "methods": ["POST", "PUT", "PATCH"], "max_calls": 500 }
+    ],
+    "deny": ["/api/admin/**"],
+    "max_writes_total": 500,
+    "max_writes_per_path": 100,
+    "max_body_bytes": 65536
+  },
+  "xss_browser": {
+    "enabled": true,
+    "repeat_safe_get_confirmed": true
+  },
+  "output": {
+    "dir": "../runs/experiments/my-web-security-scan"
+  }
+}
+```
+
+| 주요 필드 | 필수 여부 | 설명 |
+| :--- | :---: | :--- |
+| `schema_version` | 필수 | 반드시 `"experiment-1"`로 지정 |
+| `name` | 필수 | 실행 식별용 이름 (결과 폴더명 접두사로 사용) |
+| `target.base_url` / `allowed_hosts` | 필수 | 점검 시작 URL과 요청을 허용할 호스트 목록 (목록 외 호스트는 자동 차단) |
+| `objective` | 필수 | 플래너에 전달할 점검 목표 문장 |
+| `provider_file` | 필수 | 기본 모델 설정 파일 경로 (이 JSON 파일 위치 기준 상대경로) |
+| `planner_provider_file` / `worker_provider_file` / `judge_provider_file` | 선택 | 역할별로 다른 모델을 배정할 때 지정 (생략 시 `provider_file` 사용) |
+| `worker_profiles` | 선택 | 활성화할 워커 프로필·그룹 목록 (`sandbox_recon`, `bola_idor`, `group:machine_oracle`, `group:browser_verify` 등) |
+| `budgets.max_rounds` | 필수 | 최대 탐색 라운드 수 (`0`으로 두면 플래너가 스스로 완료/중단할 때까지 진행) |
+| `budgets.context_mode` | 권장 | `"intent_lineage"` (권장) · `"pi_compaction"` · `"legacy"` 중 선택 |
+| `write_policy` | 선택 | 상태 변경(`POST`/`PUT`/`PATCH`) 테스트가 필요할 때만 선언. 미선언 시 읽기 전용(GET)만 허용 |
+| `xss_browser.enabled` | 선택 | `true` 설정 시 실제 Chromium(Playwright)으로 XSS 실행 여부 검증 |
+| `checklist_pdf` | 선택 | 점검 기준표 PDF를 바인딩할 경우 `{"path": "..."}` 형태로 지정 |
+
+#### ② 프로바이더 설정 JSON (`provider-1`) 작성 예시
+
+**A. Anthropic API 직접 호출 (`providers/anthropic-claude-mythos-5-2-5m.json` 형태)**
+```json
+{
+  "schema_version": "provider-1",
+  "api_format": "anthropic",
+  "base_url": "https://api.anthropic.com/v1",
+  "model": "claude-mythos-5-2",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "timeout_s": 900,
+  "context_window_tokens": 1000000,
+  "context_output_reserve_tokens": 32768,
+  "max_output_tokens": 32000,
+  "reasoning": { "effort": "medium" },
+  "max_retries": 5,
+  "prompt_cache_ttl": "5m"
+}
+```
+> **팁**: 라운드 간격이 5분을 넘기 쉬운 하이브리드 플래너에는 `"prompt_cache_ttl": "1h"`를 권장합니다.
+
+**B. Claude Code CLI + API 자동 폴백 (`providers/claude-cli-opus-5-5-api-fallback.json` 형태)**
+```json
+{
+  "schema_version": "provider-1",
+  "api_format": "claude_cli",
+  "model": "claude-opus-5-5",
+  "timeout_s": 900,
+  "context_window_tokens": 1000000,
+  "context_output_reserve_tokens": 32768,
+  "reasoning": { "effort": "medium" },
+  "max_retries": 2,
+  "fallback_provider_files": [
+    "anthropic-claude-opus-5-5-5m.json"
+  ],
+  "failover_cooldown_s": 1800.0
+}
+```
+> `api_format`은 이 외에도 OpenAI/vLLM 호환 서버용 `"openai_chat"` 등을 지원합니다. `api_key_env`에는 실제 키 값이 아니라 **`.env`에 정의된 환경 변수 이름**만 적습니다.
+
+### 4.3 CLI 실행 예시
 
 ```bash
-# 1) 설정 유효성 사전 확인 (네트워크 호출 없음)
-uv run --no-sync run-plan check experiments/local-baseline.json
+# 1) 작성한 JSON 설정 유효성 사전 확인 (네트워크 호출 없음)
+uv run --no-sync run-plan check work/my-scan.json
 
 # 2) 플래너(Mythos 5.2 API) + 워커(Opus 5.5 CLI) 혼합 구성으로 점검 실행
 uv run --no-sync run-plan run \
@@ -144,7 +275,7 @@ uv run --no-sync run-plan run \
 uv run --no-sync run-plan status runs/experiments/<실행_디렉터리>
 ```
 
-### 4.3 HTML / DOCX 보고서 CLI 생성
+### 4.4 HTML / DOCX 보고서 CLI 생성
 
 이미 완료된 실행 디렉터리(`run.sqlite3` 포함, `judge/judge_assessment.json` 자동 연동)에서 언제든 독립형 보고서를 생성할 수 있습니다.
 
