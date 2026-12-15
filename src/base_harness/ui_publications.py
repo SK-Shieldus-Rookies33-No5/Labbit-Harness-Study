@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -13,6 +14,7 @@ from base_harness.errors import RevisionReadError
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import _metadata as _approval_metadata
 from base_harness.report.approval_revision_read import read_verified_approval_revision
+from base_harness.report.html_report import render_report_html_from_payload
 from base_harness.report.publication_markdown import validate_v2_publication_markdown
 from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION
 from base_harness.report.revision_view import _verified_revision_meta, verified_archive_report
@@ -145,7 +147,11 @@ def get_published_report(
     archive_errors: Callable[[dict[str, Any]], AbstractContextManager],
     verify_settlement: Callable,
 ) -> tuple[bytes, str, str]:
-    if type(revision) is not int or not 0 <= revision <= 9999 or fmt not in ("json", "markdown"):
+    if (
+        type(revision) is not int
+        or not 0 <= revision <= 9999
+        or fmt not in ("json", "markdown", "html")
+    ):
         raise UiJobApiError(
             HTTPStatus.BAD_REQUEST, "invalid_query_param", "invalid revision/format"
         )
@@ -160,6 +166,8 @@ def get_published_report(
             if head is None or revision > head:
                 raise RevisionReadError(404, "revision_not_found")
             if ruleset == APPROVAL_WORKFLOW_VERSION:
+                if fmt == "html":
+                    raise RevisionReadError(400, "unsupported_approval_report_format")
                 _, document, _ = read_verified_approval_revision(db, run_id, revision)
                 row = db.execute(
                     f"SELECT {fmt} FROM main.public_reports WHERE revision=?", (revision,)
@@ -207,6 +215,19 @@ def get_published_report(
                         correction=report["settlement"] if corrected else None,
                     )
                     content = md_blob
+                elif fmt == "html":
+                    judge_doc: dict[str, Any] | None = None
+                    judge_path = Path(rec["run_dir"]) / "judge" / "judge_assessment.json"
+                    if judge_path.is_file():
+                        try:
+                            parsed_judge = json.loads(judge_path.read_text(encoding="utf-8"))
+                            if isinstance(parsed_judge, dict):
+                                judge_doc = parsed_judge
+                        except (OSError, ValueError):
+                            judge_doc = None
+                    content = render_report_html_from_payload(
+                        report, judge_doc=judge_doc
+                    ).encode("utf-8")
                 else:
                     content = json_blob
     except RevisionReadError as exc:
@@ -218,9 +239,11 @@ def get_published_report(
             "report verification failed",
         ) from exc
 
-    mime = (
-        "application/json; charset=utf-8" if fmt == "json" else "text/markdown; charset=utf-8"
-    )
-    suffix = "json" if fmt == "json" else "md"
+    mime = {
+        "json": "application/json; charset=utf-8",
+        "markdown": "text/markdown; charset=utf-8",
+        "html": "text/html; charset=utf-8",
+    }[fmt]
+    suffix = {"json": "json", "markdown": "md", "html": "html"}[fmt]
     filename = f"{run_id}.rev-{revision:04d}.{suffix}"
     return content, mime, filename

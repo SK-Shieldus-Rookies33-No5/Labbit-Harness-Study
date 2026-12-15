@@ -4,7 +4,7 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { ArrowLeftIcon, RefreshCwIcon } from "lucide-react";
+import { ArrowLeftIcon, DownloadIcon, ExternalLinkIcon, RefreshCwIcon } from "lucide-react";
 
 import { PublishedReportView } from "@/components/harness-report/published-report";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -269,6 +269,27 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
     };
   }, [isLive, loadRun]);
 
+  const [htmlBusy, setHtmlBusy] = React.useState(false);
+
+  const openHtmlReport = React.useCallback(
+    async (revision: number) => {
+      setHtmlBusy(true);
+      try {
+        const url = `/api/harness/runs/${encodeURIComponent(runId)}/report/revisions/${revision}/published/html`;
+        const res = await fetch(url, { credentials: "omit" });
+        if (!res.ok) return;
+        const htmlText = await res.text();
+        const blob = new Blob([htmlText], { type: "text/html; charset=utf-8" });
+        const blobUrl = URL.createObjectURL(blob);
+        window.open(blobUrl, "_blank", "noopener,noreferrer");
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+      } finally {
+        setHtmlBusy(false);
+      }
+    },
+    [runId],
+  );
+
   return (
     <div className="flex flex-1 flex-col gap-4">
       <header className="sticky top-0 z-10 flex flex-wrap items-center gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
@@ -489,10 +510,33 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                 )}
                 {publication?.state === "published" && (
                   <div className="grid gap-3">
-                    <div className="flex flex-wrap items-center gap-2 text-sm">
-                      <Badge>리비전 {publication.revision}</Badge>
-                      <Badge variant="outline">{publication.outcomeLabel}</Badge>
-                      <code className="text-xs">{String(publication.settlement.id)}</code>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge>리비전 {publication.revision}</Badge>
+                        <Badge variant="outline">{publication.outcomeLabel}</Badge>
+                        <code className="text-xs">{String(publication.settlement.id)}</code>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={htmlBusy}
+                          onClick={() => void openHtmlReport(publication.revision)}
+                        >
+                          <ExternalLinkIcon className="mr-1.5 size-3.5" />
+                          {htmlBusy ? "생성 중…" : "HTML 보고서 보기"}
+                        </Button>
+                        <Button asChild variant="outline" size="sm">
+                          <a
+                            href={`/api/harness/runs/${encodeURIComponent(runId)}/report/revisions/${publication.revision}/published/html`}
+                            download={`${runId}.rev-${String(publication.revision).padStart(4, "0")}.html`}
+                          >
+                            <DownloadIcon className="mr-1.5 size-3.5" />
+                            HTML 다운로드
+                          </a>
+                        </Button>
+                      </div>
                     </div>
                     <PublishedReportView report={publication.report} markdown={publication.markdown} runId={runId} />
                   </div>
