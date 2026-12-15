@@ -58,6 +58,8 @@ from base_harness.worker_profiles import PENTEST_ORACLE_TOOL, SANDBOX_PROXY_PROF
 # Start refusals of the jobs server (`ui_jobs._prepare_run`) a job summary can predict from its
 # configuration alone, in the order the start path checks them. Each code is the exact
 # `error.code` that start answers; such a job starts from `run-plan` only.
+# Retained as constants for backward compatibility; contract_checks, checklist_pdf and write_policy
+# are now wired into `ui_jobs._prepare_run` and start on the jobs server.
 START_REFUSAL_CONTRACT_CHECKS = "contract_checks_unsupported"
 START_REFUSAL_CHECKLIST_PDF = "checklist_pdf_unsupported"
 START_REFUSAL_WRITE_POLICY = "write_policy_unsupported"
@@ -69,14 +71,8 @@ START_NOTICE_SANDBOX_PROXY = "sandbox_proxy_unavailable"
 
 def jobs_server_start_refusals(cfg: ExperimentConfig) -> list[str]:
     """Codes the jobs server's start refuses this configuration with (empty: it may start)."""
-    refusals: list[str] = []
-    if cfg.contract_checks is not None:
-        refusals.append(START_REFUSAL_CONTRACT_CHECKS)
-    if cfg.checklist_pdf is not None:
-        refusals.append(START_REFUSAL_CHECKLIST_PDF)
-    if cfg.write_policy is not None:
-        refusals.append(START_REFUSAL_WRITE_POLICY)
-    return refusals
+    _ = cfg
+    return []
 
 
 def jobs_server_start_notices(cfg: ExperimentConfig) -> list[str]:
@@ -175,9 +171,10 @@ def public_job_summary(
         "coverage_checks": eff.get("coverage_checks"),
         **(
             {
-                # Read-only in the UI: the catalog is authored offline and kept on edits.
+                # Summary only: full catalog is kept verbatim on unrelated edits or replaced
+                # explicitly via JSON input.
                 "contract_checks": {
-                    "read_only": True,
+                    "read_only": False,
                     "catalog_id": cfg.contract_checks.catalog_id,
                     "catalog_sha256": cfg.contract_checks.sha256,
                     "planner_claim": cfg.contract_checks.planner_claim,
@@ -188,10 +185,11 @@ def public_job_summary(
         ),
         **(
             {
-                # Read-only in the UI: bound by run-plan, kept as written on edits. Listings
-                # neither open nor hash the file; only its name is shown.
+                # Validated relative path only (never a host path); listings neither open nor
+                # hash the file.
                 "checklist_pdf": {
-                    "read_only": True,
+                    "read_only": False,
+                    "path": cfg.checklist_pdf.declared,
                     "file_name": cfg.checklist_pdf.declared.rsplit("/", 1)[-1],
                     "target_kind": cfg.checklist_pdf.target_kind,
                 }
@@ -721,6 +719,10 @@ def _save_job_locked(
         "criteria",
         "auto_criteria",
         "coverage_checks",
+        "contract_checks",
+        "checklist_pdf",
+        "write_policy",
+        "core_compat",
         "private_tools",
         "llm_admission",
         "worker_profiles",
@@ -816,6 +818,7 @@ def _save_job_locked(
     _merge_file_download(doc, payload, stored, create_only=create_only)
     _merge_worker_scope(doc, payload, stored, create_only=create_only)
     _merge_context_mode(doc, payload, stored, create_only=create_only)
+    _merge_stored_budget_extras(doc, stored, create_only=create_only)
     if "xss_browser" in payload:
         if payload["xss_browser"] is not None:
             doc["xss_browser"] = payload["xss_browser"]
@@ -823,29 +826,22 @@ def _save_job_locked(
         doc["xss_browser"] = stored["xss_browser"]
     if has_coverage:
         doc["coverage_checks"] = coverage_value
-    # The contract catalog is not editable here (it is not in allowed_top, so a payload carrying
-    # it is refused above). An update keeps the stored raw section byte for byte.
-    if not create_only and "contract_checks" in stored:
-        doc["contract_checks"] = stored["contract_checks"]
-    # The checklist PDF reference is not editable either (not in allowed_top). An update keeps
-    # the stored raw value, string or object form, exactly as written. A reference the guard
-    # cannot vouch for never reaches this line: `_enforce_edit_guards` refused it above.
-    if not create_only and "checklist_pdf" in stored:
-        doc["checklist_pdf"] = stored["checklist_pdf"]
-    # Preserve file-only settings even when disabled. Any declared write_policy blocks UI start.
+    _merge_contract_checks(doc, payload, stored, create_only=create_only)
+    _merge_checklist_pdf(doc, payload, stored, exp_root, create_only=create_only)
+    _merge_write_policy(doc, payload, stored, create_only=create_only)
+    _merge_core_compat(doc, payload, stored, create_only=create_only)
+    # Preserve file-only settings even when disabled.
     for key in (
         "bola_read_attestation",
         "archive_coverage_report",
         "frontier_coverage_gate",
         "passive_http_verify",
-        "write_policy",
         # Iter49: the run requirement catalog is file-only (not in allowed_top); an unrelated
         # save keeps it.
         "requirements",
         # Iter51: file-only run opt-ins, kept by an unrelated save like requirements.
         "ledger_projection",
         "ledger_fold_threshold_bytes",
-        "core_compat",
         # Iter52: the file-only planner prompt mode, kept by an unrelated save.
         "planner_prompt_mode",
         # Iter53: the file-only Pi compaction settings, kept by an unrelated save.
@@ -1005,7 +1001,7 @@ def _enforce_edit_guards(
             "job declares a model provider route outside the current provider catalog; "
             "edit the experiment file directly",
         )
-    if guards.get("checklist") is not None:
+    if guards.get("checklist") is not None and "checklist_pdf" not in payload:
         raise UiJobApiError(
             HTTPStatus.CONFLICT,
             "job_checklist_unrepresentable",
@@ -1107,6 +1103,103 @@ def _merge_context_mode(
     if kept != CONTEXT_MODE_LEGACY:
         # A malformed stored value is carried as is and refused by the loader (fail closed).
         doc["budgets"] = {**(budgets or {}), "context_mode": kept}
+
+
+_CLI_BUDGET_EXTRA_KEYS = (
+    "max_consecutive_planner_errors",
+    "max_retries_per_reason",
+    "max_retries_per_target",
+    "max_final_review_sweep_rounds",
+)
+
+
+def _merge_stored_budget_extras(
+    doc: dict[str, Any], stored: Mapping[str, Any], *, create_only: bool
+) -> None:
+    """Keep CLI-only budget subfields the sheet does not render when absent from an update."""
+    if create_only:
+        return
+    stored_budgets = stored.get("budgets")
+    budgets = doc.get("budgets")
+    if not isinstance(stored_budgets, Mapping) or not isinstance(budgets, Mapping):
+        return
+    missing = {
+        key: copy.deepcopy(stored_budgets[key])
+        for key in _CLI_BUDGET_EXTRA_KEYS
+        if key in stored_budgets and key not in budgets
+    }
+    if missing:
+        doc["budgets"] = {**budgets, **missing}
+
+
+def _merge_core_compat(
+    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
+) -> None:
+    """`core_compat`: true enables it, false/null omits (default), absent keeps stored value."""
+    if "core_compat" not in payload:
+        if not create_only and "core_compat" in stored:
+            doc["core_compat"] = stored["core_compat"]
+        return
+    value = payload["core_compat"]
+    if value is None:
+        return
+    if type(value) is not bool:
+        raise _invalid_job("core_compat must be a boolean")
+    if value:
+        doc["core_compat"] = True
+
+
+def _merge_write_policy(
+    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
+) -> None:
+    """`write_policy`: absent keeps stored raw value, null removes it, value replaces it."""
+    if not create_only and "write_policy" not in payload:
+        if "write_policy" in stored:
+            doc["write_policy"] = copy.deepcopy(stored["write_policy"])
+        return
+    value = payload.get("write_policy")
+    if value is None:
+        return
+    _reject_masked_strings(value, field="write_policy")
+    doc["write_policy"] = value
+
+
+def _merge_checklist_pdf(
+    doc: dict[str, Any],
+    payload: Mapping[str, Any],
+    stored: Mapping[str, Any],
+    exp_root: Path,
+    *,
+    create_only: bool,
+) -> None:
+    """`checklist_pdf`: absent keeps stored raw value, null removes, value validates fail closed."""
+    if not create_only and "checklist_pdf" not in payload:
+        if "checklist_pdf" in stored:
+            doc["checklist_pdf"] = copy.deepcopy(stored["checklist_pdf"])
+        return
+    value = payload.get("checklist_pdf")
+    if value is None:
+        return
+    _reject_masked_strings(value, field="checklist_pdf")
+    reason = _checklist_issue(exp_root, value)
+    if reason is not None:
+        raise _invalid_job(f"checklist_pdf is invalid ({reason})")
+    doc["checklist_pdf"] = value
+
+
+def _merge_contract_checks(
+    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
+) -> None:
+    """`contract_checks`: absent keeps stored raw value, null removes it, value replaces it."""
+    if not create_only and "contract_checks" not in payload:
+        if "contract_checks" in stored:
+            doc["contract_checks"] = copy.deepcopy(stored["contract_checks"])
+        return
+    value = payload.get("contract_checks")
+    if value is None:
+        return
+    _reject_masked_strings(value, field="contract_checks")
+    doc["contract_checks"] = value
 
 
 def _merge_worker_scope(

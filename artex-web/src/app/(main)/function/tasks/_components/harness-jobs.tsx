@@ -16,12 +16,14 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import {
   beginStart,
   buildStartBody,
   canSubmitNewStart,
+  type ChecklistPdfOption,
   classifyRunOutcome,
   contextModeLabel,
   contextModeOf,
@@ -40,6 +42,7 @@ import {
   onStartHttpResponse,
   onStartTransportError,
   parseAttachmentSummaries,
+  parseChecklistPdfCatalog,
   parseInvalidJobs,
   parseProviderCatalog,
   readAttachments,
@@ -118,7 +121,10 @@ export function HarnessJobsPanel({
   const [providersUnavailable, setProvidersUnavailable] = React.useState(false);
   const [workerProfiles, setWorkerProfiles] = React.useState<WorkerProfile[] | null>(null);
   const [workerGroups, setWorkerGroups] = React.useState<WorkerGroup[] | null>(null);
+  const [checklistPdfs, setChecklistPdfs] = React.useState<ChecklistPdfOption[]>([]);
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
+  const [startJudgeOnCancel, setStartJudgeOnCancel] = React.useState<boolean | null>(null);
+  const [startXssBrowserEnabled, setStartXssBrowserEnabled] = React.useState<boolean | null>(null);
   const [runs, setRuns] = React.useState<HarnessRunSnapshot[]>([]);
   const [now, setNow] = React.useState(() => Date.now());
   const [loading, setLoading] = React.useState(true);
@@ -148,6 +154,8 @@ export function HarnessJobsPanel({
     setAttachments([]);
     setAttachmentError(null);
     setReadingAttachments(false);
+    setStartJudgeOnCancel(null);
+    setStartXssBrowserEnabled(null);
     return () => {
       attachmentRead.current = null;
       startContext.current = null;
@@ -167,6 +175,9 @@ export function HarnessJobsPanel({
       const profilesPromise = fetch("/api/harness/worker-profiles", { credentials: "omit" })
         .then(async (res) => (res.ok ? parseWorkerProfileCatalog(await res.json()) : null))
         .catch(() => null);
+      const checklistPdfsPromise = fetch("/api/harness/checklist-pdfs", { credentials: "omit" })
+        .then(async (res) => (res.ok ? parseChecklistPdfCatalog(await res.json()) : []))
+        .catch(() => []);
       const [jobsRes, runsRes, provRes] = await Promise.all([
         fetch("/api/harness/jobs", { credentials: "omit" }),
         fetch("/api/harness/runs", { credentials: "omit" }),
@@ -194,10 +205,14 @@ export function HarnessJobsPanel({
       // A transient failed refresh keeps the catalog already loaded (an open sheet keeps its options).
       setProviders((previous) => nextProviderCatalog(previous, providerCatalog));
       setProvidersUnavailable(providerCatalog.unavailable);
-      const profileCatalog = await profilesPromise;
+      const [profileCatalog, availableChecklistPdfs] = await Promise.all([
+        profilesPromise,
+        checklistPdfsPromise,
+      ]);
       if (!isLatest()) return;
       setWorkerProfiles(profileCatalog?.profiles ?? null);
       setWorkerGroups(profileCatalog?.groups ?? null);
+      setChecklistPdfs(availableChecklistPdfs);
       setSelectedJobId((prev) =>
         prev && validJobs.some((j) => j.job_id === prev) ? prev :
           (validJobs.find((j) => j.job_id === requestedJobId)?.job_id ?? validJobs[0]?.job_id ?? ""),
@@ -239,8 +254,11 @@ export function HarnessJobsPanel({
 
   const selectedJob = jobs.find((item) => item.job_id === selectedJobId) ?? null;
   const canEditAttachments = Boolean(selectedJob && !readingAttachments && !analysis.busy && canSubmitNewStart(flow));
-  // The jobs server refuses these starts (write_policy, checklist_pdf, contract_checks): run-plan only.
   const startRefusals = selectedJob ? startRefusalLines(selectedJob) : [];
+  const hasJudgeConfigured = Boolean(selectedJob?.judge_provider && selectedJob.judge_provider.source !== "disabled");
+  const effectiveJudgeOnCancel = startJudgeOnCancel ?? serverOptions?.judge_on_cancel ?? false;
+  const serverXssAvailable = serverOptions?.xss_browser_enabled ?? true;
+  const effectiveXssBrowserEnabled = startXssBrowserEnabled ?? serverXssAvailable;
 
   async function handleAttachFiles(event: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.currentTarget.files ?? []);
@@ -279,7 +297,13 @@ export function HarnessJobsPanel({
     if (selection && (!selectedPdf || !("media_type" in selectedPdf))) return;
     let body: string;
     try {
-      body = buildStartBody(reqId, files);
+      const startOpts = {
+        ...(startJudgeOnCancel !== null ? { judgeOnCancel: startJudgeOnCancel } : {}),
+        ...(job.xss_browser && startXssBrowserEnabled !== null
+          ? { xssBrowserEnabled: startXssBrowserEnabled }
+          : {}),
+      };
+      body = buildStartBody(reqId, files, undefined, startOpts);
     } catch (error) {
       setAttachmentError(error instanceof RangeError ? error.message : "시작 요청을 만들 수 없습니다.");
       return;
@@ -378,6 +402,7 @@ export function HarnessJobsPanel({
               providersUnavailable={providersUnavailable}
               workerProfiles={workerProfiles}
               workerGroups={workerGroups}
+              checklistPdfs={checklistPdfs}
               onSaved={(savedId) => {
                 setSelectedJobId(savedId);
                 void loadCatalogAndRuns();
@@ -390,6 +415,7 @@ export function HarnessJobsPanel({
                 providersUnavailable={providersUnavailable}
                 workerProfiles={workerProfiles}
                 workerGroups={workerGroups}
+                checklistPdfs={checklistPdfs}
                 onSaved={(savedId) => {
                   setSelectedJobId(savedId);
                   void loadCatalogAndRuns();
@@ -600,6 +626,22 @@ export function HarnessJobsPanel({
                         </dd>
                       </div>
                     )}
+                    {selectedJob.checklist_pdf && (
+                      <div className="sm:col-span-2">
+                        <dt className="font-medium inline">점검 기준표 PDF: </dt>
+                        <dd className="inline font-mono">
+                          {selectedJob.checklist_pdf.path ?? selectedJob.checklist_pdf.file_name} ({selectedJob.checklist_pdf.target_kind})
+                        </dd>
+                      </div>
+                    )}
+                    {selectedJob.contract_checks && (
+                      <div className="sm:col-span-2">
+                        <dt className="font-medium inline">계약 점검 카탈로그: </dt>
+                        <dd className="inline font-mono">
+                          {selectedJob.contract_checks.catalog_id} ({selectedJob.contract_checks.items}개 · {selectedJob.contract_checks.planner_claim})
+                        </dd>
+                      </div>
+                    )}
                     {selectedJob.auth_header && (
                       <div className="sm:col-span-2">
                         <dt className="font-medium inline">인증 헤더 선언: </dt>
@@ -623,6 +665,33 @@ export function HarnessJobsPanel({
               )}
 
               <div className="grid gap-3 rounded-lg border border-primary/30 bg-primary/5 p-3">
+                {selectedJob && (hasJudgeConfigured || selectedJob.xss_browser) && (
+                  <div className="flex flex-wrap items-center gap-4 text-xs">
+                    {hasJudgeConfigured && (
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <Checkbox
+                          checked={effectiveJudgeOnCancel}
+                          disabled={!canEditAttachments}
+                          onCheckedChange={(checked) => setStartJudgeOnCancel(checked === true)}
+                        />
+                        <span>취소 시 Judge 실행 (`judge_on_cancel`)</span>
+                      </label>
+                    )}
+                    {selectedJob.xss_browser && (
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <Checkbox
+                          checked={effectiveXssBrowserEnabled}
+                          disabled={!canEditAttachments}
+                          onCheckedChange={(checked) => setStartXssBrowserEnabled(checked === true)}
+                        />
+                        <span>
+                          XSS 브라우저 관찰 활성화 (`xss_browser_enabled`)
+                          {!serverXssAvailable && effectiveXssBrowserEnabled ? " — 서버 비활성" : ""}
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"

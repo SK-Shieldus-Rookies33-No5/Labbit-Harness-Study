@@ -92,6 +92,79 @@ class ChecklistCatalog:
     def to_dict(self) -> dict[str, Any]:
         return json.loads(_json(asdict(self)))
 
+    @classmethod
+    def from_dict(cls, data: Any) -> ChecklistCatalog:
+        """Reconstruct and verify a serialized catalog (`checklist_catalog.json`)."""
+        if not isinstance(data, dict) or data.get("schema_version") != "checklist-pdf-1":
+            raise _error("invalid_catalog", "invalid checklist catalog schema")
+        source_name = data.get("source_name")
+        pdf_sha256 = data.get("pdf_sha256")
+        page_count = data.get("page_count")
+        target_kind = data.get("target_kind")
+        raw_items = data.get("items")
+        expected_digest = data.get("catalog_digest")
+        if (
+            not isinstance(source_name, str)
+            or not source_name.strip()
+            or not isinstance(pdf_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", pdf_sha256)
+            or type(page_count) is not int
+            or page_count < 1
+            or target_kind not in ("web", "mobile", "all")
+            or not isinstance(raw_items, list)
+            or not isinstance(expected_digest, str)
+        ):
+            raise _error("invalid_catalog", "malformed checklist catalog fields")
+        valid_scopes = ("common", "web_only", "app_only", "appendix_mobile", "unknown")
+        items: list[ChecklistItem] = []
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                raise _error("invalid_catalog", "malformed checklist catalog item")
+            pages = raw.get("pages")
+            if (
+                not isinstance(pages, list)
+                or any(type(p) is not int or p < 1 for p in pages)
+                or not all(
+                    isinstance(raw.get(k), str)
+                    for k in (
+                        "item_id", "section", "number", "title", "description",
+                        "web_mapping", "mobile_mapping",
+                    )
+                )
+                or raw.get("scope") not in valid_scopes
+                or type(raw.get("applicable")) is not bool
+                or (
+                    raw.get("inapplicable_reason") is not None
+                    and not isinstance(raw.get("inapplicable_reason"), str)
+                )
+            ):
+                raise _error("invalid_catalog", "malformed checklist catalog item")
+            items.append(
+                ChecklistItem(
+                    item_id=raw["item_id"],
+                    section=raw["section"],
+                    number=raw["number"],
+                    title=raw["title"],
+                    description=raw["description"],
+                    web_mapping=raw["web_mapping"],
+                    mobile_mapping=raw["mobile_mapping"],
+                    pages=tuple(pages),
+                    scope=raw["scope"],
+                    applicable=raw["applicable"],
+                    inapplicable_reason=raw.get("inapplicable_reason"),
+                )
+            )
+        catalog = cls(
+            source_name=source_name,
+            pdf_sha256=pdf_sha256,
+            page_count=page_count,
+            target_kind=target_kind,
+            items=tuple(items),
+        )
+        if catalog.catalog_digest != expected_digest:
+            raise _error("invalid_catalog", "checklist catalog digest mismatch")
+        return catalog
+
     def planner_summary(self, max_bytes: int = 1536) -> str:
         """A bounded JSON inventory of open identifiers in document order."""
         ids = [item.item_id for item in self.items if item.applicable]

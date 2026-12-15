@@ -381,37 +381,42 @@ def _declare(tmp_path: Path, job: str, value) -> Path:
 
 
 @pytest.mark.parametrize("attachments", [None, [{"name": "note.txt", "text": "private"}]])
-def test_jobs_server_refuses_to_start_a_checklist_job(tmp_path, attachments):
+def test_jobs_server_starts_and_binds_a_checklist_job(tmp_path, poppler, attachments):
     with _server(tmp_path) as (svc, srv):
         _create(srv, "j")
-        _create(srv, "plain")
         (tmp_path / "experiments" / "criteria.pdf").write_bytes(FAKE)
         _declare(tmp_path, "j", "criteria.pdf")
         body = {"start_request_id": "req-checklist-0001"}
         if attachments is not None:
             body["attachments"] = attachments
         status, out = _http_json(f"{srv.url}/jobs/j/start", method="POST", body=body)
-        assert status == 400 and out["error"] == {
-            "code": "checklist_pdf_unsupported",
-            "message": "jobs with checklist_pdf start from run-plan, not the jobs server",
-        }
-        # An identical replay of the refused request is the same refusal, not a conflict.
-        assert _http_json(f"{srv.url}/jobs/j/start", method="POST", body=body) == (status, out)
+        assert status == 201, out
+        run_id = out["run_id"]
+        svc.wait_run(run_id, timeout_s=10.0)
+        run_dir = tmp_path / "runs" / run_id
+        effective = json.loads((run_dir / "experiment.effective.json").read_text(encoding="utf-8"))
+        assert effective["checklist_pdf"] == summary("config")
+        catalog_path = run_dir / "checklist_catalog.json"
+        assert catalog_path.is_file()
+        assert json.loads(catalog_path.read_text(encoding="utf-8"))["pdf_sha256"] == FAKE_SHA
+        # Recovery rebuilds the bound checklist from checklist_catalog.json and matches bytes.
+        rec = svc._authorize_run("local", run_id)
+        prepared, binding = svc._rebuild_for_recovery("local", rec, review=False)
+        assert binding is None and prepared is not None
+        assert prepared.checklist is not None
+        assert prepared.checklist.catalog.pdf_sha256 == FAKE_SHA
+        svc._close_unregistered_harness(prepared.harness)
+
+        # Fail closed when the checklist PDF is missing at start time (no host path leaked).
+        (tmp_path / "experiments" / "criteria.pdf").unlink()
         with pytest.raises(UiJobApiError) as error:
             svc.start_job(
-                "local", "j", "req-checklist-0002",
+                "local", "j", "req-checklist-missing-0002",
                 None if attachments is None else Attachments.parse(attachments),
             )
-        assert (error.value.status, error.value.code) == (400, "checklist_pdf_unsupported")
-        assert not list((tmp_path / "runs").glob("j-*/experiment.effective.json"))
-        # A different request under the refused id is still a conflict.
-        status, out = _http_json(f"{srv.url}/jobs/plain/start", method="POST", body=body)
-        assert status == 409 and out["error"]["code"] == "start_request_conflict"
-        # The paired allowed case: the same request for a job without a checklist starts.
-        body["start_request_id"] = "req-checklist-0003"
-        status, out = _http_json(f"{srv.url}/jobs/plain/start", method="POST", body=body)
-        assert status == 201, out
-        svc.wait_run(out["run_id"], timeout_s=10.0)
+        assert error.value.status == 400
+        assert error.value.code.startswith("checklist_pdf_")
+        assert str(tmp_path) not in error.value.message
 
 
 @pytest.mark.parametrize("declared", [
@@ -428,8 +433,9 @@ def test_unrelated_put_keeps_the_raw_checklist_field(tmp_path, declared):
 
         status, job = _http_json(f"{srv.url}/jobs/j")
         assert status == 200 and "checklist" not in job["edit_guards"]
+        expected_path = declared["path"] if isinstance(declared, dict) else declared
         assert job["checklist_pdf"] == {
-            "read_only": True, "file_name": "criteria.pdf",
+            "read_only": False, "path": expected_path, "file_name": "criteria.pdf",
             "target_kind": declared["target_kind"] if isinstance(declared, dict) else "web",
         }
 
@@ -441,13 +447,26 @@ def test_unrelated_put_keeps_the_raw_checklist_field(tmp_path, declared):
         assert type(after["checklist_pdf"]) is type(declared)
         assert load_experiment(path).checklist_pdf.to_json() == declared
 
-        # The field is not editable: a payload that carries it is refused, bytes untouched.
+        # An invalid/missing checklist_pdf is refused fail-closed, bytes untouched.
         before = _sha(path)
         status, out = _put(srv, "j", checklist_pdf="other.pdf")
+        assert status == 400 and out["error"]["code"] == "invalid_job_config"
+        status, out = _put(srv, "j", checklist_pdf="../../outside.pdf")
         assert status == 400 and out["error"]["code"] == "invalid_job_config"
         status, out = _put(srv, "j", objective="Stale", expected_revision="0" * 64)
         assert status == 409 and out["error"]["code"] == "job_conflict"
         assert _sha(path) == before
+
+        # Explicit valid replacement and explicit null removal succeed.
+        (tmp_path / "experiments" / "other.pdf").write_bytes(FAKE)
+        status, out = _put(srv, "j", checklist_pdf={"path": "other.pdf", "target_kind": "app"})
+        assert status == 200, out
+        assert out["checklist_pdf"] == {
+            "read_only": False, "path": "other.pdf", "file_name": "other.pdf", "target_kind": "app",
+        }
+        status, out = _put(srv, "j", checklist_pdf=None)
+        assert status == 200, out
+        assert "checklist_pdf" not in _stored(tmp_path, "j")
 
 
 def _unsafe(tmp_path: Path, kind: str):

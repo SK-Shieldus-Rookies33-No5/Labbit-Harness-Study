@@ -44,7 +44,17 @@ function wireAttachment(file: HarnessAttachment): AttachmentInput {
     : { name: file.name, media_type: file.media_type, data_base64: file.data_base64 };
 }
 
-export function buildStartBody(requestId: string, files: HarnessAttachment[], apiKey?: string): string {
+export interface StartRunOptions {
+  judgeOnCancel?: boolean;
+  xssBrowserEnabled?: boolean;
+}
+
+export function buildStartBody(
+  requestId: string,
+  files: HarnessAttachment[],
+  apiKey?: string,
+  options?: StartRunOptions,
+): string {
   if (apiKey !== undefined && (
     !apiKey.trim() || !/^[\x20-\x7e]+$/.test(apiKey) || byteLength(apiKey) > MAX_API_KEY_BYTES
   )) throw new RangeError("LLM API 키는 공백만 입력할 수 없으며 영문·숫자·기호로 최대 4096바이트입니다.");
@@ -53,6 +63,8 @@ export function buildStartBody(requestId: string, files: HarnessAttachment[], ap
     start_request_id: requestId,
     ...(attachments.length ? { attachments } : {}),
     ...(apiKey ? { api_key: apiKey } : {}),
+    ...(options?.judgeOnCancel !== undefined ? { judge_on_cancel: options.judgeOnCancel } : {}),
+    ...(options?.xssBrowserEnabled !== undefined ? { xss_browser_enabled: options.xssBrowserEnabled } : {}),
   });
   if (byteLength(body) > MAX_START_BYTES) throw new RangeError(START_SIZE_ERROR);
   return body;
@@ -295,6 +307,49 @@ export interface HarnessServerOptions {
   judge_on_cancel: boolean;
   /** 작업 서버는 녹화 프록시를 띄우지 않는다(항상 false). */
   recording_proxy: boolean;
+  /** 작업 서버의 XSS 브라우저 관찰기 활성 여부 (`HARNESS_UI_XSS_BROWSER_ENABLED`). */
+  xss_browser_enabled?: boolean;
+}
+
+export const CHECKLIST_TARGET_KINDS = ["web", "app", "all"] as const;
+export type ChecklistTargetKind = (typeof CHECKLIST_TARGET_KINDS)[number];
+
+export interface ChecklistPdfOption {
+  path: string;
+  file_name: string;
+}
+
+export interface HarnessChecklistPdfSummary {
+  read_only?: boolean;
+  path?: string;
+  file_name: string;
+  target_kind: ChecklistTargetKind;
+}
+
+export interface HarnessContractChecksSummary {
+  read_only?: boolean;
+  catalog_id: string;
+  catalog_sha256: string;
+  planner_claim: string;
+  items: number;
+}
+
+export function isChecklistTargetKind(value: unknown): value is ChecklistTargetKind {
+  return typeof value === "string" && (CHECKLIST_TARGET_KINDS as readonly string[]).includes(value);
+}
+
+/** `/checklist-pdfs` 응답 파서. 허용된 상대 경로 항목만 반환한다. */
+export function parseChecklistPdfCatalog(value: unknown): ChecklistPdfOption[] {
+  const obj = plainRecord(value);
+  if (!obj || !Array.isArray(obj.files)) return [];
+  const out: ChecklistPdfOption[] = [];
+  for (const entry of obj.files) {
+    const rec = plainRecord(entry);
+    if (rec && typeof rec.path === "string" && typeof rec.file_name === "string" && rec.path.trim()) {
+      out.push({ path: rec.path, file_name: rec.file_name });
+    }
+  }
+  return out;
 }
 
 const LEDGER_PROJECTION_DEFAULT = "sliding_window";
@@ -371,24 +426,34 @@ export function parseServerOptions(value: unknown): HarnessServerOptions | null 
     !options ||
     typeof options.permission_approval !== "string" ||
     typeof options.judge_on_cancel !== "boolean" ||
-    typeof options.recording_proxy !== "boolean"
+    typeof options.recording_proxy !== "boolean" ||
+    (options.xss_browser_enabled !== undefined && typeof options.xss_browser_enabled !== "boolean")
   )
     return null;
   return {
     permission_approval: options.permission_approval,
     judge_on_cancel: options.judge_on_cancel,
     recording_proxy: options.recording_proxy,
+    ...(options.xss_browser_enabled !== undefined ? { xss_browser_enabled: options.xss_browser_enabled } : {}),
   };
 }
 
 /** 작업 서버의 시작 플래그 표시 문구. */
 export function serverOptionLabels(options: HarnessServerOptions | null): string[] {
   if (!options) return [];
-  return [
+  const labels = [
     `권한 승인: ${PERMISSION_APPROVAL_LABEL[options.permission_approval] ?? options.permission_approval}`,
     options.judge_on_cancel ? "취소 시 Judge 실행 (--judge-on-cancel)" : "취소 시 Judge 미실행",
     options.recording_proxy ? "녹화 프록시 사용" : "녹화 프록시 없음 (샌드박스 네트워크·범위 내 POST 는 run-plan 전용)",
   ];
+  if (options.xss_browser_enabled !== undefined) {
+    labels.push(
+      options.xss_browser_enabled
+        ? "XSS 브라우저 관찰 가능"
+        : "XSS 브라우저 관찰 비활성 (HARNESS_UI_XSS_BROWSER_ENABLED=0)",
+    );
+  }
+  return labels;
 }
 
 export function isContextMode(value: unknown): value is ContextMode {
@@ -459,6 +524,10 @@ export interface HarnessJobSummary {
    * 않는다(`buildJobScopeFields`). `sqli` 는 이 화면에서 편집하지 않는다.
    */
   coverage_checks?: HarnessCoverageChecks | null;
+  /** 점검 기준표 PDF 요약 (상대 경로·파일명·대상 유형). */
+  checklist_pdf?: HarnessChecklistPdfSummary | null;
+  /** 호스트 계약 점검 카탈로그 요약 (ID·SHA-256·항목 수). */
+  contract_checks?: HarnessContractChecksSummary | null;
   /** 저장된 원본 파일 바이트의 SHA-256. 편집 저장 때 `expected_revision` 으로 보낸다. */
   revision?: string;
   output_subdir?: string | null;
@@ -486,6 +555,8 @@ export interface HarnessJobSummary {
     static_paths: string[];
     repeat_safe_query_paths: { path: string; parameter_names: string[] }[];
     external_static_origins: string[];
+    local_signer_status?: boolean;
+    scope_mode?: "exact" | "origin";
   } | null;
   private_tools: Record<string, unknown> | null;
   /** 실험 파일의 opt-in 검증 스위치. 읽기 전용 표시이며 편집 저장 때 보내지 않는다. */
@@ -522,6 +593,8 @@ export interface HarnessJobEditGuards {
   output_custom: boolean;
   /** `private_tools`가 기본 sqlmap 위치·필드로 재구성할 수 없는 선언이다. */
   private_tools_custom: boolean;
+  /** 저장된 `checklist_pdf`가 누락·심볼릭 링크·범위 밖 경로인 경우. */
+  checklist?: { reason: string };
 }
 
 const ROUTE_FIELD_LABEL: Record<HarnessRouteIssue["field"], string> = {
@@ -955,6 +1028,29 @@ function validRunOptions(value: unknown): boolean {
   );
 }
 
+function validChecklistPdf(value: unknown): boolean {
+  const entry = plainRecord(value);
+  return (
+    !!entry &&
+    typeof entry.file_name === "string" &&
+    isChecklistTargetKind(entry.target_kind) &&
+    (entry.path === undefined || typeof entry.path === "string") &&
+    (entry.read_only === undefined || typeof entry.read_only === "boolean")
+  );
+}
+
+function validContractChecks(value: unknown): boolean {
+  const entry = plainRecord(value);
+  return (
+    !!entry &&
+    typeof entry.catalog_id === "string" &&
+    typeof entry.catalog_sha256 === "string" &&
+    typeof entry.planner_claim === "string" &&
+    Number.isInteger(entry.items) &&
+    (entry.read_only === undefined || typeof entry.read_only === "boolean")
+  );
+}
+
 function validCoverageUnlock(value: unknown): boolean {
   const unlock = plainRecord(value);
   if (!unlock) return false;
@@ -998,6 +1094,8 @@ export function isHarnessJobSummary(value: unknown): value is HarnessJobSummary 
     (item.private_tools === null || !!plainRecord(item.private_tools)) &&
     (item.edit_guards === undefined || validEditGuards(item.edit_guards)) &&
     (item.xss_browser == null || validBrowser(item.xss_browser)) &&
+    (item.checklist_pdf == null || validChecklistPdf(item.checklist_pdf)) &&
+    (item.contract_checks == null || validContractChecks(item.contract_checks)) &&
     (item.verification_options == null || validVerificationOptions(item.verification_options)) &&
     (item.run_options === undefined || validRunOptions(item.run_options)) &&
     (item.coverage_unlock === undefined || validCoverageUnlock(item.coverage_unlock)) &&

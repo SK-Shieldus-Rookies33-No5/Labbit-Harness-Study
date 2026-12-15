@@ -22,11 +22,15 @@ import {
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  CHECKLIST_TARGET_KINDS,
+  type ChecklistPdfOption,
+  type ChecklistTargetKind,
   CONTEXT_MODE_LABELS,
   CONTEXT_MODES,
   type ContextMode,
   type HarnessJobSummary,
   type HarnessProviderSummary,
+  isChecklistTargetKind,
   isContextMode,
   profileOverrideRows,
   routeIssueLines,
@@ -94,6 +98,7 @@ export function ExperimentConfigSheet({
   providersUnavailable = false,
   workerProfiles,
   workerGroups = null,
+  checklistPdfs = [],
   onSaved,
   startOpen = false,
 }: {
@@ -104,6 +109,8 @@ export function ExperimentConfigSheet({
   workerProfiles: WorkerProfile[] | null;
   /** Loaded task-nature groups (empty groups included); null when unknown. */
   workerGroups?: WorkerGroup[] | null;
+  /** Safe relative checklist PDF options discovered by the jobs server. */
+  checklistPdfs?: ChecklistPdfOption[];
   onSaved: (savedJobId: string) => void;
   startOpen?: boolean;
 }) {
@@ -118,6 +125,9 @@ export function ExperimentConfigSheet({
   const outputCustom = isEdit && Boolean(job?.edit_guards?.output_custom);
   const privateToolsCustom = isEdit && Boolean(job?.edit_guards?.private_tools_custom);
   const hadFileDownload = isEdit && Boolean(job?.file_download);
+  const hadWritePolicy = isEdit && Boolean(job?.coverage_unlock?.write_policy);
+  const hadChecklistPdf = isEdit && Boolean(job?.checklist_pdf);
+  const hadContractChecks = isEdit && Boolean(job?.contract_checks);
   const hasCustomCompletionRules = Boolean(job && (
     job.has_criteria && !job.auto_criteria
   ));
@@ -127,25 +137,41 @@ export function ExperimentConfigSheet({
   const formId = React.useId();
   // 시트를 연 시점의 상태. revision 은 열 때만 갱신한다(폴링으로 job 이 바뀌어도 유지).
   const [state, setState] = React.useState<SheetState>(() => initialSheetState(job));
+  const [checklistPath, setChecklistPath] = React.useState<string>(() => job?.checklist_pdf?.path ?? "");
   const [providerSelections, setProviderSelections] = React.useState<Record<string, string>>(
     () => initialProviderSelections(job, workerProfiles, providers, workerGroups),
   );
   const patch = (next: Partial<SheetState>) => setState((current) => ({ ...current, ...next }));
   const {
     scanProfiles, scanProfilesTouched, useAuthHeader, useFileDownload, replaceFileDownload,
-    useXssBrowser, confirmRepeatSafeGet, useSqlmap, sqlmapGet, sqlmapPost,
-    stopOnWorkerFailure, contextMode, autoCriteria, coverageBola,
+    useXssBrowser, confirmRepeatSafeGet, xssScopeMode, xssLocalSignerStatus,
+    useSqlmap, sqlmapGet, sqlmapPost,
+    stopOnWorkerFailure, contextMode, coreCompat,
+    useWritePolicy, replaceWritePolicy,
+    useChecklistPdf, checklistTargetKind,
+    useContractChecks, replaceContractChecks,
+    autoCriteria, coverageBola,
   } = state;
   const setUseAuthHeader = (v: boolean) => patch({ useAuthHeader: v });
   const setUseFileDownload = (v: boolean) => patch({ useFileDownload: v });
   const setUseXssBrowser = (v: boolean) => patch({ useXssBrowser: v, xssBrowserTouched: true });
   const setConfirmRepeatSafeGet = (v: boolean) => patch({ confirmRepeatSafeGet: v, xssBrowserTouched: true });
+  const setXssScopeMode = (v: "exact" | "origin") => patch({ xssScopeMode: v, xssBrowserTouched: true });
+  const setXssLocalSignerStatus = (v: boolean) => patch({ xssLocalSignerStatus: v, xssBrowserTouched: true });
   const setReplaceFileDownload = (v: boolean) => patch({ replaceFileDownload: v });
   const setUseSqlmap = (v: boolean) => patch({ useSqlmap: v, sqlmapTouched: true });
   const setSqlmapGet = (v: boolean) => patch({ sqlmapGet: v, sqlmapTouched: true });
   const setSqlmapPost = (v: boolean) => patch({ sqlmapPost: v, sqlmapTouched: true });
   const setStopOnWorkerFailure = (v: boolean) => patch({ stopOnWorkerFailure: v });
   const setContextMode = (v: ContextMode) => patch({ contextMode: v });
+  const setCoreCompat = (v: boolean) => patch({ coreCompat: v, coreCompatTouched: true });
+  const setUseWritePolicy = (v: boolean) => patch({ useWritePolicy: v });
+  const setReplaceWritePolicy = (v: boolean) => patch({ replaceWritePolicy: v });
+  const setUseChecklistPdf = (v: boolean) => patch({ useChecklistPdf: v, checklistPdfTouched: true });
+  const setChecklistTargetKind = (v: ChecklistTargetKind) =>
+    patch({ checklistTargetKind: v, checklistPdfTouched: true });
+  const setUseContractChecks = (v: boolean) => patch({ useContractChecks: v });
+  const setReplaceContractChecks = (v: boolean) => patch({ replaceContractChecks: v });
   const setAutoCriteria = (v: boolean) => patch({ autoCriteria: v });
   const setCoverageBola = (v: boolean) => patch({ coverageBola: v });
   const hasSqliCoverage = Boolean(job?.coverage_checks?.sqli);
@@ -165,6 +191,7 @@ export function ExperimentConfigSheet({
     if (!open) return;
     setError(null);
     setState(initialSheetState(job));
+    setChecklistPath(job?.checklist_pdf?.path ?? "");
     setProviderSelections(initialProviderSelections(job, workerProfiles, providers, workerGroups));
   }, [open, job?.job_id]);
 
@@ -600,6 +627,31 @@ export function ExperimentConfigSheet({
                         />
                         입력한 대상 URL과 쿼리 GET 경로는 브라우저가 다시 요청해도 상태 변경이 없음을 확인했습니다.
                       </label>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <Field>
+                          <FieldLabel htmlFor={`${formId}-xss-scope`} className="text-xs">
+                            브라우저 관찰 범위 (`scope_mode`)
+                          </FieldLabel>
+                          <NativeSelect
+                            id={`${formId}-xss-scope`}
+                            value={xssScopeMode}
+                            onChange={(event) => {
+                              const next = event.currentTarget.value;
+                              if (next === "exact" || next === "origin") setXssScopeMode(next);
+                            }}
+                          >
+                            <NativeSelectOption value="exact">지정 URL만 (exact)</NativeSelectOption>
+                            <NativeSelectOption value="origin">대상 출처 전체 (origin)</NativeSelectOption>
+                          </NativeSelect>
+                        </Field>
+                        <label className="flex items-center gap-2 pt-4 text-xs">
+                          <Checkbox
+                            checked={xssLocalSignerStatus}
+                            onCheckedChange={(checked) => setXssLocalSignerStatus(checked === true)}
+                          />
+                          <span>로컬 서명기 상태 확인 (`local_signer_status`)</span>
+                        </label>
+                      </div>
                     </>
                   )}
                 </div>
@@ -650,6 +702,13 @@ export function ExperimentConfigSheet({
                   플래너·워커에 전달할 컨텍스트 구성 방식입니다. 기본값은 레거시이며, 인텐트 리니지는 작업 계보 기반 컨텍스트를 사용합니다.
                 </FieldDescription>
               </Field>
+              <label className="flex items-center gap-2 text-xs">
+                <Checkbox
+                  checked={coreCompat}
+                  onCheckedChange={(checked) => setCoreCompat(checked === true)}
+                />
+                <span>코어 호환 모드 (`core_compat`)</span>
+              </label>
             </div>
 
             <div className="rounded-md border p-3 grid gap-2">
@@ -928,6 +987,221 @@ export function ExperimentConfigSheet({
                   </FieldDescription>
                 )}
               </Field>
+            </div>
+
+            <div className="rounded-md border p-3 grid gap-2">
+              <label className="flex items-center gap-2 font-medium text-sm">
+                <Checkbox
+                  checked={useWritePolicy}
+                  onCheckedChange={(checked) => setUseWritePolicy(checked === true)}
+                />
+                <span>테스트 계정 쓰기 정책 (`write_policy`)</span>
+              </label>
+              {!useWritePolicy && hadWritePolicy && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  저장하면 기존 쓰기 정책 선언이 삭제됩니다.
+                </p>
+              )}
+              {useWritePolicy && hadWritePolicy && !replaceWritePolicy && (
+                <div className="grid gap-2 text-xs">
+                  <p>
+                    저장된 쓰기 정책의 계정·경로는 비공개이며, 교체하지 않고 저장하면 원본이 그대로 유지됩니다.
+                  </p>
+                  <dl className="grid grid-cols-2 gap-1 sm:grid-cols-3">
+                    <div>
+                      <dt className="inline font-medium">모드: </dt>
+                      <dd className="inline font-mono">{job?.coverage_unlock?.write_policy?.mode}</dd>
+                    </div>
+                    <div>
+                      <dt className="inline font-medium">허용 규칙: </dt>
+                      <dd className="inline font-mono">{job?.coverage_unlock?.write_policy?.allow_rules}개</dd>
+                    </div>
+                    <div>
+                      <dt className="inline font-medium">최대 쓰기: </dt>
+                      <dd className="inline font-mono">{job?.coverage_unlock?.write_policy?.max_writes_total}회</dd>
+                    </div>
+                  </dl>
+                  <div>
+                    <Button type="button" size="sm" variant="outline" onClick={() => setReplaceWritePolicy(true)}>
+                      새 JSON으로 교체
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {useWritePolicy && (!hadWritePolicy || replaceWritePolicy) && (
+                <Field>
+                  <FieldLabel htmlFor={`${formId}-write-policy`} className="text-xs">
+                    쓰기 정책 JSON (`write-policy-1`)
+                  </FieldLabel>
+                  <Textarea
+                    id={`${formId}-write-policy`}
+                    name="write_policy_json"
+                    rows={5}
+                    defaultValue={defaults.write_policy_json}
+                    placeholder={'{\n  "mode": "test_account",\n  "lab_confirmed": true,\n  "accounts": ["test1"],\n  "allow": [{"path": "/api/**", "methods": ["POST"], "max_calls": 100}]\n}'}
+                  />
+                  <FieldDescription>
+                    `mode`, `lab_confirmed`, `accounts`, `allow`, `deny`, 예산 등을 JSON 객체로 입력합니다.
+                    {hadWritePolicy && (
+                      <>
+                        {" "}
+                        <button type="button" className="underline" onClick={() => setReplaceWritePolicy(false)}>
+                          교체 취소
+                        </button>
+                      </>
+                    )}
+                  </FieldDescription>
+                </Field>
+              )}
+            </div>
+
+            <div className="rounded-md border p-3 grid gap-2">
+              <label className="flex items-center gap-2 font-medium text-sm">
+                <Checkbox
+                  checked={useChecklistPdf}
+                  onCheckedChange={(checked) => setUseChecklistPdf(checked === true)}
+                />
+                <span>점검 기준표 PDF (`checklist_pdf`)</span>
+              </label>
+              {!useChecklistPdf && hadChecklistPdf && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  저장하면 기존 점검 기준표 PDF 선언이 삭제됩니다.
+                </p>
+              )}
+              {useChecklistPdf && (
+                <div className="grid gap-2">
+                  {checklistPdfs.length > 0 && (
+                    <Field>
+                      <FieldLabel htmlFor={`${formId}-checklist-select`} className="text-xs">
+                        발견된 기준표 PDF 선택
+                      </FieldLabel>
+                      <NativeSelect
+                        id={`${formId}-checklist-select`}
+                        value={checklistPdfs.some((item) => item.path === checklistPath) ? checklistPath : ""}
+                        onChange={(event) => {
+                          const next = event.currentTarget.value;
+                          if (next) {
+                            setChecklistPath(next);
+                            patch({ checklistPdfTouched: true });
+                          }
+                        }}
+                      >
+                        <NativeSelectOption value="">직접 입력 또는 아래 목록에서 선택</NativeSelectOption>
+                        {checklistPdfs.map((item) => (
+                          <NativeSelectOption key={item.path} value={item.path}>
+                            {item.file_name} ({item.path})
+                          </NativeSelectOption>
+                        ))}
+                      </NativeSelect>
+                    </Field>
+                  )}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <Field className="sm:col-span-2">
+                      <FieldLabel htmlFor={`${formId}-checklist-path`} className="text-xs">
+                        상대 경로 (`experiments/` 기준)
+                      </FieldLabel>
+                      <Input
+                        id={`${formId}-checklist-path`}
+                        name="checklist_pdf_path"
+                        value={checklistPath}
+                        onChange={(event) => {
+                          setChecklistPath(event.currentTarget.value);
+                          patch({ checklistPdfTouched: true });
+                        }}
+                        placeholder="../docs/Labbit점검기준표.pdf"
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor={`${formId}-checklist-kind`} className="text-xs">
+                        대상 유형 (`target_kind`)
+                      </FieldLabel>
+                      <NativeSelect
+                        id={`${formId}-checklist-kind`}
+                        value={checklistTargetKind}
+                        onChange={(event) => {
+                          const next = event.currentTarget.value;
+                          if (isChecklistTargetKind(next)) setChecklistTargetKind(next);
+                        }}
+                      >
+                        {CHECKLIST_TARGET_KINDS.map((kind) => (
+                          <NativeSelectOption key={kind} value={kind}>
+                            {kind}
+                          </NativeSelectOption>
+                        ))}
+                      </NativeSelect>
+                    </Field>
+                  </div>
+                  <FieldDescription>
+                    실험 폴더 기준 상대 경로(`.pdf`, 선두 `..` 1단계까지)만 허용하며 심볼릭 링크는 차단합니다.
+                  </FieldDescription>
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-md border p-3 grid gap-2">
+              <label className="flex items-center gap-2 font-medium text-sm">
+                <Checkbox
+                  checked={useContractChecks}
+                  onCheckedChange={(checked) => setUseContractChecks(checked === true)}
+                />
+                <span>호스트 계약 점검 (`contract_checks`)</span>
+              </label>
+              {!useContractChecks && hadContractChecks && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  저장하면 기존 계약 점검 카탈로그 선언이 삭제됩니다.
+                </p>
+              )}
+              {useContractChecks && hadContractChecks && !replaceContractChecks && (
+                <div className="grid gap-2 text-xs">
+                  <p>
+                    저장된 계약 카탈로그는 교체하지 않고 저장하면 원본 그대로 유지됩니다.
+                  </p>
+                  <dl className="grid grid-cols-2 gap-1 sm:grid-cols-3">
+                    <div>
+                      <dt className="inline font-medium">카탈로그: </dt>
+                      <dd className="inline font-mono">{job?.contract_checks?.catalog_id}</dd>
+                    </div>
+                    <div>
+                      <dt className="inline font-medium">항목 수: </dt>
+                      <dd className="inline font-mono">{job?.contract_checks?.items}개</dd>
+                    </div>
+                    <div>
+                      <dt className="inline font-medium">판정 권한: </dt>
+                      <dd className="inline font-mono">{job?.contract_checks?.planner_claim}</dd>
+                    </div>
+                  </dl>
+                  <div>
+                    <Button type="button" size="sm" variant="outline" onClick={() => setReplaceContractChecks(true)}>
+                      새 JSON으로 교체
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {useContractChecks && (!hadContractChecks || replaceContractChecks) && (
+                <Field>
+                  <FieldLabel htmlFor={`${formId}-contract-checks`} className="text-xs">
+                    계약 점검 카탈로그 JSON
+                  </FieldLabel>
+                  <Textarea
+                    id={`${formId}-contract-checks`}
+                    name="contract_checks_json"
+                    rows={5}
+                    defaultValue={defaults.contract_checks_json}
+                    placeholder='{"version": 2, "catalog_id": "api-contract", "planner_claim": "advisory", "items": [...]}'
+                  />
+                  <FieldDescription>
+                    `version`, `catalog_id`, `items`를 포함한 계약 카탈로그 JSON 객체를 입력합니다.
+                    {hadContractChecks && (
+                      <>
+                        {" "}
+                        <button type="button" className="underline" onClick={() => setReplaceContractChecks(false)}>
+                          교체 취소
+                        </button>
+                      </>
+                    )}
+                  </FieldDescription>
+                </Field>
+              )}
             </div>
               </div>
             </details>

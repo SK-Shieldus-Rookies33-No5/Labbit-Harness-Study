@@ -111,24 +111,28 @@ def _start(srv, job: str, request_id: str) -> tuple[int, dict[str, Any]]:
 
 
 @pytest.mark.parametrize(
-    ("extra", "code"),
+    "extra",
     [
-        ({"write_policy": {"mode": "off"}}, "write_policy_unsupported"),
-        ({"checklist_pdf": "checklist.pdf"}, "checklist_pdf_unsupported"),
+        {"write_policy": {"mode": "off"}},
+        {"checklist_pdf": "checklist.pdf"},
     ],
     ids=["write_policy", "checklist_pdf"],
 )
-def test_start_refusals_predict_the_start_error_code(
-    tmp_path: Path, extra: dict[str, Any], code: str
+def test_start_refusals_empty_now_that_write_policy_and_checklist_are_wired(
+    tmp_path: Path, extra: dict[str, Any]
 ) -> None:
     _output_fixture(tmp_path, "j", None, **extra)
     (tmp_path / "experiments" / "checklist.pdf").write_bytes(b"%PDF-1.4\n")
     with _server(tmp_path) as (_svc, srv):
-        assert _get(srv, "j")["start_refusals"] == [code]
+        assert _get(srv, "j")["start_refusals"] == []
         status, out = _start(srv, "j", "req-refusal-0001")
-    assert status == 400, out
-    assert out["error"]["code"] == code
-    assert not list((tmp_path / "runs").glob("j-*"))
+    # write_policy mode=off starts (201); fake unparseable PDF fails closed at bind (400).
+    if "write_policy" in extra:
+        assert status == 201, out
+    else:
+        assert status == 400, out
+        assert out["error"]["code"] != "checklist_pdf_unsupported"
+        assert not list((tmp_path / "runs").glob("j-*"))
 
 
 def test_job_without_refusals_is_not_refused_for_those_reasons(tmp_path: Path) -> None:
@@ -178,6 +182,7 @@ def test_list_jobs_reports_server_start_options(tmp_path: Path, flags: dict[str,
         "permission_approval": "auto_in_scope" if flags else "none",
         "judge_on_cancel": bool(flags),
         "recording_proxy": False,
+        "xss_browser_enabled": True,
     }
 
 

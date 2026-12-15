@@ -39,6 +39,7 @@ from base_harness import (
     worker_profiles,
 )
 from base_harness.app import Harness
+from base_harness.checklist_pdf import ChecklistCatalog
 from base_harness.config import (
     Approval,
     CredentialReference,
@@ -66,6 +67,10 @@ from base_harness.planner.iterative import (
     FILE_DOWNLOAD_METADATA_KEY,
     FILE_DOWNLOAD_METADATA_VALUE,
 )
+from base_harness.policy.write_policy import (
+    WritePolicyError,
+    check_write_policy_accounts,
+)
 from base_harness.prompts import LEGACY_FULL, PromptError, normalize_prompt_layers
 from base_harness.protocols import ModelClient
 from base_harness.public_lineage import (
@@ -82,13 +87,19 @@ from base_harness.run_db import (
     verified_revision_decision,
 )
 from base_harness.run_plan import (  # noqa: PLC2701
+    CHECKLIST_CATALOG_FILE,
+    CONTRACT_CATALOG_FILE,
     EFFECTIVE_CONFIG_NAME,
+    BoundChecklist,
+    ChecklistPdfSpec,
     ExperimentConfig,
     _validate_experiment,
     apply_auto_criteria,
+    apply_contract_checks,
     apply_coverage_checks,
     auto_criteria_approval,
     backfill_provider_models,
+    bind_checklist,
     coverage_metadata,
     effective_config,
     harness_config_for_selections,
@@ -98,11 +109,12 @@ from base_harness.run_plan import (  # noqa: PLC2701
     require_oracle_profile,
     require_ptai_install,
     resolve_provider_selections,
+    unknown_selected_profile_ids,
     unknown_worker_profile_ids,
     xss_browser_metadata,
 )
 from base_harness.scan_selection import encode_scan_profiles, selected_objective
-from base_harness.settlement import COVERAGE_PRODUCER
+from base_harness.settlement import CONTRACT_PRODUCER, COVERAGE_PRODUCER
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
@@ -373,6 +385,7 @@ class _PreparedRun:
     model: Any
     judge_model: Any
     effective_bytes: bytes
+    checklist: BoundChecklist | None = None
 
     @property
     def effective_sha256(self) -> str:
@@ -423,11 +436,16 @@ def _drop_generated_criteria(document: dict[str, Any]) -> None:
         del document["criteria"]
         return
     rules = criteria.get("rules")
-    if "coverage_checks" not in document or not isinstance(rules, list):
+    generated_producers: set[str] = set()
+    if "coverage_checks" in document:
+        generated_producers.add(COVERAGE_PRODUCER)
+    if "contract_checks" in document:
+        generated_producers.add(CONTRACT_PRODUCER)
+    if not generated_producers or not isinstance(rules, list):
         return
     kept = [
         rule for rule in rules
-        if not (isinstance(rule, dict) and rule.get("producer") == COVERAGE_PRODUCER)
+        if not (isinstance(rule, dict) and rule.get("producer") in generated_producers)
     ]
     if kept or set(criteria) - {"rules", "selection"} or criteria.get("selection") != "unique":
         document["criteria"] = {**criteria, "rules": kept}
@@ -436,7 +454,52 @@ def _drop_generated_criteria(document: dict[str, Any]) -> None:
         del document["criteria"]
 
 
-def _config_from_effective_record(raw: bytes, run_id: str) -> tuple[ExperimentConfig, Any]:
+_CHECKLIST_CATALOG_MAX_BYTES = 4 * 1024 * 1024
+_CHECKLIST_ERR_CODE_RE = re.compile(r"\b(checklist_pdf_[a-z0-9_]+)\b")
+
+
+def _bind_ui_checklist(cfg: ExperimentConfig) -> BoundChecklist | None:
+    """Bind `cfg.checklist_pdf` using run-plan's exact reader without leaking host paths."""
+    if cfg.checklist_pdf is None:
+        return None
+    try:
+        return bind_checklist(cfg)
+    except ExperimentError as exc:
+        text = str(exc)
+        for prefix in (f"{cfg.source}: ", f"{cfg.source.resolve()}: "):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                break
+        match = _CHECKLIST_ERR_CODE_RE.search(text)
+        code = match.group(1) if match else "invalid_checklist_pdf"
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, code, sanitize_output_text(text)
+        ) from None
+
+
+def _bound_checklist_from_recovery(run_dir: Path, raw_summary: Any) -> BoundChecklist:
+    """Rebuild and verify a run's bound checklist from `checklist_catalog.json`."""
+    if not isinstance(raw_summary, dict):
+        raise ValueError("invalid checklist_pdf summary")
+    source = raw_summary.get("source")
+    if source not in ("config", "cli"):
+        raise ValueError("invalid checklist_pdf source")
+    raw_catalog = _read_bounded_sidecar(
+        run_dir, CHECKLIST_CATALOG_FILE, _CHECKLIST_CATALOG_MAX_BYTES
+    )
+    if raw_catalog is None:
+        raise ValueError("checklist catalog sidecar is missing")
+    parsed = json.loads(raw_catalog.decode("utf-8"))
+    catalog = ChecklistCatalog.from_dict(parsed)
+    bound = BoundChecklist(catalog, source)
+    if bound.summary() != raw_summary:
+        raise ValueError("checklist catalog summary mismatch")
+    return bound
+
+
+def _config_from_effective_record(
+    raw: bytes, run_id: str, *, run_dir: Path | None = None
+) -> tuple[ExperimentConfig, Any, BoundChecklist | None]:
     """ENH-06 (3.6): the configuration a UI run started with, rebuilt from its effective record.
 
     The record is non-secret, so no key comes from it. Provider routes are taken back as the
@@ -452,6 +515,13 @@ def _config_from_effective_record(raw: bytes, run_id: str) -> tuple[ExperimentCo
     if not isinstance(source, str) or not source:
         raise ValueError("effective record has no source")
     document = {k: v for k, v in data.items() if k not in _EFFECTIVE_DERIVED_KEYS}
+    bound_checklist: BoundChecklist | None = None
+    raw_checklist = document.get("checklist_pdf")
+    if isinstance(raw_checklist, dict) and "catalog_digest" in raw_checklist:
+        if run_dir is None:
+            raise ValueError("checklist_pdf recovery requires run_dir")
+        bound_checklist = _bound_checklist_from_recovery(run_dir, raw_checklist)
+        del document["checklist_pdf"]
     selections = data.get("provider_selections")
     for role in ("planner", "worker"):
         entry = selections.get(role) if isinstance(selections, dict) else None
@@ -463,7 +533,18 @@ def _config_from_effective_record(raw: bytes, run_id: str) -> tuple[ExperimentCo
         document["worker_profile_provider_files"] = data["worker_profile_provider_files"]
     _drop_generated_criteria(document)
     raw_document = json.loads(json.dumps(document))
-    return _validate_experiment(Path(source), document), raw_document
+    cfg = _validate_experiment(Path(source), document)
+    if bound_checklist is not None:
+        # Preserve key position in `cfg.to_dict()` so `effective_config(..., checklist=...)`
+        # renders byte-identical JSON to the original start record; `_prepare_run` never opens it.
+        cfg = dataclasses.replace(
+            cfg,
+            checklist_pdf=ChecklistPdfSpec(
+                declared=bound_checklist.catalog.source_name,
+                target_kind=raw_checklist["target_kind"],
+            ),
+        )
+    return cfg, raw_document, bound_checklist
 
 
 _PUBLIC_STOP_REASONS = frozenset(reason.value for reason in StopReason)
@@ -1319,7 +1400,35 @@ class UiJobService:
             ),
             "judge_on_cancel": self._judge_on_cancel,
             "recording_proxy": False,
+            "xss_browser_enabled": self._xss_browser_observer is not None,
         }
+
+    def list_checklist_pdfs(self) -> dict[str, Any]:
+        """List non-symlink regular `.pdf` files under `experiments/` and `../docs/` (relative)."""
+        exp_root = self._experiments_dir
+        entries: list[dict[str, str]] = []
+        scan_roots: list[tuple[Path, str]] = [(exp_root, "")]
+        docs_dir = exp_root.parent / "docs"
+        try:
+            docs_mode = os.lstat(docs_dir).st_mode
+            if stat.S_ISDIR(docs_mode) and not stat.S_ISLNK(docs_mode):
+                scan_roots.append((docs_dir, "../docs/"))
+        except OSError:
+            pass
+        for directory, prefix in scan_roots:
+            if not directory.is_dir():
+                continue
+            try:
+                children = sorted(directory.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for child in children:
+                if not child.name.lower().endswith(".pdf"):
+                    continue
+                rel = f"{prefix}{child.name}"
+                if _checklist_issue(exp_root, rel) is None:
+                    entries.append({"path": rel, "file_name": child.name})
+        return {"files": entries}
 
     def list_skills(self) -> dict[str, Any]:
         root = worker_profiles.ROOT / "skills"
@@ -1604,6 +1713,8 @@ class UiJobService:
         attachments: Attachments | None = None,
         *,
         api_key: str | None = None,
+        judge_on_cancel: bool | None = None,
+        xss_browser_enabled: bool | None = None,
     ) -> tuple[int, dict[str, Any]]:
         safe_job = _validate_id(job_id, _ID_RE, "job_id")
         safe_req = _validate_id(start_request_id, _START_REQ_RE, "start_request_id")
@@ -1618,6 +1729,18 @@ class UiJobService:
                 HTTPStatus.BAD_REQUEST,
                 "invalid_api_key",
                 "api_key must be a nonempty printable ASCII string",
+            )
+        if judge_on_cancel is not None and type(judge_on_cancel) is not bool:
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_request",
+                "judge_on_cancel must be a boolean",
+            )
+        if xss_browser_enabled is not None and type(xss_browser_enabled) is not bool:
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_request",
+                "xss_browser_enabled must be a boolean",
             )
         if attachments is not None and not attachments.pins:
             attachments = None
@@ -1634,7 +1757,15 @@ class UiJobService:
                         503, "attachment_writer_unavailable", "attachment writer is unavailable"
                     )
                 raise UiJobApiError(503, "start_writer_unavailable", "start writer is unavailable")
-            return self._start_job(owner, safe_job, safe_req, attachments, api_key)
+            return self._start_job(
+                owner,
+                safe_job,
+                safe_req,
+                attachments,
+                api_key,
+                judge_on_cancel=judge_on_cancel,
+                xss_browser_enabled=xss_browser_enabled,
+            )
 
     def _prepare_run(
         self,
@@ -1645,6 +1776,8 @@ class UiJobService:
         *,
         attachments: Attachments | None = None,
         snapshot: tuple[ExperimentConfig, Any] | None = None,
+        bound_checklist: BoundChecklist | None = None,
+        xss_browser_enabled: bool | None = None,
         review: bool = True,
     ) -> _PreparedRun:
         """Everything a run needs before its directory exists: configuration, keys, harness,
@@ -1664,28 +1797,16 @@ class UiJobService:
                 snapshot if snapshot is not None
                 else load_job_snapshot(self._experiments_dir, safe_job)
             )
-            if cfg.contract_checks is not None:
-                # Contract runs start from run-plan only in Phase 1; this start path does not
-                # wire the host evaluator, so it refuses instead of silently ignoring the catalog.
+            if xss_browser_enabled is False and cfg.xss_browser is not None:
+                cfg = dataclasses.replace(cfg, xss_browser=None)
+            elif xss_browser_enabled is True and cfg.xss_browser is None:
                 raise UiJobApiError(
-                    HTTPStatus.BAD_REQUEST, "contract_checks_unsupported",
-                    "jobs with contract_checks start from run-plan, not the jobs server",
-                )
-            if cfg.checklist_pdf is not None:
-                # This start path does not bind the checklist catalog (no read, hash or
-                # matrix), so it refuses instead of silently ignoring the declared PDF.
-                raise UiJobApiError(
-                    HTTPStatus.BAD_REQUEST, "checklist_pdf_unsupported",
-                    _CHECKLIST_START_REFUSAL,
-                )
-            if cfg.write_policy is not None:
-                # Coverage Unlock RFC 2.4 (F3): this start path builds its own PolicyConfig and
-                # does not carry the write policy, so it refuses instead of dropping the key.
-                raise UiJobApiError(
-                    HTTPStatus.BAD_REQUEST, "write_policy_unsupported",
-                    "jobs with write_policy start from run-plan, not the jobs server",
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_request",
+                    "xss_browser_enabled requires a job with xss_browser",
                 )
             cfg = apply_coverage_checks(cfg)
+            cfg = apply_contract_checks(cfg)
             cfg, auto_criteria = apply_auto_criteria(cfg)
             criteria_approval = auto_criteria_approval(cfg, auto_criteria)
             if self._start_authorizer is not None:
@@ -1751,8 +1872,13 @@ class UiJobService:
                     sanitize_output_text(str(exc)),
                 ) from exc
 
+            checklist = (
+                bound_checklist if bound_checklist is not None else _bind_ui_checklist(cfg)
+            )
+
             selections = resolve_provider_selections(cfg)
             try:
+                unknown_selected = unknown_selected_profile_ids(cfg)
                 unknown_profiles = unknown_worker_profile_ids(selections)
             except (OSError, ValueError) as exc:
                 raise UiJobApiError(
@@ -1760,6 +1886,13 @@ class UiJobService:
                     "invalid_worker_profiles",
                     "Worker profile configuration could not be loaded.",
                 ) from exc
+            if unknown_selected:
+                names = ", ".join(sanitize_output_text(p[:64]) for p in unknown_selected)
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_job_config",
+                    f"unknown worker profile id(s) in worker_profiles: {names}",
+                )
             if unknown_profiles:
                 names = ", ".join(sanitize_output_text(p[:64]) for p in unknown_profiles)
                 raise UiJobApiError(
@@ -1882,8 +2015,32 @@ class UiJobService:
                     "xss_browser_unavailable",
                     "XSS browser observation is disabled on this UI jobs server",
                 )
+            # Keep the operator's in-scope env login references (browser_login's
+            # credential_id); replacing them with the job's bearer references dropped them.
+            login_credentials = _job_login_credentials(
+                base_config.login_credentials, bearer_credentials, hosts,
+                allow_originless=self._allow_originless_env_credentials,
+            )
+            if cfg.write_policy is not None:
+                try:
+                    check_write_policy_accounts(
+                        cfg.write_policy,
+                        target_base_url=cfg.target.base_url,
+                        account_origins={
+                            credential_id: reference.origin
+                            for credential_id, reference in login_credentials.items()
+                        },
+                    )
+                except WritePolicyError as exc:
+                    raise UiJobApiError(
+                        HTTPStatus.BAD_REQUEST,
+                        "invalid_write_policy",
+                        sanitize_output_text(str(exc)),
+                    ) from None
             policy = PolicyConfig(
-                allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals)
+                allowed_hosts=hosts,
+                approvals=(*sqlmap_approvals, *oracle_approvals),
+                write_policy=cfg.write_policy,
             )
             credential_origins = {
                 cred_id: origin
@@ -1902,12 +2059,7 @@ class UiJobService:
                 }),
                 credential_origins=credential_origins,
                 xss_login_credentials=xss_credentials,
-                # Keep the operator's in-scope env login references (browser_login's
-                # credential_id); replacing them with the job's bearer references dropped them.
-                login_credentials=_job_login_credentials(
-                    base_config.login_credentials, bearer_credentials, hosts,
-                    allow_originless=self._allow_originless_env_credentials,
-                ),
+                login_credentials=login_credentials,
                 log_dir=self._out_dir,
                 file_download_profile=(
                     cfg.file_download if cfg.scan_enabled("file_download_proof") else None
@@ -1936,6 +2088,8 @@ class UiJobService:
                 xss_browser_observer=(
                     self._xss_browser_observer if cfg.xss_browser is not None else None
                 ),
+                contract_catalog=cfg.contract_checks,
+                checklist_catalog=checklist.catalog if checklist is not None else None,
                 # Built in (default on); an explicit `"bola_read_attestation": false` turns it off.
                 bola_read_attestation=cfg.bola_read_attestation,
                 frontier_coverage_gate=cfg.frontier_coverage_gate,
@@ -1987,7 +2141,7 @@ class UiJobService:
                 **cfg.objective_options(),
             )
 
-            record = effective_config(cfg, out_dir=self._out_dir)
+            record = effective_config(cfg, out_dir=self._out_dir, checklist=checklist)
             if criteria_approval:
                 record["criteria_approval"] = criteria_approval
             record["permission_approval"] = (
@@ -2013,6 +2167,7 @@ class UiJobService:
             model=model,
             judge_model=base_config.judge_model,
             effective_bytes=effective_bytes,
+            checklist=checklist,
         )
 
     def _start_job(
@@ -2022,6 +2177,9 @@ class UiJobService:
         safe_req: str,
         attachments: Attachments | None,
         api_key: str | None,
+        *,
+        judge_on_cancel: bool | None = None,
+        xss_browser_enabled: bool | None = None,
     ) -> tuple[int, dict[str, Any]]:
         prefix = safe_job[:55].rstrip("._-") or "run"
         provisional_run_id = f"{prefix}-{uuid4().hex[:8]}"
@@ -2042,7 +2200,12 @@ class UiJobService:
         harness: Harness | None = None
         try:
             prepared = self._prepare_run(
-                owner, safe_job, run_id, api_key, attachments=attachments
+                owner,
+                safe_job,
+                run_id,
+                api_key,
+                attachments=attachments,
+                xss_browser_enabled=xss_browser_enabled,
             )
             harness, cfg = prepared.harness, prepared.cfg
             spec, model, judge_model = prepared.spec, prepared.model, prepared.judge_model
@@ -2050,6 +2213,22 @@ class UiJobService:
             # Detached publication requires an owner-writable-only directory under any umask.
             run_dir.mkdir(mode=0o700 if judge_model else 0o777, parents=True, exist_ok=False)
             (run_dir / EFFECTIVE_CONFIG_NAME).write_bytes(prepared.effective_bytes)
+            if cfg.contract_checks is not None:
+                # The canonical catalog text whose SHA-256 the contract rules pin, kept for replay.
+                (run_dir / CONTRACT_CATALOG_FILE).write_text(
+                    cfg.contract_checks.canonical_text() + "\n", encoding="utf-8"
+                )
+            if prepared.checklist is not None:
+                # The parsed catalog whose digest effective_config records (PDF is not copied).
+                (run_dir / CHECKLIST_CATALOG_FILE).write_text(
+                    json.dumps(
+                        prepared.checklist.catalog.to_dict(),
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ) + "\n",
+                    encoding="utf-8",
+                )
             self._store.set_pending_objective(row, cfg.objective)
             row["public_objective"] = cfg.objective
 
@@ -2095,9 +2274,12 @@ class UiJobService:
             if reservation is not None:
                 reservation.write(attachments)
 
+            effective_judge_on_cancel = (
+                self._judge_on_cancel if judge_on_cancel is None else judge_on_cancel
+            )
             snap = manager.start_run(
                 spec, run_id=run_id, background=True,
-                **_judge_after_run(judge_model, judge_on_cancel=self._judge_on_cancel),
+                **_judge_after_run(judge_model, judge_on_cancel=effective_judge_on_cancel),
             )
         except Exception as exc:
             self._stop_unregistered(run_id, manager, harness)
@@ -2226,12 +2408,6 @@ class UiJobService:
         reason = row.get("reason_code") or "start_failed"
         if status == "failed_before_start" and (error := pdf_start_error(reason)) is not None:
             return error.status, error.payload()
-        if status == "failed_before_start" and reason == "checklist_pdf_unsupported":
-            # An identical replay of a refused checklist start gets the same refusal, not a
-            # conflict: nothing about the request changed and no run was ever created.
-            return HTTPStatus.BAD_REQUEST, {
-                "error": {"code": reason, "message": _CHECKLIST_START_REFUSAL}
-            }
         return HTTPStatus.CONFLICT, {
             "error": {"code": reason, "message": "prior start request failed before creating run"}
         }
@@ -2892,12 +3068,20 @@ class UiJobService:
         if raw is None:
             return None, mismatch("effective_record_unreadable")
         try:
-            snapshot = _config_from_effective_record(raw, rec["run_id"])
+            cfg_snap, raw_doc, bound_checklist = _config_from_effective_record(
+                raw, rec["run_id"], run_dir=run_dir
+            )
         except (ConfigError, ValueError, TypeError, RecursionError):
             return None, mismatch("effective_record_invalid")
         try:
             prepared = self._prepare_run(
-                owner, rec["job_id"], rec["run_id"], None, snapshot=snapshot, review=review
+                owner,
+                rec["job_id"],
+                rec["run_id"],
+                None,
+                snapshot=(cfg_snap, raw_doc),
+                bound_checklist=bound_checklist,
+                review=review,
             )
         except _RunDenied as exc:
             raise UiJobApiError(HTTPStatus.FORBIDDEN, exc.code, exc.message) from exc

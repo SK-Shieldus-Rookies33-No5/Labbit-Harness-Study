@@ -7,6 +7,7 @@ import {
   buildOutputField,
   buildPrivateToolsField,
   buildWorkerProfileProviderIds,
+  type ChecklistTargetKind,
   type ContextMode,
   containsMaskedMarker,
   contextModeOf,
@@ -78,6 +79,8 @@ export const GUARD_CONFLICT_MESSAGES: Record<string, string> = {
     "사용자 지정 CLI 결과 경로는 이 화면에서 바꿀 수 없습니다. 실험 파일을 직접 수정해 주세요.",
   job_private_tools_unrepresentable:
     "사용자 지정 private_tools 선언은 이 화면에서 바꿀 수 없습니다. 실험 파일을 직접 수정해 주세요.",
+  job_checklist_unrepresentable:
+    "저장된 점검 기준표 PDF 경로가 누락·심볼릭 링크·범위 밖 경로입니다. 점검 기준표를 새로 지정하거나 해제한 뒤 저장해 주세요.",
 };
 
 export interface SheetState {
@@ -88,6 +91,8 @@ export interface SheetState {
   replaceFileDownload: boolean;
   useXssBrowser: boolean;
   confirmRepeatSafeGet: boolean;
+  xssScopeMode: "exact" | "origin";
+  xssLocalSignerStatus: boolean;
   /** The operator changed the XSS browser toggle or repeat-safe confirmation. */
   xssBrowserTouched: boolean;
   useSqlmap: boolean;
@@ -98,6 +103,15 @@ export interface SheetState {
   stopOnWorkerFailure: boolean;
   /** `budgets.context_mode`; always sent so selecting legacy clears a stored opt-in. */
   contextMode: ContextMode;
+  coreCompat: boolean;
+  coreCompatTouched: boolean;
+  useWritePolicy: boolean;
+  replaceWritePolicy: boolean;
+  useChecklistPdf: boolean;
+  checklistTargetKind: ChecklistTargetKind;
+  checklistPdfTouched: boolean;
+  useContractChecks: boolean;
+  replaceContractChecks: boolean;
   autoCriteria: boolean;
   coverageBola: boolean;
   loadedRevision: string | undefined;
@@ -126,6 +140,8 @@ export function initialSheetState(job: HarnessJobSummary | undefined): SheetStat
     replaceFileDownload: false,
     useXssBrowser: Boolean(job?.xss_browser),
     confirmRepeatSafeGet: Boolean(job?.xss_browser?.repeat_safe_get_confirmed),
+    xssScopeMode: job?.xss_browser?.scope_mode === "origin" ? "origin" : "exact",
+    xssLocalSignerStatus: Boolean(job?.xss_browser?.local_signer_status),
     xssBrowserTouched: false,
     useSqlmap: Boolean(sqlmap),
     sqlmapTouched: false,
@@ -133,6 +149,15 @@ export function initialSheetState(job: HarnessJobSummary | undefined): SheetStat
     sqlmapPost: sqlmap?.methods ? sqlmap.methods.includes("POST") : false,
     stopOnWorkerFailure: Boolean(job?.budgets?.stop_on_worker_failure),
     contextMode: contextModeOf(job) ?? "legacy",
+    coreCompat: Boolean(job?.run_options?.core_compat),
+    coreCompatTouched: false,
+    useWritePolicy: Boolean(job?.coverage_unlock?.write_policy),
+    replaceWritePolicy: false,
+    useChecklistPdf: Boolean(job?.checklist_pdf),
+    checklistTargetKind: job?.checklist_pdf?.target_kind ?? "web",
+    checklistPdfTouched: false,
+    useContractChecks: Boolean(job?.contract_checks),
+    replaceContractChecks: false,
     autoCriteria: Boolean(job?.auto_criteria),
     coverageBola: Boolean(job?.coverage_checks?.bola),
     loadedRevision: job?.revision,
@@ -233,6 +258,9 @@ export function sheetFieldDefaults(
     sm_timeout_s: fieldValue(sm?.timeout_s, 540),
     sm_max_calls: fieldValue(sm?.max_calls, 1),
     criteria: job?.criteria ? JSON.stringify(job.criteria, null, 2) : "",
+    write_policy_json: "",
+    checklist_pdf_path: job?.checklist_pdf?.path ?? "",
+    contract_checks_json: "",
   };
   for (const [key, def] of BUDGET_FIELDS) out[`b_${key}`] = fieldValue(job?.budgets?.[key], def);
   for (const [key, def] of LOOP_FIELDS) out[`l_${key}`] = fieldValue(job?.loop?.[key], def);
@@ -446,7 +474,7 @@ export function buildJobSavePayload(args: {
     }
     // An edit can carry valid newer options that this sheet has not yet exposed.
     const stored = job?.xss_browser as unknown as Record<string, unknown> | undefined;
-    payload.xss_browser = {
+    const nextBrowser: Record<string, unknown> = {
       ...(stored ?? {}),
       enabled: true,
       repeat_safe_get_confirmed: true,
@@ -456,6 +484,77 @@ export function buildJobSavePayload(args: {
       external_static_origins: str("xss_browser_external_origins")
         .split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
     };
+    if (state.xssScopeMode === "origin") nextBrowser.scope_mode = "origin";
+    else delete nextBrowser.scope_mode;
+    if (state.xssLocalSignerStatus) nextBrowser.local_signer_status = true;
+    else delete nextBrowser.local_signer_status;
+    payload.xss_browser = nextBrowser;
+  }
+  if (isEdit ? state.coreCompatTouched : state.coreCompat) {
+    payload.core_compat = state.coreCompat;
+  }
+  const hadWritePolicy = isEdit && Boolean(job?.coverage_unlock?.write_policy);
+  if (!state.useWritePolicy) {
+    if (hadWritePolicy) payload.write_policy = null;
+  } else if (!hadWritePolicy || state.replaceWritePolicy) {
+    const rawPolicy = str("write_policy_json");
+    if (!rawPolicy) {
+      return { ok: false, error: "쓰기 정책(write_policy) JSON 객체를 입력해 주세요." };
+    }
+    let parsedPolicy: unknown;
+    try {
+      parsedPolicy = JSON.parse(rawPolicy);
+    } catch {
+      return { ok: false, error: "쓰기 정책(write_policy)은 올바른 JSON 객체여야 합니다." };
+    }
+    if (!parsedPolicy || typeof parsedPolicy !== "object" || Array.isArray(parsedPolicy)) {
+      return { ok: false, error: "쓰기 정책(write_policy)은 JSON 객체여야 합니다." };
+    }
+    if (containsMaskedMarker(parsedPolicy)) {
+      return { ok: false, error: "쓰기 정책에 가려진 표시값([path] 등)은 쓸 수 없습니다." };
+    }
+    payload.write_policy = parsedPolicy;
+  }
+  const hadChecklistPdf = isEdit && Boolean(job?.checklist_pdf);
+  const checklistEdited = state.checklistPdfTouched || str("checklist_pdf_path") !== defaults.checklist_pdf_path;
+  if (!state.useChecklistPdf) {
+    if (hadChecklistPdf) payload.checklist_pdf = null;
+  } else if (!hadChecklistPdf || checklistEdited) {
+    const pdfPath = str("checklist_pdf_path");
+    if (!pdfPath) {
+      return { ok: false, error: "점검 기준표 PDF 상대 경로를 입력하거나 선택해 주세요." };
+    }
+    if (pdfPath.startsWith("/") || pdfPath.startsWith("~") || !pdfPath.toLowerCase().endsWith(".pdf")) {
+      return { ok: false, error: "점검 기준표 PDF는 실험 폴더 기준 상대 경로(.pdf)여야 합니다." };
+    }
+    if (containsMaskedMarker(pdfPath)) {
+      return { ok: false, error: "점검 기준표 PDF 경로에 가려진 표시값([path] 등)은 쓸 수 없습니다." };
+    }
+    payload.checklist_pdf = state.checklistTargetKind === "web"
+      ? pdfPath
+      : { path: pdfPath, target_kind: state.checklistTargetKind };
+  }
+  const hadContractChecks = isEdit && Boolean(job?.contract_checks);
+  if (!state.useContractChecks) {
+    if (hadContractChecks) payload.contract_checks = null;
+  } else if (!hadContractChecks || state.replaceContractChecks) {
+    const rawContract = str("contract_checks_json");
+    if (!rawContract) {
+      return { ok: false, error: "계약 점검(contract_checks) 카탈로그 JSON 객체를 입력해 주세요." };
+    }
+    let parsedContract: unknown;
+    try {
+      parsedContract = JSON.parse(rawContract);
+    } catch {
+      return { ok: false, error: "계약 점검(contract_checks)은 올바른 JSON 객체여야 합니다." };
+    }
+    if (!parsedContract || typeof parsedContract !== "object" || Array.isArray(parsedContract)) {
+      return { ok: false, error: "계약 점검(contract_checks)은 JSON 객체여야 합니다." };
+    }
+    if (containsMaskedMarker(parsedContract)) {
+      return { ok: false, error: "계약 점검에 가려진 표시값([path] 등)은 쓸 수 없습니다." };
+    }
+    payload.contract_checks = parsedContract;
   }
   Object.assign(payload, buildPrivateToolsField({
     isEdit,

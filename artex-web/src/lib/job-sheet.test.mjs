@@ -455,3 +455,158 @@ test("context_mode: an edit round-trips the loaded mode and can switch it back t
   assert.equal(switched.ok, true);
   assert.equal(switched.payload.budgets.context_mode, "legacy");
 });
+
+test("core_compat: omitted when untouched on edit, sent on toggle and create", () => {
+  const createOn = buildJobSavePayload({
+    job: undefined,
+    state: { ...initialSheetState(undefined), coreCompat: true },
+    value: (name) => ({ base_url: "https://bank.example/" })[name] ?? "",
+    entries: [],
+    newJobId: () => "generated-id",
+  });
+  assert.equal(createOn.ok, true);
+  assert.equal(createOn.payload.core_compat, true);
+
+  const summary = job({
+    run_options: {
+      ledger_projection: "sliding_window",
+      ledger_fold_threshold_bytes: null,
+      core_compat: true,
+      planner_prompt_mode: "default",
+      run_notes: false,
+      pi_compaction: false,
+      requirements: 0,
+    },
+  });
+  const untouched = submitUntouched(summary);
+  assert.equal(untouched.ok, true);
+  assert.equal("core_compat" in untouched.payload, false);
+
+  const turnedOff = submitUntouched(summary, {
+    state: { ...initialSheetState(summary), coreCompat: false, coreCompatTouched: true },
+  });
+  assert.equal(turnedOff.ok, true);
+  assert.equal(turnedOff.payload.core_compat, false);
+});
+
+test("write_policy: preserves stored policy on untouched edit, replaces via JSON, clears via null", () => {
+  const summary = job({
+    coverage_unlock: {
+      passive_http_verify: false,
+      auth_token_tamper_verify: false,
+      write_policy: { mode: "test_account", lab_confirmed: true, allow_rules: 1, value_transfer_rules: 0, max_writes_total: 10 },
+    },
+  });
+  const untouched = submitUntouched(summary);
+  assert.equal(untouched.ok, true);
+  assert.equal("write_policy" in untouched.payload, false);
+
+  const cleared = submitUntouched(summary, {
+    state: { ...initialSheetState(summary), useWritePolicy: false },
+  });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.payload.write_policy, null);
+
+  const defaults = sheetFieldDefaults(summary, null);
+  const replaced = buildJobSavePayload({
+    job: summary,
+    state: { ...initialSheetState(summary), useWritePolicy: true, replaceWritePolicy: true },
+    value: (name) => name === "write_policy_json" ? '{"mode":"off"}' : defaults[name] ?? "",
+    entries: Object.entries(defaults),
+    newJobId: () => "unused",
+  });
+  assert.equal(replaced.ok, true);
+  assert.deepEqual(replaced.payload.write_policy, { mode: "off" });
+
+  const masked = buildJobSavePayload({
+    job: summary,
+    state: { ...initialSheetState(summary), useWritePolicy: true, replaceWritePolicy: true },
+    value: (name) => name === "write_policy_json" ? '{"mode":"test_account","accounts":["[masked]"]}' : defaults[name] ?? "",
+    entries: Object.entries(defaults),
+    newJobId: () => "unused",
+  });
+  assert.equal(masked.ok, false);
+});
+
+test("checklist_pdf: preserves stored value on untouched edit, validates relative paths, supports target_kind", () => {
+  const summary = job({
+    checklist_pdf: { read_only: false, path: "../docs/criteria.pdf", file_name: "criteria.pdf", target_kind: "web" },
+  });
+  const untouched = submitUntouched(summary);
+  assert.equal(untouched.ok, true);
+  assert.equal("checklist_pdf" in untouched.payload, false);
+
+  const defaults = sheetFieldDefaults(summary, null);
+  const updated = buildJobSavePayload({
+    job: summary,
+    state: { ...initialSheetState(summary), checklistTargetKind: "app", checklistPdfTouched: true },
+    value: (name) => name === "checklist_pdf_path" ? "../docs/mobile.pdf" : defaults[name] ?? "",
+    entries: Object.entries(defaults),
+    newJobId: () => "unused",
+  });
+  assert.equal(updated.ok, true);
+  assert.deepEqual(updated.payload.checklist_pdf, { path: "../docs/mobile.pdf", target_kind: "app" });
+
+  const absErr = buildJobSavePayload({
+    job: summary,
+    state: { ...initialSheetState(summary), checklistPdfTouched: true },
+    value: (name) => name === "checklist_pdf_path" ? "/etc/criteria.pdf" : defaults[name] ?? "",
+    entries: Object.entries(defaults),
+    newJobId: () => "unused",
+  });
+  assert.equal(absErr.ok, false);
+
+  const cleared = submitUntouched(summary, {
+    state: { ...initialSheetState(summary), useChecklistPdf: false, checklistPdfTouched: true },
+  });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.payload.checklist_pdf, null);
+});
+
+test("contract_checks: preserves stored catalog on untouched edit, replaces via JSON, clears via null", () => {
+  const summary = job({
+    contract_checks: { read_only: false, catalog_id: "c1", catalog_sha256: "b".repeat(64), planner_claim: "advisory", items: 3 },
+  });
+  const untouched = submitUntouched(summary);
+  assert.equal(untouched.ok, true);
+  assert.equal("contract_checks" in untouched.payload, false);
+
+  const cleared = submitUntouched(summary, {
+    state: { ...initialSheetState(summary), useContractChecks: false },
+  });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.payload.contract_checks, null);
+
+  const defaults = sheetFieldDefaults(summary, null);
+  const replaced = buildJobSavePayload({
+    job: summary,
+    state: { ...initialSheetState(summary), useContractChecks: true, replaceContractChecks: true },
+    value: (name) => name === "contract_checks_json" ? '{"version":2,"catalog_id":"c2","items":[]}' : defaults[name] ?? "",
+    entries: Object.entries(defaults),
+    newJobId: () => "unused",
+  });
+  assert.equal(replaced.ok, true);
+  assert.deepEqual(replaced.payload.contract_checks, { version: 2, catalog_id: "c2", items: [] });
+});
+
+test("xss_browser: supports scope_mode origin and local_signer_status", () => {
+  const created = buildJobSavePayload({
+    job: undefined,
+    state: {
+      ...initialSheetState(undefined),
+      useXssBrowser: true,
+      confirmRepeatSafeGet: true,
+      xssScopeMode: "origin",
+      xssLocalSignerStatus: true,
+    },
+    value: (name) => ({
+      base_url: "https://bank.example/",
+      xss_browser_targets: "https://bank.example/",
+    })[name] ?? "",
+    entries: [],
+    newJobId: () => "xss-origin",
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.payload.xss_browser.scope_mode, "origin");
+  assert.equal(created.payload.xss_browser.local_signer_status, true);
+});
