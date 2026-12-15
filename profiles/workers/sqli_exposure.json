@@ -2,13 +2,19 @@
   "schema_version": 1,
   "id": "sqli_exposure",
   "group": "evidence_review",
-  "prompt_layers": ["base", "sqli_core"],
+  "prompt_layers": [
+    "base",
+    "sqli_core"
+  ],
   "allowed_tools": [
     "read_file",
     "http_extract",
-    "http_compare"
+    "http_compare",
+    "web_search"
   ],
-  "skill_paths": ["sqli-exposure/SKILL.md"],
+  "skill_paths": [
+    "sqli-exposure/SKILL.md"
+  ],
   "selection": {
     "purpose": "Assess data exposure of an already evidenced SQLi path from approved existing evidence only.",
     "deliverable": "An exposure assessment (입증/미입증/미확인) distinguishing confirmed and potential impact, citing prior transaction IDs.",

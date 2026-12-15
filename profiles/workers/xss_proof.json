@@ -2,7 +2,10 @@
   "schema_version": 1,
   "id": "xss_proof",
   "group": "browser_verify",
-  "prompt_layers": ["base", "web_common"],
+  "prompt_layers": [
+    "base",
+    "web_common"
+  ],
   "allowed_tools": [
     "http_request",
     "http_send",
@@ -42,9 +45,12 @@
     "xss_verify_admin_stored",
     "xss_capability_plan",
     "xss_capability_summary",
-    "report_finding"
+    "report_finding",
+    "web_search"
   ],
-  "skill_paths": ["xss-prove/SKILL.md"],
+  "skill_paths": [
+    "xss-prove/SKILL.md"
+  ],
   "selection": {
     "purpose": "Prove or bound one XSS input with HTTP/browser evidence; optionally issue and correlate a managed delayed-fire probe.",
     "deliverable": "A verifier-recorded XSS finding or an evidence-linked managed probe with a bounded callback status.",

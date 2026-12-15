@@ -2,9 +2,19 @@
   "schema_version": 1,
   "id": "auth_tamper",
   "group": "authz_logic",
-  "prompt_layers": ["base", "web_common"],
-  "allowed_tools": ["http_request", "auth_context_handoff", "auth_token_tamper_verify"],
-  "skill_paths": ["auth-tamper/SKILL.md"],
+  "prompt_layers": [
+    "base",
+    "web_common"
+  ],
+  "allowed_tools": [
+    "http_request",
+    "auth_context_handoff",
+    "auth_token_tamper_verify",
+    "web_search"
+  ],
+  "skill_paths": [
+    "auth-tamper/SKILL.md"
+  ],
   "selection": {
     "purpose": "Check that the server rejects a tampered credential (forged JWT signature or alg, swapped claim, corrupted session cookie) of one declared test account on one recorded GET; the host forges and grades.",
     "deliverable": "One host-attested FAIL or scoped PASS per (baseline GET, mutation), or REVIEW with a fixed reason code, each with the owner and tampered HTTP evidence.",

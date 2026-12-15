@@ -2,7 +2,11 @@
   "schema_version": 1,
   "id": "file_download_proof",
   "group": "machine_oracle",
-  "prompt_layers": ["base", "web_common", "file_download"],
+  "prompt_layers": [
+    "base",
+    "web_common",
+    "file_download"
+  ],
   "allowed_tools": [
     "http_request",
     "http_extract",
@@ -12,9 +16,12 @@
     "file_download_plan",
     "file_download_verify",
     "file_download_verify_flow",
-    "auth_context_handoff"
+    "auth_context_handoff",
+    "web_search"
   ],
-  "skill_paths": ["file-download-prove/SKILL.md"],
+  "skill_paths": [
+    "file-download-prove/SKILL.md"
+  ],
   "selection": {
     "purpose": "Verify one file-download path-traversal surface from an observed attachment URL.",
     "deliverable": "A file_download_verify result for one representative surface, with other attachments listed as untested examples.",

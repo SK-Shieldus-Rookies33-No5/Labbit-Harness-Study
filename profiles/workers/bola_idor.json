@@ -2,7 +2,10 @@
   "schema_version": 1,
   "id": "bola_idor",
   "group": "authz_logic",
-  "prompt_layers": ["base", "web_common"],
+  "prompt_layers": [
+    "base",
+    "web_common"
+  ],
   "allowed_tools": [
     "http_request",
     "http_send",
@@ -36,9 +39,12 @@
     "bola_observed_post_case",
     "bola_scan_plan",
     "bola_verify_case",
-    "report_finding"
+    "report_finding",
+    "web_search"
   ],
-  "skill_paths": ["bola_idor/SKILL.md"],
+  "skill_paths": [
+    "bola_idor/SKILL.md"
+  ],
   "selection": {
     "purpose": "Verify one object-level authorization (BOLA/IDOR) candidate route with two verified account contexts.",
     "deliverable": "A verifier-recorded BOLA finding or candidate-specific REVIEW for one route, or pinned list/seed receipts for a discovery stage.",
