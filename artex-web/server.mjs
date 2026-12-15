@@ -97,6 +97,7 @@ function isValidNodeTraceQuery(query) {
 const XSS_CREDENTIAL_ID = "[a-z][a-z0-9_-]{0,31}";
 const XSS_CREDENTIAL_LIST_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/xss-credentials$`);
 const XSS_CREDENTIAL_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/xss-credentials/${XSS_CREDENTIAL_ID}$`);
+const HARNESS_JOB_DETAIL_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`);
 const HARNESS_GET_ROUTES = [
   ASSET_OBSERVATIONS_ROUTE,
   ...XSS_READ_ROUTES,
@@ -104,12 +105,14 @@ const HARNESS_GET_ROUTES = [
   new RegExp(`^/providers/${HARNESS_SAFE_ID}$`),
   /^\/jobs$/,
   /^\/skills$/,
+  /^\/checklist-pdfs$/,
   /^\/worker-profiles$/,
-  new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`),
+  HARNESS_JOB_DETAIL_ROUTE,
   XSS_CREDENTIAL_LIST_ROUTE,
   new RegExp(`^/starts/${HARNESS_SAFE_ID}$`),
   /^\/runs$/,
   new RegExp(`^/runs/${HARNESS_SAFE_ID}$`),
+  new RegExp(`^/runs/${HARNESS_SAFE_ID}/recovery$`),
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/state$`),
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/events$`),
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/permissions$`),
@@ -123,6 +126,7 @@ const HARNESS_PROVIDER_KEY_ROUTE = new RegExp(`^/providers/${HARNESS_SAFE_ID}/ke
 const HARNESS_CANCEL_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/cancel$`);
 const HARNESS_PAUSE_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/pause$`);
 const HARNESS_RESUME_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/resume$`);
+const HARNESS_RECOVER_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/recover$`);
 const HARNESS_ANALYSIS_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/documents/d(?:0[1-9]|1[0-9]|20)/analyze$`);
 const HARNESS_POST_ROUTES = [
   /^\/provider-models$/,
@@ -134,11 +138,13 @@ const HARNESS_POST_ROUTES = [
   HARNESS_CANCEL_ROUTE,
   HARNESS_PAUSE_ROUTE,
   HARNESS_RESUME_ROUTE,
+  HARNESS_RECOVER_ROUTE,
   HARNESS_ANALYSIS_ROUTE,
 ];
-const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, XSS_CREDENTIAL_ROUTE, new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`), new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
+const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, XSS_CREDENTIAL_ROUTE, HARNESS_JOB_DETAIL_ROUTE, new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
 const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, XSS_CREDENTIAL_ROUTE, new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
 const MAX_HARNESS_BODY_BYTES = 65_536;
+const MAX_HARNESS_JOB_BODY_BYTES = 512 * 1024;
 const MAX_HARNESS_START_BYTES = 2 * 1024 * 1024;
 const MAX_HARNESS_ANALYSIS_BYTES = 1024;
 // The largest body the job server sends is a published report: run_db.py MAX_REPORT, which
@@ -213,6 +219,9 @@ async function proxyHarnessApi(req, res, rawPath, query) {
   const bodyChunks = [];
   if (hasBody) {
     let maxBytes = MAX_HARNESS_BODY_BYTES;
+    if ((isPost && endpoint === "/jobs") || (isPut && HARNESS_JOB_DETAIL_ROUTE.test(endpoint))) {
+      maxBytes = MAX_HARNESS_JOB_BODY_BYTES;
+    }
     if (isPost && HARNESS_START_ROUTE.test(endpoint)) maxBytes = MAX_HARNESS_START_BYTES;
     if (isPost && HARNESS_ANALYSIS_ROUTE.test(endpoint)) maxBytes = MAX_HARNESS_ANALYSIS_BYTES;
     const tooLarge = () => replyJsonError(

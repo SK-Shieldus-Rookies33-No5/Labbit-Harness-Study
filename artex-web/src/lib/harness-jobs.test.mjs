@@ -32,6 +32,7 @@ import {
   onStartHttpResponse,
   onStartTransportError,
   parseAttachmentSummaries,
+  parseChecklistPdfCatalog,
   postRunControl,
   profileOverrideRows,
   readAttachments,
@@ -1224,4 +1225,76 @@ test("server options parse strictly and an older server shows nothing", () => {
     "취소 시 Judge 실행 (--judge-on-cancel)",
     "녹화 프록시 없음 (샌드박스 네트워크·범위 내 POST 는 run-plan 전용)",
   ]);
+  const withXss = parseServerOptions({
+    permission_approval: "none",
+    judge_on_cancel: false,
+    recording_proxy: false,
+    xss_browser_enabled: false,
+  });
+  assert.deepEqual(withXss, {
+    permission_approval: "none",
+    judge_on_cancel: false,
+    recording_proxy: false,
+    xss_browser_enabled: false,
+  });
+  assert.equal(serverOptionLabels(withXss).at(-1), "XSS 브라우저 관찰 비활성 (HARNESS_UI_XSS_BROWSER_ENABLED=0)");
+  assert.equal(
+    parseServerOptions({ permission_approval: "none", judge_on_cancel: false, recording_proxy: false, xss_browser_enabled: "no" }),
+    null,
+  );
+});
+
+test("buildStartBody carries optional judge_on_cancel and xss_browser_enabled flags", () => {
+  const plain = JSON.parse(buildStartBody("req-0001", []));
+  assert.deepEqual(plain, { start_request_id: "req-0001" });
+  const withOpts = JSON.parse(
+    buildStartBody("req-0002", [], undefined, { judgeOnCancel: true, xssBrowserEnabled: false }),
+  );
+  assert.deepEqual(withOpts, {
+    start_request_id: "req-0002",
+    judge_on_cancel: true,
+    xss_browser_enabled: false,
+  });
+});
+
+test("checklist PDF catalog parser and job summary validator accept checklist_pdf and contract_checks", () => {
+  assert.deepEqual(
+    parseChecklistPdfCatalog({
+      files: [
+        { path: "../docs/criteria.pdf", file_name: "criteria.pdf" },
+        { path: 123, file_name: "bad.pdf" },
+      ],
+    }),
+    [{ path: "../docs/criteria.pdf", file_name: "criteria.pdf" }],
+  );
+  const baseSummary = {
+    job_id: "job-1",
+    name: "Job",
+    schema_version: "experiment-1",
+    objective: "Test",
+    target: { base_url: "https://example.test", allowed_hosts: ["example.test"] },
+    budgets: { stop_on_worker_failure: false },
+    loop: {},
+    timeouts: { run_s: 120, request_s: null },
+    has_criteria: false,
+    provider: { source: "env", file_name: null, exists: null },
+    auth_header: null,
+    file_download: null,
+    private_tools: null,
+  };
+  assert.equal(
+    isHarnessJobSummary({
+      ...baseSummary,
+      checklist_pdf: { read_only: false, path: "../docs/criteria.pdf", file_name: "criteria.pdf", target_kind: "web" },
+      contract_checks: { read_only: false, catalog_id: "c1", catalog_sha256: "a".repeat(64), planner_claim: "advisory", items: 2 },
+    }),
+    true,
+  );
+  assert.equal(
+    isHarnessJobSummary({
+      ...baseSummary,
+      checklist_pdf: { file_name: "criteria.pdf", target_kind: "invalid" },
+    }),
+    false,
+  );
 });

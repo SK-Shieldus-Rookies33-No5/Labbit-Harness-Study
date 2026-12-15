@@ -48,24 +48,54 @@ def test_unrelated_edit_preserves_verification_declarations(tmp_path, passive_en
 
 
 @pytest.mark.parametrize("edit", [False, True], ids=["original", "after-objective-edit"])
-def test_ui_start_still_refuses_a_declared_write_policy(tmp_path, edit):
+def test_ui_start_accepts_write_policy_off_and_forwards_it(tmp_path, monkeypatch, edit):
     policy = {"mode": "off"}
     _output_fixture(tmp_path, "j", None, write_policy=policy)
-    with _server(tmp_path) as (_svc, server):
-        if edit:
-            status, result = _put(server, "j", _sheet_edit(tmp_path, _get(server, "j")))
-            assert status == 200, result
-            stored = _stored(tmp_path, "j")
-            assert stored["objective"].endswith("Edited.")
-            assert stored["write_policy"] == policy
+    service, built = _recording_service(tmp_path, monkeypatch)
+    try:
+        with UiJobServer(service, port=0) as server:
+            if edit:
+                status, result = _put(server, "j", _sheet_edit(tmp_path, _get(server, "j")))
+                assert status == 200, result
+                stored = _stored(tmp_path, "j")
+                assert stored["objective"].endswith("Edited.")
+                assert stored["write_policy"] == policy
 
+            status, result = _http_json(
+                f"{server.url}/jobs/j/start", method="POST",
+                body={"start_request_id": "req-write-policy-0001"},
+            )
+            assert status == 201, result
+            service.wait_run(result["run_id"], timeout_s=10.0)
+            record = service._authorize_run(OWNER, result["run_id"])
+            prepared, binding = service._rebuild_for_recovery(OWNER, record, review=False)
+            assert binding is None and prepared is not None
+            service._close_unregistered_harness(prepared.harness)
+    finally:
+        service.close()
+
+    assert len(built) == 2
+    for _kwargs, harness in built:
+        assert harness._config.policy.write_policy is not None
+        assert harness._config.policy.write_policy.mode == "off"
+
+
+def test_ui_start_rejects_write_policy_with_undeclared_account(tmp_path):
+    policy = {
+        "mode": "test_account",
+        "lab_confirmed": True,
+        "accounts": ["missing_account"],
+        "allow": [{"path": "/api/**", "methods": ["POST"], "max_calls": 2}],
+    }
+    _output_fixture(tmp_path, "j", None, write_policy=policy)
+    with _server(tmp_path) as (_svc, server):
         status, result = _http_json(
             f"{server.url}/jobs/j/start", method="POST",
-            body={"start_request_id": "req-write-policy-0001"},
+            body={"start_request_id": "req-write-policy-bad-0001"},
         )
-
     assert status == 400, result
-    assert result["error"]["code"] == "write_policy_unsupported"
+    assert result["error"]["code"] == "invalid_write_policy"
+    assert "missing_account" not in result["error"]["message"]
     assert not list((tmp_path / "runs").glob("j-*"))
 
 
@@ -174,15 +204,10 @@ _UI_HARNESS_UNSUPPORTED = {
     "operator_normal_preview_read_reviewer": "cli_flag_only",
     "operator_trusted_principal_binder": "cli_flag_only",
     "operator_post_preview_bundle_provider": "cli_flag_only",
-    # Declared in the experiment file but refused at start with this error code.
-    "contract_catalog": "contract_checks_unsupported",
-    "checklist_catalog": "checklist_pdf_unsupported",
 }
 # The same contract for the PolicyConfig run-plan freezes into the Harness configuration.
-_UI_POLICY_UNSUPPORTED = {"write_policy": "write_policy_unsupported"}
-_REFUSAL_CODES = {
-    "contract_checks_unsupported", "checklist_pdf_unsupported", "write_policy_unsupported",
-}
+_UI_POLICY_UNSUPPORTED: dict[str, str] = {}
+_REFUSAL_CODES: set[str] = set()
 
 
 def _call_keywords(path: Path, callee: str) -> list[set[str]]:

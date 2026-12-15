@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 
 _MAX_BODY_BYTES = 65_536
+_MAX_JOB_BODY_BYTES = 512 * 1024
 _BODY_TIMEOUT_S = 10.0
 _PROVIDER_DETAIL_RE = re.compile(r"^/providers/([^/]+)$")
 _PROVIDER_KEY_RE = re.compile(r"^/providers/([^/]+)/key$")
@@ -302,6 +303,12 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             )
         if path == "/skills":
             return self._send_json(HTTPStatus.OK, svc.list_skills())
+        if path == "/checklist-pdfs":
+            if query:
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
+                )
+            return self._send_json(HTTPStatus.OK, svc.list_checklist_pdfs())
         if path == "/worker-profiles":
             if query:
                 raise UiJobApiError(
@@ -425,7 +432,7 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             created = svc.create_provider(body)
             return self._send_json(HTTPStatus.CREATED, created)
         if path == "/jobs":
-            body = self._read_json_body()
+            body = self._read_json_body(max_bytes=_MAX_JOB_BODY_BYTES)
             created = svc.create_job(body)
             return self._send_json(HTTPStatus.CREATED, created)
         if m := _RUN_CANCEL_RE.fullmatch(path):
@@ -463,14 +470,20 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             return
         body = self._read_json_body(max_bytes=MAX_START_BYTES, unique_keys=True)
         if (
-            set(body) - {"start_request_id", "attachments", "api_key"}
+            set(body) - {
+                "start_request_id", "attachments", "api_key",
+                "judge_on_cancel", "xss_browser_enabled",
+            }
             or not isinstance(body.get("start_request_id"), str)
             or ("api_key" in body and not isinstance(body["api_key"], str))
+            or ("judge_on_cancel" in body and type(body["judge_on_cancel"]) is not bool)
+            or ("xss_browser_enabled" in body and type(body["xss_browser_enabled"]) is not bool)
         ):
             raise UiJobApiError(
                 HTTPStatus.BAD_REQUEST,
                 "invalid_request",
-                "string start_request_id is required; attachments and api_key are optional",
+                "string start_request_id is required; attachments, api_key, "
+                "judge_on_cancel and xss_browser_enabled are optional",
             )
         try:
             attachments = (
@@ -483,6 +496,8 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         status, payload = svc.start_job(
             owner, m.group(1), body["start_request_id"], attachments,
             api_key=body.get("api_key"),
+            judge_on_cancel=body.get("judge_on_cancel"),
+            xss_browser_enabled=body.get("xss_browser_enabled"),
         )
         self._send_json(status, payload)
 
@@ -514,7 +529,7 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             return self._send_json(HTTPStatus.OK, svc.update_provider(m.group(1), body))
         if m := _JOB_DETAIL_RE.fullmatch(path):
-            body = self._read_json_body()
+            body = self._read_json_body(max_bytes=_MAX_JOB_BODY_BYTES)
             return self._send_json(HTTPStatus.OK, svc.update_job(m.group(1), body))
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
 

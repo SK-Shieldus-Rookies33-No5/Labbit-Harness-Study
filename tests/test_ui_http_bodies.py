@@ -85,7 +85,7 @@ def test_shutdown_rejects_request_still_reading_its_body(monkeypatch):
 
 
 @pytest.mark.parametrize(("path", "limit", "operation", "status"), [
-    ("/jobs", 65536, "create_job", 201),
+    ("/jobs", 512 * 1024, "create_job", 201),
     ("/providers", 65536, "create_provider", 201),
     ("/provider-models", 4096, "probe_provider_models", 200),
     ("/provider-models/approve", 4096, "approve_provider_probe", 200),

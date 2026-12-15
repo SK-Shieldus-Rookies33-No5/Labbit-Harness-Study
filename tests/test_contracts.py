@@ -1413,8 +1413,6 @@ def test_ui_put_preserves_catalog_bytes_rejects_edits_and_refuses_start(tmp_path
     from test_ui_existing_jobs import _http_json
     from test_ui_job_scope_preservation import _create, _path, _put, _server, _stored
 
-    from base_harness.ui_jobs import UiJobApiError
-
     with _server(tmp_path) as (svc, srv):
         _create(srv, "j")
         stored = _stored(tmp_path, "j")
@@ -1431,20 +1429,39 @@ def test_ui_put_preserves_catalog_bytes_rejects_edits_and_refuses_start(tmp_path
             parse_catalog(catalog(API_ITEM)).sha256
         )
 
-        edited = catalog(API_ITEM, catalog_id="edited")
-        status, _ = _put(srv, "j", contract_checks=edited)
+        # Invalid contract catalog is rejected without modifying the stored file.
+        status, _ = _put(srv, "j", contract_checks={"version": 99, "items": []})
         assert status == 400
         assert canonical(_stored(tmp_path, "j")["contract_checks"]) == before
+
+        # Explicit valid replacement succeeds and updates the catalog digest.
+        edited = catalog(API_ITEM, catalog_id="edited")
+        status, out = _put(srv, "j", contract_checks=edited)
+        assert status == 200, out
+        assert out["contract_checks"]["catalog_id"] == "edited"
+        assert out["contract_checks"]["catalog_sha256"] == parse_catalog(edited).sha256
 
         status, job = _http_json(f"{srv.url}/jobs/j")
         assert status == 200
         summary = json.dumps(job)
-        assert '"read_only": true' in summary and parse_catalog(
-            catalog(API_ITEM)).sha256 in summary
+        assert '"read_only": false' in summary and parse_catalog(edited).sha256 in summary
 
-        with pytest.raises(UiJobApiError) as error:
-            svc.start_job("local", "j", "req-contract-0001")
-        assert error.value.code == "contract_checks_unsupported"
+        # Jobs server starts contract runs, writes contract_catalog.json, and recovers cleanly.
+        start_status, started = svc.start_job("local", "j", "req-contract-0001")
+        assert start_status == 201, started
+        run_id = started["run_id"]
+        svc.wait_run(run_id, timeout_s=10.0)
+        run_dir = tmp_path / "runs" / run_id
+        assert (run_dir / "contract_catalog.json").is_file()
+        assert (run_dir / "contract_catalog.json").read_text(encoding="utf-8") == (
+            parse_catalog(edited).canonical_text() + "\n"
+        )
+        rec = svc._authorize_run("local", run_id)
+        prepared, binding = svc._rebuild_for_recovery("local", rec, review=False)
+        assert binding is None and prepared is not None
+        assert prepared.cfg.contract_checks is not None
+        assert prepared.cfg.contract_checks.sha256 == parse_catalog(edited).sha256
+        svc._close_unregistered_harness(prepared.harness)
 
 
 # --------------------------------------------------------------------------- checklist importer
