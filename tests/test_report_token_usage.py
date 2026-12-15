@@ -203,3 +203,44 @@ def test_worker_report_v2_usage_with_cache_counts_still_matches_its_schema() -> 
     assert data["run"]["usage"] == usage
     # The single-worker report has no engine-level aggregate.
     assert "token_usage" not in data
+
+
+def test_report_markdown_renders_role_and_per_round_token_tables() -> None:
+    from base_harness.engine.run_state import TokenUsageLedger
+
+    ledger = TokenUsageLedger()
+    ledger.add(
+        "planner",
+        {"prompt_tokens": 1000, "completion_tokens": 100, "cached_tokens": 500},
+        round_index=1,
+    )
+    ledger.add(
+        "workers",
+        {"prompt_tokens": 4000, "completion_tokens": 400, "cached_tokens": 3000},
+        round_index=1,
+    )
+    ledger.add(
+        "planner",
+        {"prompt_tokens": 1200, "completion_tokens": 120, "cached_tokens": 900},
+        round_index=2,
+    )
+    result = replace(
+        legacy_result(),
+        token_usage=ledger.report(),
+        token_usage_by_round=ledger.report_by_round(),
+    )
+    md = render_report_markdown(result)
+    payload = json.loads(render_report_json(result))
+    assert "## LLM 토큰 사용 통계" in md
+    assert "| 전체 | 6,200 | 4,400 (71.0%) |" in md
+    assert "| 계획기 | 2,200 | 1,400 (63.6%) |" in md
+    assert "| 워커 | 4,000 | 3,000 (75.0%) |" in md
+    assert "### 라운드별 토큰 사용량" in md
+    assert "| R1 | 1,000 (50%) | 100 | 4,000 (75%) | 400 | 5,500 |" in md
+    assert "| R2 | 1,200 (75%) | 120 | 0 | 0 | 1,320 |" in md
+    assert set(payload["token_usage_by_round"]) == {"1", "2"}
+    assert sanitize_output(payload) == payload
+    assert sanitize_output({"token_usage_by_round": {"1": "secret"}}) == {
+        "token_usage_by_round": MASK
+    }
+

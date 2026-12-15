@@ -187,6 +187,97 @@ def token_usage_rows(result: EngineRunResult) -> list[tuple[str, str]]:
     return [("LLM 토큰 사용량 (계획기 + 워커)", " · ".join(parts))]
 
 
+def public_token_usage_by_round(
+    result: EngineRunResult,
+) -> dict[str, dict[str, dict[str, int]]] | None:
+    """Per-round `token_usage_by_round` mapping, or None when absent."""
+    raw = getattr(result, "token_usage_by_round", None)
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    out: dict[str, dict[str, dict[str, int]]] = {}
+    sortable: list[tuple[int, str, Any]] = []
+    for k, v in raw.items():
+        try:
+            idx = int(k)
+        except (TypeError, ValueError):
+            continue
+        if idx < 0:
+            continue
+        sortable.append((idx, str(idx), v))
+    for _idx, key, val in sorted(sortable):
+        rep = token_usage_report(val)
+        if rep is not None:
+            out[key] = rep
+    return out or None
+
+
+def _cache_hit_text(bucket: Mapping[str, int]) -> str:
+    prompt = bucket.get("prompt_tokens", 0)
+    cached = bucket.get("cached_tokens", 0)
+    if prompt <= 0 or cached <= 0:
+        return f"{cached:,}" if cached > 0 else "0"
+    return f"{cached:,} ({cached / prompt * 100.0:.1f}%)"
+
+
+def _round_input_cell(bucket: Mapping[str, int]) -> str:
+    prompt = bucket.get("prompt_tokens", 0)
+    cached = bucket.get("cached_tokens", 0)
+    if prompt <= 0:
+        return "0"
+    if cached > 0:
+        return f"{prompt:,} ({cached / prompt * 100.0:.0f}%)"
+    return f"{prompt:,}"
+
+
+def token_usage_section_lines(result: EngineRunResult) -> list[str]:
+    """Render `## LLM 토큰 사용 통계` tables (role summary + per-round breakdown)."""
+    usage = public_token_usage(result)
+    if usage is None:
+        return []
+    total_all = usage["total"]["total_tokens"]
+
+    def share(bucket: Mapping[str, int]) -> str:
+        tot = bucket["total_tokens"]
+        if total_all <= 0:
+            return f"{tot:,}"
+        return f"{tot:,} ({tot / total_all * 100.0:.1f}%)"
+
+    lines = [
+        "",
+        "## LLM 토큰 사용 통계",
+        "",
+        "| 구분 | 입력 토큰 | 캐시 읽기 (적중률) | 캐시 쓰기 | 출력 토큰 | 합계 (비중) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for label, key in (("전체", "total"), ("계획기", "planner"), ("워커", "workers")):
+        b = usage[key]
+        lines.append(
+            f"| {label} | {b['prompt_tokens']:,} | {_cache_hit_text(b)} | "
+            f"{b.get('cache_creation_tokens', 0):,} | {b['completion_tokens']:,} | {share(b)} |"
+        )
+    by_round = public_token_usage_by_round(result)
+    if by_round:
+        lines.extend([
+            "",
+            "### 라운드별 토큰 사용량",
+            "",
+            (
+                "| 라운드 | 계획기 입력 (캐시%) | 계획기 출력 "
+                "| 워커 입력 (캐시%) | 워커 출력 | 라운드 합계 |"
+            ),
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for rnd, rep in by_round.items():
+            p = rep["planner"]
+            w = rep["workers"]
+            t = rep["total"]
+            lines.append(
+                f"| R{rnd} | {_round_input_cell(p)} | {p['completion_tokens']:,} | "
+                f"{_round_input_cell(w)} | {w['completion_tokens']:,} | {t['total_tokens']:,} |"
+            )
+    return lines
+
+
 def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
     groups: dict[str, list[dict[str, str]]] = {"confirmed": [], "potential": []}
     tiered = result.assurance_policy is not None

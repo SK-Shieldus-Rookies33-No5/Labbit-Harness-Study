@@ -2945,7 +2945,11 @@ class ExplorationEngine:
                             purpose=" ".join(by_id[i].profile_id for i in mapping[request_index]),
                             # Older custom planners take no usage callback.
                             **(
-                                {"record_usage": partial(acc.token_usage.add, "planner")}
+                                {
+                                    "record_usage": partial(
+                                        acc.token_usage.add, "planner", round_index=acc.round_index
+                                    )
+                                }
                                 if _accepts_keyword(
                                     self._planner.revise_permission, "record_usage"
                                 )
@@ -3576,7 +3580,7 @@ class ExplorationEngine:
                 # Custom workers can return just their final usage mapping.
                 if counts is None:
                     counts = getattr(result, "usage", None)
-                acc.token_usage.add("workers", counts)
+                acc.token_usage.add("workers", counts, round_index=round_index)
                 with round_lock:
                     late = closed.is_set()
                     if not late:

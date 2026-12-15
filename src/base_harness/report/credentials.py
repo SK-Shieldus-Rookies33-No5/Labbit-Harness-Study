@@ -15,7 +15,8 @@ _STRUCTURAL = {
     "proposed_outcome", "status", "action", "kind", "check", "finding_check", "tools",
     "depends_on", "prior_intent_refs", "retry_of", "permission_intents", "worker_artifacts",
     "events_path", "reports", "assurance_policy", "assessment", "supersession",
-    "criteria", "required_work", "constraints", "document_hashes", "token_usage",
+    "criteria", "required_work", "constraints", "document_hashes",
+    "token_usage", "token_usage_by_round",
     "sqli_chain_records", "sqli_review_records", "reason", "settlement",
 }
 _STRUCTURAL_KEYS = {

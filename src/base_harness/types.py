@@ -853,6 +853,23 @@ def published_token_usage(value: Any) -> dict[str, dict[str, int]] | None:
     return canonical
 
 
+def published_token_usage_by_round(
+    value: Any,
+) -> dict[str, dict[str, dict[str, int]]] | None:
+    """Copy an exact published `token_usage_by_round` object; discard any non-canonical shape."""
+    if not isinstance(value, dict) or not value:
+        return None
+    out: dict[str, dict[str, dict[str, int]]] = {}
+    for rnd_key, entry in value.items():
+        if not isinstance(rnd_key, str) or not rnd_key.isdigit() or str(int(rnd_key)) != rnd_key:
+            return None
+        canonical = published_token_usage(entry)
+        if canonical is None:
+            return None
+        out[rnd_key] = canonical
+    return out
+
+
 def to_jsonable(value: Any) -> Any:
     """중첩 데이터 계약과 알 수 없는 객체를 JSON 호환 값으로 바꾼다."""
     try:
@@ -2659,6 +2676,9 @@ class EngineRunResult:
     # LLM token counts the engine observed (planner / workers / total); None when the model
     # clients reported none, so results and reports of such runs keep their bytes.
     token_usage: Mapping[str, Any] | None = dc_field(default=None, metadata={"omit_default": True})
+    token_usage_by_round: Mapping[str, Any] | None = dc_field(
+        default=None, metadata={"omit_default": True}
+    )
     supersession: tuple[SupersessionLink, ...] = dc_field(
         default=(), metadata={"omit_default": True}
     )

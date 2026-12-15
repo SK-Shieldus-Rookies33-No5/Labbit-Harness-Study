@@ -261,6 +261,7 @@ def finalize_run(
         assurance_policy=assurance_policy,
         checklist=checklist,
         token_usage=acc.token_usage.report(),
+        token_usage_by_round=acc.token_usage.report_by_round(),
         supersession=supersession or (),
         supersession_unavailable=supersession is None,
         physical_stop_reason=(

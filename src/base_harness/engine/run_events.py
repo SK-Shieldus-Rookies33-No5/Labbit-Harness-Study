@@ -180,7 +180,7 @@ class _PlannerEventAdapter:
         after the engine stopped waiting for the round were still spent.
         """
         if self._token_usage is not None:
-            self._token_usage.add("planner", usage)
+            self._token_usage.add("planner", usage, round_index=self._round_index)
 
     def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
         with self._usage_lock:

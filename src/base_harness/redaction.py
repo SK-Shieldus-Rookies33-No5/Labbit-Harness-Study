@@ -41,6 +41,7 @@ from base_harness.types import (
     EngineRunResult,
     credential_header_line_re,
     published_token_usage,
+    published_token_usage_by_round,
     to_jsonable,
 )
 
@@ -1432,6 +1433,11 @@ def sanitize_output(value: Any, *, redact_paths: bool = True) -> Any:
             # roles and count names, non-negative integers): a count is not a credential. Any
             # other value under this name is masked below like every "token" key.
             clean[key] = usage
+        elif (
+            key == "token_usage_by_round"
+            and (by_round := published_token_usage_by_round(item)) is not None
+        ):
+            clean[key] = by_round
         elif key == "auth_context_id":
             # Only bounded, reserved audit handles are public. A free-form name can be a credential.
             clean[key] = (

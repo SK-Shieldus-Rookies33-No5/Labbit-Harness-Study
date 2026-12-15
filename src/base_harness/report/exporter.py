@@ -72,11 +72,13 @@ from .summary import (
     owned_snapshot,
     planner_diagnostic_rows,
     public_token_usage,
+    public_token_usage_by_round,
     publish_supersession,
     review_count_text,
     sqli_finding_evidence_notes,
     summarize_findings,
     token_usage_rows,
+    token_usage_section_lines,
 )
 from .xss_document_link_leads import public_document_link_review_candidates
 
@@ -623,6 +625,8 @@ def _report_payload(result: EngineRunResult, citations: tuple[CitedObservation, 
         # Only a run whose model clients reported token counts, so every other run's export
         # bytes stay as they were. Diagnostic accounting: it settles and decides nothing.
         payload["token_usage"] = token_usage
+    if (token_usage_by_round := public_token_usage_by_round(result)) is not None:
+        payload["token_usage_by_round"] = token_usage_by_round
     if document_link_candidates:
         payload["xss_document_link_review_candidates"] = document_link_candidates
     if (tally := assurance_tally(result)) is not None:
@@ -834,6 +838,7 @@ def render_report_markdown(
         lines.append(
             "- **건너뛴 작업:** " + ", ".join(cell(i) for i in result.skipped_intent_ids)
         )
+    lines.extend(token_usage_section_lines(result))
     if result.incomplete_work:
         lines.extend(["", "## 미완료 작업", ""])
         for work in result.incomplete_work:

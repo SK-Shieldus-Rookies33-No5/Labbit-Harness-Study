@@ -320,8 +320,9 @@ class TokenUsageLedger:
     def __init__(self) -> None:
         self._lock = Lock()
         self._counts: dict[str, dict[str, int]] = {}
+        self._by_round: dict[int, dict[str, dict[str, int]]] = {}
 
-    def add(self, role: str, usage: Any) -> None:
+    def add(self, role: str, usage: Any, *, round_index: int | None = None) -> None:
         """Add one usage mapping; malformed input adds nothing and never raises."""
         try:
             counts = token_usage_counts(usage)
@@ -332,12 +333,30 @@ class TokenUsageLedger:
         with self._lock:
             totals = self._counts.setdefault(role, {})
             add_token_counts(totals, counts)
+            if type(round_index) is int and round_index >= 0:
+                round_roles = self._by_round.setdefault(round_index, {})
+                round_totals = round_roles.setdefault(role, {})
+                add_token_counts(round_totals, counts)
 
     def report(self) -> dict[str, dict[str, int]] | None:
         """The publishable `token_usage` object, or None when no token was counted."""
         with self._lock:
             snapshot = {role: dict(counts) for role, counts in self._counts.items()}
         return token_usage_report(snapshot)
+
+    def report_by_round(self) -> dict[str, dict[str, dict[str, int]]] | None:
+        """Per-round publishable token usage keyed by round number string (`"1"`, `"2"`, ...)."""
+        with self._lock:
+            snapshot = {
+                rnd: {role: dict(counts) for role, counts in roles.items()}
+                for rnd, roles in sorted(self._by_round.items())
+            }
+        rounds: dict[str, dict[str, dict[str, int]]] = {}
+        for rnd, roles in snapshot.items():
+            rep = token_usage_report(roles)
+            if rep is not None:
+                rounds[str(rnd)] = rep
+        return rounds or None
 
 
 class _RunAccumulator:
