@@ -2103,11 +2103,15 @@ def build_decision_messages(
         "incomplete_work": to_jsonable(state.incomplete_work),
         "failed_candidates": failed_candidates,
         "candidate_guidance": (
-            "Do not retry failed_candidates unchanged. Select a different candidate from the "
-            "remaining scope or discovered assets; a blocker on one route or tool does not "
-            "justify abort while other unvisited public/authenticated routes or candidates "
-            "remain. Complete or abort only when alternatives are genuinely exhausted or "
-            "continuation is impossible."
+            "Do not retry failed_candidates unchanged. NEVER assume or extrapolate that "
+            "unvisited routes, parameters, headers, cookies, or other vulnerability families "
+            "(e.g., header SQLi, auth/session/JWT, cookie/business-logic tampering, E2E flows, "
+            "or other authenticated endpoints) are also blocked merely because some items hit "
+            "tool or write-policy blockers. Verify each distinct surface independently; a blocker "
+            "on one route or tool never justifies abort while unvisited public/authenticated "
+            "routes, headers, or unchecked vulnerability families remain. Complete or abort only "
+            "when every discovered surface and vulnerability family has been directly tested or "
+            "individually proven blocked."
         ),
         **_planner_discoveries(state),
         "exploration_graph": {
