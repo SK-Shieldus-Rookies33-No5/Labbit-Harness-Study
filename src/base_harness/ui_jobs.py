@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import fcntl
 import hashlib
@@ -813,6 +814,8 @@ class UiJobService:
             else None
         )
         self._start_authorizer = start_authorizer
+        self._snapshot_cache_lock = threading.Lock()
+        self._snapshot_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._permission_reviewer = permission_reviewer
         self._auto_approve_in_scope = auto_approve_in_scope
         self._judge_on_cancel = judge_on_cancel
@@ -2490,6 +2493,28 @@ class UiJobService:
             }
         )
 
+    @staticmethod
+    def _archive_file_sig(run_dir: Path) -> tuple[Any, ...] | None:
+        """File-stat signature of an archived run's DB, WAL, and effective config."""
+        db_path = run_dir / RUN_DB_NAME
+        try:
+            db_st = db_path.lstat()
+        except OSError:
+            return None
+        wal_sig: tuple[int, int] | None = None
+        try:
+            wal_st = Path(f"{db_path}-wal").lstat()
+            wal_sig = (wal_st.st_mtime_ns, wal_st.st_size)
+        except OSError:
+            pass
+        eff_sig: tuple[int, int] | None = None
+        try:
+            eff_st = (run_dir / "experiment.effective.json").lstat()
+            eff_sig = (eff_st.st_mtime_ns, eff_st.st_size)
+        except OSError:
+            pass
+        return (db_st.st_dev, db_st.st_ino, db_st.st_mtime_ns, db_st.st_size, wal_sig, eff_sig)
+
     def _read_run_snapshot(
         self, owner_record: dict[str, Any], *, _second_read: bool = False
     ) -> dict[str, Any]:
@@ -2502,6 +2527,15 @@ class UiJobService:
         job_id = owner_record["job_id"]
         manager = self._manager_for(run_id)
         run_dir = Path(owner_record["run_dir"])
+        cache_key: tuple[Any, ...] | None = None
+        if manager is None and not _second_read:
+            sig = self._archive_file_sig(run_dir)
+            if sig is not None:
+                cache_key = (run_id, str(run_dir), job_id, sig)
+                with self._snapshot_cache_lock:
+                    cached = self._snapshot_cache.get(cache_key)
+                if cached is not None:
+                    return copy.deepcopy(cached)
         archive = RunDB(run_dir / RUN_DB_NAME)
         timing: dict[str, Any] = {}
         unmanaged_active = False
@@ -2581,7 +2615,7 @@ class UiJobService:
             elif liveness == "live":
                 status = RunLifecycleStatus.RUNNING.value
 
-        return sanitize_output(
+        snapshot = sanitize_output(
             {
                 "run_id": run_id,
                 "job_id": job_id,
@@ -2595,6 +2629,12 @@ class UiJobService:
                 **timing,
             }
         )
+        if cache_key is not None and snapshot.get("is_terminal") is True:
+            with self._snapshot_cache_lock:
+                if len(self._snapshot_cache) >= 512:
+                    self._snapshot_cache.pop(next(iter(self._snapshot_cache)))
+                self._snapshot_cache[cache_key] = copy.deepcopy(snapshot)
+        return snapshot
 
     @staticmethod
     def _legacy_cli_archive_is_stale(run_dir: Path) -> bool:
