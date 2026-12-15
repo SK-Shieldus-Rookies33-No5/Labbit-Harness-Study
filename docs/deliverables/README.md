@@ -26,7 +26,7 @@
 | 1 | **[사용자 및 운영 설명서](USER_MANUAL.md)** | 처음 설치·실행하는 사용자, 보안 점검 운영자 | 사전 요구사항, 설치 및 `.env` 설정, 웹 UI(`start-server.sh`) 기동, CLI 점검 실행, 보고서/UI 해석, **HTML·DOCX 보고서 생성**, 트러블슈팅 |
 | 2 | **[개발 보고서](DEVELOPMENT_REPORT.md)** | 개발자, 아키텍트, 프로젝트 평가자 | 전체 아키텍처와 모듈 구조, 4대 검증기·E2E 브라우저·Layer 3 Judge·`intent-lineage v0.8.1` 설계, Phase 1~8 개발 연대기, ARTEX(NORMA v0.4.3)·Strix(`e458d8a`) 비교 분석, 4개 모델 조합 실측 비교 |
 | 3 | **[Phase 1~8 개발 회고 및 트러블슈팅 기록](DEVELOPMENT_RETROSPECTIVE.md)** | 개발자, 발표·보고서 작성자 | 각 Phase별로 실제로 부딪힌 장애·병목·시행착오와 해결 과정 정리 (차후 워드 보고서 통합용 별도 초안) |
-| 4 | **[Mythos 5.2 + Opus 5.5 혼합 실행 평가 보고서](MYTHOS_OPUS_RUN_REPORT.md)** | 의사결정자, 보안 담당자, 모델 운영자 | 최고 단일 실행 기록(`9862463f`, 36R · 본문 FAIL 17건 + Judge 추가 1건)의 발견 유형별 분석, 토큰·캐시·비용 효율(역할 분리의 이점 및 TTL 최적화), 타 모델 조합 대비 비교 |
+| 4 | **[Mythos 5.2(계획기) + Opus 5.5(워커) 역할 분리 실행 평가 보고서](MYTHOS_OPUS_RUN_REPORT.md)** | 의사결정자, 보안 담당자, 모델 운영자 | Mythos 5.2 API(계획기)와 Opus 5.5 CLI(워커·심사자) 역할 분리 실행(`9862463f`, 36R · 본문 FAIL 17건 + Judge 추가 1건)의 발견 유형별 분석, 토큰·캐시·비용 효율 및 타 모델 조합 비교 |
 
 ---
 

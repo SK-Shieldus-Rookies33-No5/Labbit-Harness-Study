@@ -10,7 +10,7 @@ Phase 1부터 Phase 8까지 개발과 실전 테스트를 반복하며 확인한
 
 | 병목 / 장애 영역 | 초기 문제 (Before) | 해결 후 실측 (After) | 핵심 해결 기법 |
 | :--- | :--- | :--- | :--- |
-| **Claude CLI 워커 프롬프트 캐시** | 매 턴 새 세션 → 캐시 **22.8%** (비용 폭증) | **61 ~ 95%** (혼합 실행 워커 **78.7%**) | `--session-id`/`--resume` 델타 + 32-세션 LRU 풀 (Iter33) |
+| **Claude CLI 워커 프롬프트 캐시** | 매 턴 새 세션 → 캐시 **22.8%** (비용 급증) | **61 ~ 95%** (`9862463f` 워커 **78.7%**) | `--session-id`/`--resume` 델타 + 32-세션 LRU 풀 (Iter33) |
 | **플래너 크로스-라운드 캐시** | 매 라운드 300K 재전송 → 캐시 **~8.9%** | 리플레이 **~87%**, 실측 R2·R3 **100% 히트** | `PlannerRoundSession` 증분(Delta) + 조건부 리베이스 (Iter35-B) |
 | **Layer 3 Judge 증거 탈락률** | `NO_ADMISSIBLE_EVIDENCE` **32%** 탈락 | Opus 5.5 기준 **0% (완전 해소)** | 0바이트/`HEAD` 허용, `http_extract` 재바인딩 (Iter32) |
 | **Anthropic API 도구 스키마 오류** | 4개 워커 프로필 **HTTP 400** 연속 실패 | 라이브 폴백 185회 호출 **HTTP 400 0건** | `_sanitize_anthropic_input_schema` 전송 사본 정규화 (`d86ee34`) |

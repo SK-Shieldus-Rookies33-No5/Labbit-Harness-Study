@@ -290,7 +290,7 @@ HARNESS_CREDENTIAL_TEST2_PIN="123456"
 # 1) 작성한 JSON 설정 유효성 사전 확인 (네트워크 호출 없음)
 uv run --no-sync run-plan check work/my-scan.json
 
-# 2) 플래너(Mythos 5.2 API) + 워커(Opus 5.5 CLI) 혼합 구성으로 점검 실행
+# 2) 계획기(Mythos 5.2 API) + 워커(Opus 5.5 CLI) 역할 분리 구성으로 점검 실행
 uv run --no-sync run-plan run \
   experiments/bank-full-checklist-mythos-5-2-planner-opus-5-5-worker-hybrid.json \
   --planner-provider-file providers/anthropic-claude-mythos-5-2-5m.json \
