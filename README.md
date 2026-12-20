@@ -1054,3 +1054,8 @@ HTTPS 프록시는 CONNECT 연결의 TLS를 종료하여 HTTP와 동일한 요�
 `httpx.Client(proxy=proxy.proxy_url, verify=proxy.client_ssl_context())`를 사용합니다.
 CA는 프록시 인스턴스마다 생성되고 종료 시 삭제됩니다. 원격 HTTPS 서버의 인증서는
 계속 검증하며, 사설 CA 서버는 `ProxyConfig(upstream_ca_file="ca.pem")`으로 지정합니다.
+
+## 라이선스
+
+- **하네스 본체** (`src/base_harness/`, `tests/`, `docs/`, `experiments/`, `examples/`, `prompts/` 등): **All Rights Reserved (열람 전용)** — 코드 검토 및 포트폴리오 열람 목적에 한해 공개되며, 사전 서면 허가 없는 사용·복제·수정·재배포·상업적 이용 및 특허 실시권은 부여되지 않습니다. ([LICENSE](LICENSE))
+- **서드파티 파생 UI** (`artex-web/`): Artex KO Plus / ARTEX 파생물로 기존 상류 라이선스(**AGPL-3.0** 및 내장 MIT 고지)가 그대로 적용됩니다. ([artex-web/NOTICE.md](artex-web/NOTICE.md), [artex-web/LICENSE-ARTEX](artex-web/LICENSE-ARTEX))

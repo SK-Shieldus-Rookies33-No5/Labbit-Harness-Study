@@ -1,0 +1,21 @@
+Copyright (c) 2026 SK-Shieldus-Rookies33-No5 Contributors. All Rights Reserved.
+
+Notice — View-Only Repository (No License Granted)
+
+Except as expressly stated below for third-party components, all source code,
+documentation, configuration files, and other materials in this repository
+(including `src/base_harness/`, `tests/`, `docs/`, `experiments/`, `examples/`,
+and `prompts/`) are proprietary and made publicly visible strictly for
+inspection, review, and portfolio evaluation purposes.
+
+No license — express, implied, copyright, or patent — is granted to use, copy,
+modify, merge, publish, distribute, sublicense, create derivative works from,
+or commercially exploit any portion of this work without prior written
+permission from the copyright holders.
+
+Third-Party Components:
+- Any files under `artex-web/` (derived from Artex KO Plus / ARTEX) remain
+  governed exclusively by their respective upstream licenses (AGPL-3.0 and
+  bundled MIT notices) as documented in `artex-web/NOTICE.md` and
+  `artex-web/LICENSE-ARTEX`. Nothing in this notice restricts or supersedes
+  those upstream license terms.
