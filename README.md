@@ -68,9 +68,9 @@ uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"     
 취약점 `FAIL`이나 모든 게시판 탐색 완료를 뜻하지 않으며, 미완료 작업은 별도로 남는다.
 두 방식 모두 승인 파일은 필요하지 않다.
 
-검증 한계: 이 정리 작업에서는 오프라인 테스트와 `--help`/`check`/`--provider-preflight`만 확인했다.
-실제 모델·provider를 호출하는 live 경로(`experiment run`, `03_planner` 예제, `backend_acceptance.py --live`)는 검증하지 않았다.
-`backend_acceptance.py --live`의 SDK 래퍼는 모델 교환 기록 훅을 지원하지 않아 기본 설정에서는 `model_exchange_capture_failed`로 거부된다. 이 상태는 제공자 장애를 뜻하지 않는다.
+검증 범위: 오프라인 테스트와 `--help`/`check`/`--provider-preflight`는 네트워크·모델 없이 재현할 수 있다.
+실제 모델을 호출하는 실행은 `backend_acceptance.py --live`(로컬 loopback 합성 서버 한정, provider 파일 필요)나 실험 설정 CLI로 수행하며,
+검증된 범위와 한계는 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)와 [실행 평가 보고서](docs/deliverables/MYTHOS_OPUS_RUN_REPORT.md)에 분리해 기록한다.
 유지보수자용 오프라인 수용 검증은 `uv run python tests/support/backend_acceptance.py --out-dir DIR`
 ([docs/api/backend-example.md](docs/api/backend-example.md))다.
 
@@ -159,12 +159,15 @@ DOM·쿠키·화면 증거의 조회와 한계는
 | `max_output_tokens` | 선택 | 생략 또는 정수 `0`이면 제공자 기본 동작. 양의 정수는 Responses 요청에 전송 |
 | `reasoning` | 선택 | `{"effort": "medium"}` 등의 객체; 생략하면 요청에 보내지 않음 |
 | `max_retries` | 선택 | `2` |
+| `api_format` | 선택 | `openai_responses`(기본, OpenAI 호환 `/v1/responses`)·`anthropic`(Messages API)·`claude_cli`(Claude Code CLI) |
+| `auth_mode` | 선택 | `api_key`(기본)·`openai_oauth`(`openai_responses` 전용) |
+| `anthropic_version`, `prompt_cache_ttl` | 선택 | `anthropic` 전용. 버전 기본 `2023-06-01`, 캐시 TTL `5m`/`1h` |
+| `fallback_provider_files`, `failover_cooldown_s` | 선택 | 일시 오류 시 순서대로 전환할 provider 파일 목록과 쿨다운(초) |
 
-모델 호출은 SDK의 `/v1/responses`를 사용한다.
+기본 `api_format`인 `openai_responses`는 SDK의 `/v1/responses`를 사용한다. `anthropic`은 Messages API, `claude_cli`는 아래 절의 Claude Code CLI를 사용한다.
 제공자 편집 폼에서 출력 한도를 비우거나 `0`으로 저장하면 해당 키를 제거한다.
 잘린 응답과 재시도 동작은 [실행 한도](docs/runtime/execution-limits.md#4-비용-보호-호출토큰)를 참고한다.
-`providers/openai-gpt-6-luna.json`은 `max_output_tokens: 8192`와
-`reasoning: {"effort": "medium"}`을 설정한다.
+`providers/openai-gpt-6-luna.json`은 `reasoning: {"effort": "medium"}`을 설정한다.
 `temperature`는 reasoning을 명시적으로 `"none"`으로 설정한 경우에만 전송한다.
 기존 function 도구와 도구 결과는 같은 `ModelClient` 계약으로 사용할 수 있다.
 요청은 `store: false`이며, reasoning 도구 호출의 암호화된 continuation 항목은 같은
@@ -194,9 +197,10 @@ CLI에는 허용 목록 환경만 넘기므로 하네스 환경의 `ANTHROPIC_*`
 전달해 모델이 요청한 호출을 하네스가 정책 가드·승인을 거쳐 실행한다. 대화는 stdin의 JSON
 Lines로 보내며 도구 호출 응답은 `--json-schema` 구조화 출력으로 받는다. 도구 호출 ID는
 하네스가 발급한다. 시간 초과 시 CLI 프로세스 그룹을 종료한다. Web UI 제공자 목록에는
-표시되지만 편집 폼은 이 형식을 저장하지 못한다(파일로 관리). 검증 범위는 가짜 CLI 단위
+표시되지만 편집 폼은 이 형식을 저장하지 못한다(파일로 관리). 초기 검증 범위는 가짜 CLI 단위
 테스트와 Claude Code 2.1.339에서의 수동 호출 4건(텍스트, 도구 호출, 도구 결과 후속,
-`tool_choice=none`)이며 전체 실험 실행은 검증하지 않았다.
+`tool_choice=none`)이었다. 이후 Claude Code CLI를 포함한 전체 실험 실행 기록은
+[개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)에 있다.
 
 프롬프트 캐시를 위해 성공한 호출마다 CLI 세션(`--session-id`)을 남긴다. 다음 호출의 시스템
 프롬프트·도구·`tool_choice`가 같고 메시지가 직전 호출의 메시지와 그 응답 뒤에 덧붙기만 했으면
@@ -207,7 +211,7 @@ CLI가 `<CLAUDE_CONFIG_DIR 또는 ~/.claude>/projects/` 아래에 쓰는 세션 
 0600)은 세션을 버릴 때와 `close()`에서 삭제를 시도한다. 프로세스가 강제 종료되거나 저장 경로가
 이동·교체되어 안전하게 열 수 없으면 원문이 남을 수 있다.
 Claude Code 2.1.339·`sonnet` 3턴 수동 호출에서 2·3번째 턴의 캐시 읽기는 5,669/6,070,
-6,066/6,394 토큰이었다. 전체 실험 실행의 캐시 적중률은 검증하지 않았다.
+6,066/6,394 토큰이었다. 전체 실험 실행의 캐시 적중률은 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)의 모델 조합별 실측 표에 있다(예: Opus 5.5 CLI 단독 79.2%).
 
 **선택 우선순위** (폴백·디렉터리 스캔 없음):
 
@@ -277,10 +281,14 @@ uv run run-worker --provider-preflight --provider-file providers/basalt.json
 
 **프로젝트 provider 파일** (`providers/`):
 
-- `basalt.json`: Basalt 외부 엔드포인트 `https://basalt.ctype.cloud/v1`
+- `basalt*.json`: Basalt 외부 엔드포인트 `https://basalt.ctype.cloud/v1`
   (Cloudflare Tunnel 내부에서만 `http://127.0.0.1:8080`으로 전달). 키: `BASALT_API_KEY`.
-- `spark-vllm-27b.json`, `spark-qwen3.8-27b.json`: Spark 제공자 설정.
-- `openai-gpt-6-luna.json`: OpenAI `gpt-6-luna`, `reasoning: {"effort": "medium"}`.
+- `anthropic-claude-*.json`: Anthropic Messages API(`api_format: "anthropic"`), `prompt_cache_ttl` 5m/1h 변형 포함.
+- `claude-cli-*.json`: 공식 Claude Code CLI(`api_format: "claude_cli"`).
+  `claude-cli-opus-5-5-api-fallback.json`은 Anthropic API 폴백 체인 예시다.
+- `openai-gpt-6*.json`: OpenAI Responses API. `-oauth` 파일은 `auth_mode: "openai_oauth"`를 쓴다.
+  `openai-gpt-6-luna.json`은 `reasoning: {"effort": "medium"}`을 설정한다.
+- `spark-*.json`: Spark VLLM/추론 제공자 설정.
 
 **예시 스크립트·실험**: 모델을 쓰는 `examples/03_planner/planner_rounds.py`와
 `experiment run`은 `--provider-file PATH`를 받는다(플래그 > 설정 JSON `provider_file`(실험만) >
@@ -429,7 +437,9 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | `sqli_review_captures` | 기존 정상 트랜잭션을 기준으로 입력 이름과 응답 변화를 검토 | 같은 워커의 저장 기록만 읽음. 네트워크 권한이나 승인 불필요 |
 
 요청을 보내는 도구는 응답 전체를 대화에 넣지 않는다. 원본은 저장소에 두고 요약만 주며,
-모델은 필요한 부분을 `http_extract`로 읽는다.
+모델은 필요한 부분을 `http_extract`로 읽는다. 위 표는 초기 핵심 도구 요약이고, 이후 추가된
+BOLA·XSS·파일 다운로드·브라우저 E2E·패시브·호스트 오라클 도구는
+`src/base_harness/tools/builtin/`과 `profiles/workers/`, 이 문서의 관련 절을 참고한다.
 
 API 검증 도구는 현재 워커가 수집한 HTTP 트랜잭션 ID를 입력받아 `PASS`·`FAIL`·`REVIEW`와 근거를 기록한다. 공개 여부, 업무 규칙, 속도 제한, 응답 필드, 폐기 상태는 운영자가 확인한 정책·명세를 `policy_reference`와 해당 인자로 제공해야 한다. 도구가 정책을 추론하거나 대량 요청을 직접 전송하지 않는다. `api_verify_lifecycle`의 사용 기록 부재와 OpenAPI의 `deprecated` 표시는 검토 대상으로만 분류하며, 배포 이력에서 `retired: true`인데 `active: true`인 경로는 불일치로 판정한다.
 
@@ -728,11 +738,11 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 - `RunManager.start_run(recovery_binding=...)`이 없는 실행은 저장소를 만들지 않는다(`unbound_source`).
   `.run.lock`은 이제 매니저가 `run.sqlite3`보다 먼저 만들고 마지막 아카이브 쓰기 뒤에 놓는다.
 
-### 정산 게시·오프라인 평가의 제안 계약
+### 정산 게시·오프라인 평가 계약
 
-아래 표는 정산 통합 제안을 추적한다. 별도로 등록한 평가 초기화의 저장 계약은 구현했다. [정산 통합 제안](docs/reviews/settlement-refactoring.md)
+아래 표는 정산 통합과 오프라인 평가의 저장·조회 경계다. 구현 기록과 검증 범위는 [정산 통합 리뷰](docs/reviews/settlement-refactoring.md)와 각 상세 문서를 참고한다.
 
-| 계약 | 제안하는 저장·조회 경계 | 상세 명세 |
+| 계약 | 저장·조회 경계 | 상세 명세 |
 | --- | --- | --- |
 | 승인 초기화와 쓰기 권한 | `execution.mode=approval_workflow_v1`은 공개 헤드 전에 `runs.version=approval-workflow-v1`과 실행 ID·공개 기준·해시를 고정한다. 공통 저장 계층은 승인 아카이브의 v2 쓰기와 일반 `TrafficStore` 공개 쓰기 열기·재시도를 `revision_schema_unsupported`로 거부한다. 캡처는 접근 제한 저장소에 기록하고 승인 최초 게시기만 공개 거래 행을 삽입한다. | [승인 생성](docs/engineering/settlement-approval-design.md#승인-실행-생성과-게시-호출) · [공개 거래 권한](docs/engineering/settlement-approval-design.md#승인-공개-거래-쓰기-권한) |
 | 승인 보고서 예산과 비공개 감사 | 32 MiB JSON 예산을 기준 1, 항목 4, 증거·인용 20, 공급 5, 봉투·정산 2 MiB로 나눈다. 증거는 건당 8 MiB다. 생성·접수에서 상한을 확인하고 후보 확정 전에 최종 두 BLOB과 메타데이터를 검증한다. `approval_projection_too_large`·`evidence_too_large`는 승인 비공개 접수 감사, `publication_busy`는 승인 정정 잠금 대기의 비공개 감사 코드다. | [승인 보고서 바이트 예산](docs/engineering/settlement-approval-design.md#승인-보고서-바이트-예산) · [승인 정정](docs/engineering/settlement-approval-design.md#결정-id와-운영자-정정) |
@@ -914,21 +924,28 @@ SHA-256(UTF-8, Python `surrogatepass`), 원래의 `ToolStatus`, 원인 분류가
 
 ## 알려진 제한
 
-- 실제 모델 검증은 `qwen3.8-flash-next`(로컬 Basalt 서버)와 당시의 로컬 픽스처 스크립트(historical, 제거됨)로
-  시나리오 5건을 한 번씩 돌린 것이다(2026-11-13): 보안 헤더, SQLi 오류 기반 FAIL, 인젝션
-  페이지, 승인 없는 POST 차단, 승인 1회 허용 후 예산 소진. 판정 정확도와 반복 일관성은
+- 실제 모델 실행: 초기 확인(2026-11-13)은 `qwen3.8-flash-next`(로컬 Basalt 서버)와 당시의 로컬 픽스처
+  스크립트(historical, 제거됨)로 시나리오 5건을 한 번씩 돌린 것이다(보안 헤더, SQLi 오류 기반 FAIL,
+  인젝션 페이지, 승인 없는 POST 차단, 승인 1회 허용 후 예산 소진). 이후 모델 조합별 실측 기록은
+  [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)에 있다. 판정 정확도와 반복 일관성은 별도로
   검증하지 않았다.
 - 인젝션 탐지는 패턴 기반이다. 우회 가능하며, 방어는 범위·승인·증거 검증에 의존한다.
 - 허용 호스트 검사는 URL의 호스트 이름 기준이다. 허용된 이름이 다른 IP로 해석되는 경우(DNS)는 막지 않는다.
-- 승인 절차는 파일 기반 사전 승인이다. 실행 중에 사람에게 묻는 대화형 승인은 없다.
-- 인증 정보 주입(계정별 자격 증명 관리)이 없다. 모델이 헤더를 직접 넣을 수는 있다.
+- 상태 변경 승인은 실행 경로에 따라 다르다. `run-plan` 실행에서는 플래너가 제안한 HTTP 권한을
+  터미널에서 `y`로 승인하거나 `--auto-approve-in-scope`로 자동 승인할 수 있고, 파일 방식 사전 승인
+  (`approvals/`)도 쓸 수 있다. 단독 `run-worker` 실행은 파일 기반 사전 승인을 쓴다.
+- 테스트 계정 자격 증명은 `.env`의 `HARNESS_CREDENTIAL_*`과 인증 문맥으로 참조 ID만 노출·주입할 수
+  있지만, 평문 `password` 인자, `http_send`로 직접 보내는 로그인, `--auto-approve-in-scope`에서의
+  범위 내 POST 1회 전송 같은 잔여 위험은 남아 있다(위 "기본 도구" 절의 세션·자격 증명 설명 참고).
 - `http_extract`의 정규식은 모델이 준 패턴을 그대로 실행한다. 폭주하는 패턴은 도구
   타임아웃으로 끊긴다.
 - 도구 타임아웃은 데몬 스레드 기반이라, 시간이 초과된 핸들러는 결과만 버려지고 백그라운드에서
   끝날 때까지 돈다. 핸들러는 자체 I/O 타임아웃(`ToolContext.timeout_s`)을 지켜야 한다.
   (버려진 스레드의 동작은 [docs/runtime/execution-limits.md](docs/runtime/execution-limits.md) §7)
-- 도구 호출은 순차 실행이다. 병렬 실행은 넣지 않았다.
-- 컨텍스트 압축이 없다. `max_steps`와 출력 크기 제한으로 길이를 통제한다.
+- 한 워커 안의 도구 호출은 순차 실행한다. 라운드 안의 워커들은 `max_concurrency`로 병렬 실행한다.
+- 컨텍스트는 `context_mode`(`legacy`·`intent_lineage`·`pi_compaction`)와 출력·단계 제한으로 통제한다.
+  압축 모드의 동작과 한계는 위 `Iter53` 절과 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)의
+  A/B 비교를 참고한다.
 
 ## 4단계: 점검 결과 자동화
 
@@ -960,13 +977,13 @@ Finding과 정확하게 비교한다. URL 표기/쿼리 순서도 일치시켜�
 | `schemas/report-v2.schema.json` | 기존 단일 실행 보고서: run/summary/findings/final_text |
 | `schemas/scan-v1.schema.json` | 통합 보고서: scan_id/summary/coverage/findings/runs |
 
-승인·평가와 리비전 조회의 제안 형식은 아래에 등록한다. 상태가 **제안(미구현)**인 형식은 배포 스키마와 별도로 관리한다.
+승인·평가와 리비전 조회는 공통 JSON 스키마 외에 아래 표식·계약을 쓴다. 상태가 **제안(미구현)**인 형식은 배포 스키마와 별도로 관리한다.
 
-| 제안 표식·계약 | 상태 | 상세 명세 |
+| 표식·계약 | 상태 | 상세 명세 |
 | --- | --- | --- |
-| `base-harness-approval-workflow-rev-1` | 제안(미구현) | [승인 본문과 작업 기록](docs/engineering/settlement-approval-design.md#공개-계약과-평가-입력-접점) · [평가 인용 공급](docs/engineering/settlement-lookup-design.md#승인-원본의-평가-인용-공급) |
+| `base-harness-approval-workflow-rev-1` | 구현(`report/approval_validation.py`) | [승인 본문과 작업 기록](docs/engineering/settlement-approval-design.md#공개-계약과-평가-입력-접점) · [평가 인용 공급](docs/engineering/settlement-lookup-design.md#승인-원본의-평가-인용-공급) |
 | `base-harness-reviewed-evidence-rev-1` | 제안(미구현) | [오프라인 평가 명세](docs/reviews/reviewed-evidence-settlement.md#게시-본문-스키마와-조회-호환) · [평가 상세](docs/engineering/settlement-assessment-design.md) |
-| 이력 스키마 2, `retrospective_accounting_view.v5`, `base-harness-revision-trace-2` | 제안(미구현) | [공개 JSON과 이력](docs/engineering/settlement-lookup-design.md#공개-json과-이력의-저장-위치) · [상세·항목·추적·회고](docs/engineering/settlement-lookup-design.md#상세항목추적회고) · [저장·변경 계약](#정산-게시오프라인-평가의-제안-계약) |
+| 이력 스키마 2, `retrospective_accounting_view.v5`, `base-harness-revision-trace-2` | 구현(`report/revision_export.py`, `report/retrospective_accounting.py`) | [공개 JSON과 이력](docs/engineering/settlement-lookup-design.md#공개-json과-이력의-저장-위치) · [상세·항목·추적·회고](docs/engineering/settlement-lookup-design.md#상세항목추적회고) · [저장·변경 계약](#정산-게시오프라인-평가-계약) |
 
 공통 수집·보고 계층과 취약점별 planner/verifier의 경계, 실제 구현 범위와 안정성 테스트 매핑은
 [`docs/engineering/day4-integration-contract.md`](docs/engineering/day4-integration-contract.md)에 정리했다.
@@ -1004,7 +1021,7 @@ CLI 종료 코드: 전체 실행·연결 완료 0(취약점 FAIL도 포함), 미
 판정별 개수는 요청 수가 아니라 Finding 수다. 실행 지시에는 검증 Tool의 판정을 중복 기록하지
 않고, 헤더 부재처럼 인용할 원문이 없는 관찰은 note에 설명하도록 명시한다.
 
-검증: pytest 263개와 린트 통과. 실제 HTTP + ScriptedClient로 SQLi·보안 헤더의 통합 보고서,
+초기 검증 시점에는 pytest 263개와 린트가 통과했다. 실제 HTTP + ScriptedClient로 SQLi·보안 헤더의 통합 보고서,
 스키마 검증, 서로 다른 실행의 동일 call_id 격리, 파일/증거 누락, 모델 오류 후 다음 항목 실행,
 계획 불일치, 미등록 판정과 CLI 실행을 확인했다. 실제 Basalt 모델 검증에서는 인용 오류를
 반복하다 max_steps에 도달한 실행도 미완료로 보고되는 것을 확인했다. 모델의 자유로운 Tool
