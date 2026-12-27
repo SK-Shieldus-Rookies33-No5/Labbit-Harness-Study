@@ -1,9 +1,37 @@
 # base-harness
 
-웹·API 취약점 점검용 최소 기능 Agent Harness. LLM의 판단과 실제 도구 실행을 분리하고,
-실행 권한은 프로그램(Policy Guard)이 통제한다.
+이 저장소는 웹·API 취약점 점검용 최소 기능 에이전트 하네스입니다. AI 모델(LLM)이 다음에 할 일을 제안하면, 하네스 프로그램이 그 제안을 검사하고 실제 HTTP·브라우저 도구를 대신 실행해 기록하고 보고합니다. 모델은 도구를 직접 실행하거나 허용 범위를 넓힐 수 없습니다. 실행 권한, 대상 범위, 상태를 바꾸는 요청의 승인은 프로그램인 정책 가드(Policy Guard)가 통제합니다. 이 저장소는 점검 대상 서버를 띄우지 않고, 데모 서버나 가짜 모델도 제공하지 않으며, 근거 없이 취약점이 있다고 판정하지 않습니다. 처음 읽는 분은 아래 용어표와 [빠른 시작](#빠른-시작)을 보고, 운영자는 ‘실행 통제’와 ‘판정과 증거’, 유지보수자는 ‘구조’와 ‘계약 변경 절차’ 이후 절을 참고하면 됩니다.
+
+## 이 문서에서 쓰는 말
+
+아래 표는 이 문서에서 반복해 쓰는 핵심 용어를 한 줄로 풀어 둔 것입니다. 각 용어의 자세한 동작은 해당 절에서 설명합니다.
+
+| 용어 | 뜻 |
+|---|---|
+| **하네스** | AI 모델이 제안한 도구 호출을 대신 실행하고 권한 검사·기록·보고를 맡는 바깥 프로그램. 모델은 도구를 직접 실행하지 못한다. |
+| **플래너(계획기)** | 다음에 어떤 점검을 맡길지 작업을 나누고 고르는 역할. |
+| **워커** | 맡긴 작업 하나를 정해진 프로필·도구·예산 안에서 실행하는 역할. |
+| **도구** | 모델이 이름과 JSON 인자로 요청하면 하네스가 대신 실행하는 기능(HTTP 요청, 브라우저 조작 등). |
+| **정책 가드(Policy Guard)** | 도구를 실행하기 전에 허용 대상·범위·상태 변경·승인·호출 예산을 검사해 허용하거나 거부하는 코드. |
+| **승인** | 상태를 바꾸는 요청을 도구·메서드·URL 패턴·최대 호출 횟수·만료 시각 같은 조건을 붙여 허락하는 것. |
+| **검증기** | 저장된 HTTP·브라우저 기록을 정해진 절차로 비교해 `PASS`·`FAIL`·`REVIEW`를 내는 하네스 소유 코드. |
+| **판정** | 점검 항목 하나의 결론. `PASS`는 점검한 범위에서 위험이 확인되지 않음, `FAIL`은 위험·결함이 확인됨, `REVIEW`는 근거 부족이나 판단 보류를 뜻한다. |
+| **검증 등급** | 판정을 누가 확인했는지 나타내는 표시. `specialist_verifier`, `host_contract`, `llm_assessed`, `unassessed`가 있다. |
+| **판정 결과(Finding)** | 점검 항목 하나에 대해 구조화해 남긴 판정 레코드. `PASS`·`REVIEW`도 포함할 수 있다. |
+| **증거** | 판정을 뒷받침하는 실제 도구 호출과 그 결과, 저장된 HTTP 기록. |
+| **HTTP 트랜잭션** | 요청·응답·타이밍·실행 정보를 한 건으로 묶어 `transaction_id`로 남긴 HTTP 기록. DB의 SQLite 트랜잭션과 다르다. |
+| **정산** | 실행이 끝난 뒤 선언한 기준·필수 작업·증거 영수증을 대조해 목표 달성 여부와 미완료 목록을 확정하는 최종 집계. 게시 판정의 기준이다. |
+| **게시** | 정산을 마친 보고서와 판정을 `run.sqlite3`에 바꿀 수 없는 리비전으로 확정 저장해 조회·다운로드에 쓰게 하는 일. |
+| **리비전** | 게시된 보고서와 판정의 바꿀 수 없는 버전. `0`이 첫 게시본이다. UI 작업 설정의 `revision`은 저장 파일 바이트의 SHA-256 잠금 토큰이라 다른 뜻이다. |
+| **커버리지** | 선언한 점검 범위(경로·파라미터 등)와 그 결과. 테스트 커버리지 비율이 아니다. |
+| **커버리지 장부** | 선언한 점검 범위의 단위별 결과를 적는 CSV 체크리스트. 열린 행이 하나라도 있으면 해당 기준을 충족하지 못한다. |
+| **영수증** | 정산기가 장부·요약을 기준(스키마·해시·시도 이름 등)과 대조해 유효/무효를 기록한 내부 접수증. |
+| **프로바이더(provider, 제공자)** | 모델 API를 제공하는 외부 서비스나 실행 방식, 그리고 그 `provider-1` JSON 설정. |
+| **의도 계보(`intent_lineage`)** | 작업 사이의 연결과 이력을 구조화해, 바뀐 부분만 플래너에 넘기는 컨텍스트 모드. |
 
 ## 디렉터리 지도
+
+이 표는 저장소의 주요 폴더와 파일이 하는 일을 정리한 것입니다.
 
 | 위치 | 역할 |
 |---|---|
@@ -32,14 +60,12 @@ uv run run-plan check experiments/local-baseline.json
 uv run python app.py check experiments/local-baseline.json # 루트 진입점으로 설정 검증
 ```
 
-Artex UI는 `npm --prefix artex-web run dev`로 시작한다. 최초 의존성 설치, 운영 빌드, 로컬 작업 관리와 게시된 실행 기록을 연결하는 방법은 [Artex UI 사용법](docs/artex-ui.md)에 있다.
+Artex UI는 `npm --prefix artex-web run dev`로 시작합니다. 최초 의존성 설치, 운영 빌드, 로컬 작업 관리, 게시된 실행 기록 연결 방법은 [Artex UI 사용법](docs/artex-ui.md)에 있습니다.
 
-모델이 필요한 실행(선택)의 준비물:
+모델이 필요한 실행(선택)을 하려면 두 가지를 준비합니다.
 
-1. **점검 권한이 있는 로컬 대상**을 직접 띄운다. 하네스는 대상을 띄우지 않으며 데모 서버나
-   가짜 모델도 없다. `experiments/local-baseline.json`의 `http://127.0.0.1:8080/`는 자리 표시자이므로
-   본인 대상으로 바꾼다.
-2. `providers/<name>.json`을 고르고, 그 `api_key_env`가 가리키는 환경 변수(또는 `.env`)에 키를 둔다.
+1. **점검 권한이 있는 로컬 대상**을 직접 띄웁니다. 하네스는 대상을 띄우지 않으며 데모 서버나 가짜 모델도 없습니다. `experiments/local-baseline.json`의 `http://127.0.0.1:8080/`는 자리 표시자이므로 본인 대상으로 바꿉니다.
+2. `providers/<name>.json`을 고르고, 그 `api_key_env`가 가리키는 환경 변수(또는 `.env`)에 키를 둡니다.
 
 ```sh
 uv run run-worker --provider-preflight --provider-file providers/basalt.json   # 네트워크 없는 설정 점검
@@ -51,41 +77,23 @@ uv run python app.py experiments/local-baseline.json --auto-approve-in-scope
 uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"               # 단일 CLI 실행 (결과는 runs/)
 ```
 
-학습용 단계별 스크립트(HTTP 도구 → 프록시 증거 → planner 라운드 → 보고서 내보내기)는
-[examples/README.md](examples/README.md)를 본다. 모두 사용자가 지정한 `--target`에 실제 API를 호출한다.
-실험 스키마와 경로·우선순위 규칙은 [experiments/README.md](experiments/README.md),
-프롬프트 구조는 [prompts/README.md](prompts/README.md)에 있다.
+학습용 단계별 스크립트(HTTP 도구 → 프록시 증거 → 플래너 라운드 → 보고서 내보내기)는 [examples/README.md](examples/README.md)를 봅니다. 스크립트는 모두 사용자가 지정한 `--target`에 실제 API를 호출합니다. 실험 스키마와 경로·우선순위 규칙은 [experiments/README.md](experiments/README.md), 프롬프트 구조는 [prompts/README.md](prompts/README.md)에 있습니다.
 
-`bank.ctype.cloud` 실험은 `uv run python app.py experiments/bank-file-download.json`으로
-실행한다. 터미널에서 권한 요청을 검토해 `y`로 승인하거나, 같은 명령에
-`--auto-approve-in-scope`를 붙여 `target.allowed_hosts` 안의 유효한 요청을 자동 승인한다.
-`auto_criteria: true`이고 `criteria`가 없으면 실행 전에 보고 기준을 자동 채택한다.
-`file_download` 대상 설정이 있으면 파일 다운로드 검증 기준을 채택하고, 그 외에는
-증거 목록 기준을 채택한다. `--auto-approve-in-scope`는 요청 승인만 자동화한다.
-같은 워커의 관찰 다운로드, 변형 요청,
-정상 요청 복원과 전용 검증기의 근거 있는 `FAIL` 또는 `PASS`가 확인되어야 기준이
-충족된다. `REVIEW`는 기준 충족으로 세지 않는다. 이 기준은
-취약점 `FAIL`이나 모든 게시판 탐색 완료를 뜻하지 않으며, 미완료 작업은 별도로 남는다.
-두 방식 모두 승인 파일은 필요하지 않다.
+`bank.ctype.cloud` 실험은 `uv run python app.py experiments/bank-file-download.json`으로 실행합니다. 터미널에서 권한 요청을 검토해 `y`로 승인하거나, 같은 명령에 `--auto-approve-in-scope`를 붙여 `target.allowed_hosts` 안의 유효한 요청을 자동 승인합니다.
 
-검증 범위: 오프라인 테스트와 `--help`/`check`/`--provider-preflight`는 네트워크·모델 없이 재현할 수 있다.
-실제 모델을 호출하는 실행은 `backend_acceptance.py --live`(로컬 loopback 합성 서버 한정, provider 파일 필요)나 실험 설정 CLI로 수행하며,
-검증된 범위와 한계는 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)와 [실행 평가 보고서](docs/deliverables/MYTHOS_OPUS_RUN_REPORT.md)에 분리해 기록한다.
-유지보수자용 오프라인 수용 검증은 `uv run python tests/support/backend_acceptance.py --out-dir DIR`
-([docs/api/backend-example.md](docs/api/backend-example.md))다.
+`auto_criteria: true`이고 `criteria`가 없으면 실행 전에 보고 기준을 자동 채택합니다. `file_download` 대상 설정이 있으면 파일 다운로드 검증 기준을 채택하고, 그 외에는 증거 목록 기준을 채택합니다. `--auto-approve-in-scope`는 요청 승인만 자동화합니다.
+
+기준을 충족하려면 같은 워커의 관찰 다운로드, 변형 요청, 정상 요청 복원과 전용 검증기의 근거 있는 `FAIL` 또는 `PASS`가 확인되어야 합니다. `REVIEW`는 기준 충족으로 세지 않습니다. 이 기준은 취약점 `FAIL`이나 모든 게시판 탐색 완료를 뜻하지 않으며, 미완료 작업은 별도로 남습니다. 두 방식 모두 승인 파일은 필요하지 않습니다.
+
+검증 범위: 오프라인 테스트와 `--help`/`check`/`--provider-preflight`는 네트워크·모델 없이 재현할 수 있습니다. 실제 모델을 호출하는 실행은 `backend_acceptance.py --live`(로컬 loopback(같은 컴퓨터를 가리키는 주소) 합성 서버 한정, 프로바이더 파일 필요)나 실험 설정 CLI(명령줄 인터페이스)로 수행합니다. 검증된 범위와 한계는 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)와 [실행 평가 보고서](docs/deliverables/MYTHOS_OPUS_RUN_REPORT.md)에 나누어 기록합니다. 유지보수자용 오프라인 수용 검증은 `uv run python tests/support/backend_acceptance.py --out-dir DIR`([docs/api/backend-example.md](docs/api/backend-example.md))입니다.
 
 ### XSS URL 점검 (선택)
 
-**기본 설정과의 호환성:** `examples/check_xss_url.py`, `examples/check_xss_stored_get.py`,
-`examples/explore_xss_url.py`는 모델 API를 호출하지 않고 프로세스 내부 모델을 사용한다.
-`examples/check_xss_auto.py`도 `explore_xss_url`에 위임하는 경로에서 같은 제한을 받는다.
-따라서 모델 교환 기록이 켜진 기본 설정에서는 전송을 관측할 수 없어 **첫 모델 호출 전에
-`model_exchange_capture_failed`로 중단된다.** 아래 명령은 기본 설정에서 점검 결과를
-생성하지 않는다. 이 종료 사유는 대상에 대한 점검 판정이 아니다.
+이 절은 XSS(크로스 사이트 스크립팅, 공격자가 넣은 스크립트가 다른 사용자의 브라우저에서 실행되게 하는 취약점)를 점검하는 URL 실행기를 설명합니다.
 
-승인된 읽기 전용 GET 경로의 한 파라미터를 점검한다. 실행기는
-`xss_probe_plan → http_request → xss_browser_probe → xss_verify_*`를 연결한다.
-모델 API 키가 필요하지 않으며 플래그 회수나 상태 변경 요청은 수행하지 않는다.
+**기본 설정과의 호환성:** `examples/check_xss_url.py`, `examples/check_xss_stored_get.py`, `examples/explore_xss_url.py`는 모델 API를 호출하지 않고 프로세스 내부 모델을 사용합니다. `examples/check_xss_auto.py`도 `explore_xss_url`에 위임하는 경로에서 같은 제한을 받습니다. 따라서 모델 교환 기록이 켜진 기본 설정에서는 전송을 관측할 수 없어 **첫 모델 호출 전에 `model_exchange_capture_failed`로 중단됩니다.** 아래 명령은 기본 설정에서 점검 결과를 생성하지 않습니다. 이 종료 사유는 대상에 대한 점검 판정이 아닙니다.
+
+승인된 읽기 전용 GET 경로의 한 파라미터를 점검합니다. 실행기는 `xss_probe_plan → http_request → xss_browser_probe → xss_verify_*`를 연결합니다. 모델 API 키가 필요하지 않으며 플래그 회수나 상태 변경 요청은 수행하지 않습니다.
 
 ```sh
 uv sync --locked
@@ -103,50 +111,21 @@ PYTHONPATH=src .venv/bin/python examples/check_xss_url.py \
   --parameter input --mode dom --dom-input query --repeat-safe
 ```
 
-예시 URL은 점검 권한이 있는 실제 경로로 바꾼다. `--repeat-safe`는 기준·마커·프로브
-GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음을 확인한 경우에만 지정한다.
-페이지가 같은 출처의 정적 파일을 불러오면 캡처한 HTML에서 확인한 정확한 경로를
-`--browser-asset-path /static/app.js`처럼 반복해 지정한다(최대 64개). 이 경로는
-브라우저 관찰에만 허용된다.
+예시 URL은 점검 권한이 있는 실제 경로로 바꿉니다. `--repeat-safe`는 기준·마커·프로브 GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음을 확인한 경우에만 지정합니다. 페이지가 같은 출처의 정적 파일을 불러오면, 캡처한 HTML에서 확인한 정확한 경로를 `--browser-asset-path /static/app.js`처럼 반복해 지정합니다(최대 64개). 이 경로는 브라우저 관찰에만 허용됩니다.
 
-결과는 `work/xss-url-checks/`에 저장된다. `summary.json`의 `verdict`,
-`reason_code`, `evidence_call_ids`와 JSON/Markdown 보고서를 확인한다.
-`FAIL`은 브라우저 실행 확인, `PASS`는 점검한 표시 경로의 안전한 렌더링 확인,
-`REVIEW`는 증거 부족이다. 종료 코드 0만으로 판정하지 않는다.
-현재 이 URL 실행기는 저장형 자동 점검(`--mode stored`)을 지원하지 않는다.
+결과는 `work/xss-url-checks/`에 저장됩니다. `summary.json`의 `verdict`, `reason_code`, `evidence_call_ids`와 JSON/Markdown 보고서를 확인합니다. `FAIL`은 브라우저 실행 확인, `PASS`는 점검한 표시 경로의 안전한 렌더링 확인, `REVIEW`는 증거 부족입니다. 종료 코드 0만으로 판정하지 않습니다. 현재 이 URL 실행기는 저장형 자동 점검(`--mode stored`)을 지원하지 않습니다.
 
-목록의 한 파라미터가 `PASS`여도 다른 파라미터와 상세 페이지를 점검하려면
-[`examples/explore_xss_url.py`](examples/explore_xss_url.py)를 사용한다. 원본 목록
-응답에서 후보를 추출하고, 명시적으로 허용한 같은 출처의 상세 GET 경로를 후보별로
-순회한다. 작은따옴표 JavaScript 문자열에 반사되는 단순 함수 문맥도 무해한 변수
-프로브와 브라우저 증거로 검증한다. 후보별 `PASS`는 전체 서비스 안전 판정으로
-확대하지 않는다. 실행 예시와 한계는
-[`docs/xss/xss-linked-exploration.md`](docs/xss/xss-linked-exploration.md)에 정리했다.
+목록의 한 파라미터가 `PASS`여도 다른 파라미터와 상세 페이지를 점검하려면 [`examples/explore_xss_url.py`](examples/explore_xss_url.py)를 사용합니다. 이 스크립트는 원본 목록 응답에서 후보를 추출하고, 명시적으로 허용한 같은 출처의 상세 GET 경로를 후보별로 순회합니다. 작은따옴표 JavaScript 문자열에 반사되는 단순 함수 문맥도 무해한 변수 프로브와 브라우저 증거로 검증합니다. 후보별 `PASS`는 전체 서비스 안전 판정으로 넓히지 않습니다. 실행 예시와 한계는 [`docs/xss/xss-linked-exploration.md`](docs/xss/xss-linked-exploration.md)에 정리했습니다.
 
-문맥별 실행 확인 구문을 3개까지 시험하려면 `--max-probes 3`을 지정한다.
-검토된 확장 구문 전체를 요청하려면 `--payload-portfolio expanded --max-probes all`을
-사용한다. 이때 `--probe-request-budget`과 `--time-budget-seconds`를 별도로 설정한다.
-확인된 `FAIL` 뒤에는 `--characterize-impact --canary-cookie-transfer`로 제한된
-영향 시험과 합성 쿠키 전송 시도 관찰을 이어갈 수 있다. 실제 세션 쿠키 값이나
-플래그는 수집하지 않는다. 실행 순서와 결과 해석은
-[`docs/xss/xss-iterative-objectives.md`](docs/xss/xss-iterative-objectives.md)를 본다.
+문맥별 실행 확인 구문을 3개까지 시험하려면 `--max-probes 3`을 지정합니다. 검토된 확장 구문 전체를 요청하려면 `--payload-portfolio expanded --max-probes all`을 사용합니다. 이때 `--probe-request-budget`과 `--time-budget-seconds`를 별도로 설정합니다. 확인된 `FAIL` 뒤에는 `--characterize-impact --canary-cookie-transfer`로 제한된 영향 시험과 합성 쿠키 전송 시도 관찰을 이어갈 수 있습니다. 실제 세션 쿠키 값이나 플래그는 수집하지 않습니다. 실행 순서와 결과 해석은 [`docs/xss/xss-iterative-objectives.md`](docs/xss/xss-iterative-objectives.md)를 봅니다.
 
-기존 로그인 브라우저에서 `PHPSESSID`를 로컬 프록시로 캡처해 점검 도구에
-전달하는 방법은 [`docs/xss/xss-proxy-session.md`](docs/xss/xss-proxy-session.md)를 본다.
-전용 브라우저 로그인부터 시작하는 한 URL 실행기는
-`PYTHONPATH=src .venv/bin/python examples/check_xss_auto.py 'https://approved.example.test/search?q=test'`다.
+기존 로그인 브라우저에서 `PHPSESSID`를 로컬 프록시로 캡처해 점검 도구에 전달하는 방법은 [`docs/xss/xss-proxy-session.md`](docs/xss/xss-proxy-session.md)를 봅니다. 전용 브라우저 로그인부터 시작하는 한 URL 실행기는 `PYTHONPATH=src .venv/bin/python examples/check_xss_auto.py 'https://approved.example.test/search?q=test'`입니다.
 
-관리형 XSS 발화 기능은 별도 수집기에서 지연 실행 콜백과 화면 증거를 보존한다.
-워커의 `xss_fire_issue`·`xss_fire_bind`·`xss_fire_poll`, 수집기 실행법,
-DOM·쿠키·화면 증거의 조회와 한계는
-[`docs/xss/managed-fire-collector.md`](docs/xss/managed-fire-collector.md)를 본다.
+관리형 XSS 발화 기능은 별도 수집기에서 지연 실행 콜백과 화면 증거를 보존합니다. 워커의 `xss_fire_issue`·`xss_fire_bind`·`xss_fire_poll`, 수집기 실행법, DOM(브라우저가 만든 문서 구조)·쿠키·화면 증거의 조회와 한계는 [`docs/xss/managed-fire-collector.md`](docs/xss/managed-fire-collector.md)를 봅니다.
 
 ### 모델 설정: provider JSON 전용
 
-모델 설정은 오직 strict `provider-1` JSON 파일에서만 읽는다. `.env`/환경 변수에는
-비밀값, `HARNESS_*` 가드·예산·정책·로그 설정, `LABBIT_XSS_FIRE_*` 수집기 설정,
-그리고 JSON 경로 선택자
-`LLM_PROVIDER_FILE`(공통 기본), `LLM_PLANNER_PROVIDER_FILE`, `LLM_WORKER_PROVIDER_FILE`만 둔다.
+모델 설정은 오직 엄격한(strict) `provider-1` JSON 파일에서만 읽습니다. `.env`와 환경 변수에는 비밀값, `HARNESS_*` 가드·예산·정책·로그 설정, `LABBIT_XSS_FIRE_*` 수집기 설정, 그리고 JSON 경로 선택자 `LLM_PROVIDER_FILE`(공통 기본), `LLM_PLANNER_PROVIDER_FILE`, `LLM_WORKER_PROVIDER_FILE`만 둡니다.
 
 | 필드 | 필수 | 기본값/동작 |
 | --- | --- | --- |
@@ -164,25 +143,15 @@ DOM·쿠키·화면 증거의 조회와 한계는
 | `anthropic_version`, `prompt_cache_ttl` | 선택 | `anthropic` 전용. 버전 기본 `2023-06-01`, 캐시 TTL `5m`/`1h` |
 | `fallback_provider_files`, `failover_cooldown_s` | 선택 | 일시 오류 시 순서대로 전환할 provider 파일 목록과 쿨다운(초) |
 
-기본 `api_format`인 `openai_responses`는 SDK의 `/v1/responses`를 사용한다. `anthropic`은 Messages API, `claude_cli`는 아래 절의 Claude Code CLI를 사용한다.
-제공자 편집 폼에서 출력 한도를 비우거나 `0`으로 저장하면 해당 키를 제거한다.
-잘린 응답과 재시도 동작은 [실행 한도](docs/runtime/execution-limits.md#4-비용-보호-호출토큰)를 참고한다.
-`providers/openai-gpt-6-luna.json`은 `reasoning: {"effort": "medium"}`을 설정한다.
-`temperature`는 reasoning을 명시적으로 `"none"`으로 설정한 경우에만 전송한다.
-기존 function 도구와 도구 결과는 같은 `ModelClient` 계약으로 사용할 수 있다.
-요청은 `store: false`이며, reasoning 도구 호출의 암호화된 continuation 항목은 같은
-클라이언트 인스턴스의 메모리에 보관한다. 도구 결과를 이어 보낼 때 같은 클라이언트를
-사용해야 한다. `gpt-6-luna` 검증은 로컬 단위 테스트 범위이며 실제 API 호출은 검증하지 않았다.
+기본 `api_format`인 `openai_responses`는 SDK의 `/v1/responses`를 사용합니다. `anthropic`은 Messages API, `claude_cli`는 아래 절의 Claude Code CLI를 사용합니다. 제공자 편집 폼에서 출력 한도를 비우거나 `0`으로 저장하면 해당 키를 제거합니다. 잘린 응답과 재시도 동작은 [실행 한도](docs/runtime/execution-limits.md#4-비용-보호-호출토큰)를 봅니다.
 
-누락·알 수 없는 필드·중복 키·`NaN`/`Infinity`·잘못된 타입·잘못된 URL은 시작 시점에
-거부한다. 비밀값을 직접 넣는 `api_key` 리터럴 필드는 금지된다.
+`providers/openai-gpt-6-luna.json`은 `reasoning: {"effort": "medium"}`을 설정합니다. `temperature`는 reasoning을 명시적으로 `"none"`으로 설정한 경우에만 전송합니다. 기존 function 도구와 도구 결과는 같은 `ModelClient` 계약으로 사용할 수 있습니다. 요청은 `store: false`이며, reasoning 도구 호출의 암호화된 continuation 항목은 같은 클라이언트 인스턴스의 메모리에 보관합니다. 도구 결과를 이어 보낼 때는 같은 클라이언트를 사용해야 합니다. `gpt-6-luna` 검증은 로컬 단위 테스트 범위이며 실제 API 호출은 검증하지 않았습니다.
+
+누락·알 수 없는 필드·중복 키·`NaN`/`Infinity`·잘못된 타입·잘못된 URL은 시작 시점에 거부합니다. 비밀값을 직접 넣는 `api_key` 리터럴 필드는 금지됩니다.
 
 #### 공식 Claude Code CLI provider (`api_format: "claude_cli"`)
 
-`providers/claude-cli-opus-5-5.json`, `providers/claude-cli-mythos-5-2.json`,
-`providers/claude-cli-sonnet.json`은 설치된 공식 `claude` CLI를 비대화형(`claude -p`)으로 호출한다. 인증은 사용자가 `claude auth login`으로 만든 CLI
-세션만 쓴다. 하네스는 Claude 자격 증명 파일을 읽지 않고 API 키·인증 헤더를 보내지 않으며,
-CLI에는 허용 목록 환경만 넘기므로 하네스 환경의 `ANTHROPIC_*` 값은 전달되지 않는다.
+`providers/claude-cli-opus-5-5.json`, `providers/claude-cli-mythos-5-2.json`, `providers/claude-cli-sonnet.json`은 설치된 공식 `claude` CLI를 비대화형(`claude -p`)으로 호출합니다. 인증에는 사용자가 `claude auth login`으로 만든 CLI 세션만 씁니다. 하네스는 Claude 자격 증명 파일을 읽지 않고, API 키나 인증 헤더를 보내지 않으며, CLI에는 허용 목록 환경만 넘깁니다. 그래서 하네스 환경의 `ANTHROPIC_*` 값은 전달되지 않습니다.
 
 | 필드 | 필수 | 기본값/동작 |
 | --- | --- | --- |
@@ -191,63 +160,35 @@ CLI에는 허용 목록 환경만 넘기므로 하네스 환경의 `ANTHROPIC_*`
 | `reasoning` | 선택 | `{"effort": "low"｜"medium"｜"high"｜"xhigh"｜"max"}`는 `--effort`로 전달, `"none"`·생략은 전달 안 함 |
 | `timeout_s`, `max_retries`, `retry_backoff_*`, `context_*_tokens` | 선택 | 다른 형식과 같은 의미 |
 
-`base_url`, `api_key_env`, `temperature`, `max_output_tokens`, 프롬프트 캐시 필드는 CLI에 대응
-옵션이 없으므로 거부한다. 도구는 CLI가 실행하지 않는다. 호출마다 `--tools ""`, 빈 strict MCP
-설정, safe/restricted 모드, 빈 전용 작업 디렉터리를 쓰고, 하네스 도구는 프롬프트에 정의만
-전달해 모델이 요청한 호출을 하네스가 정책 가드·승인을 거쳐 실행한다. 대화는 stdin의 JSON
-Lines로 보내며 도구 호출 응답은 `--json-schema` 구조화 출력으로 받는다. 도구 호출 ID는
-하네스가 발급한다. 시간 초과 시 CLI 프로세스 그룹을 종료한다. Web UI 제공자 목록에는
-표시되지만 편집 폼은 이 형식을 저장하지 못한다(파일로 관리). 초기 검증 범위는 가짜 CLI 단위
-테스트와 Claude Code 2.1.339에서의 수동 호출 4건(텍스트, 도구 호출, 도구 결과 후속,
-`tool_choice=none`)이었다. 이후 Claude Code CLI를 포함한 전체 실험 실행 기록은
-[개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)에 있다.
+`base_url`, `api_key_env`, `temperature`, `max_output_tokens`, 프롬프트 캐시 필드는 CLI에 대응 옵션이 없으므로 거부합니다. CLI는 도구를 실행하지 않습니다. 호출마다 `--tools ""`, 비어 있는 엄격한(strict) MCP(외부 도구 서버와 도구 목록·호출을 주고받는 규약) 설정, safe/restricted 모드, 빈 전용 작업 디렉터리를 씁니다. 하네스 도구는 프롬프트에 정의만 전달하고, 모델이 요청한 호출은 하네스가 정책 가드·승인을 거쳐 실행합니다. 대화는 stdin의 JSON Lines로 보내고, 도구 호출 응답은 `--json-schema` 구조화 출력으로 받습니다. 도구 호출 ID는 하네스가 발급합니다. 시간 초과가 나면 CLI 프로세스 그룹을 종료합니다. Web UI 제공자 목록에는 표시되지만 편집 폼은 이 형식을 저장하지 못합니다(파일로 관리). 초기 검증 범위는 가짜 CLI 단위 테스트와 Claude Code 2.1.339에서의 수동 호출 4건(텍스트, 도구 호출, 도구 결과 후속, `tool_choice=none`)이었습니다. 이후 Claude Code CLI를 포함한 전체 실험 실행 기록은 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)에 있습니다.
 
-프롬프트 캐시를 위해 성공한 호출마다 CLI 세션(`--session-id`)을 남긴다. 다음 호출의 시스템
-프롬프트·도구·`tool_choice`가 같고 메시지가 직전 호출의 메시지와 그 응답 뒤에 덧붙기만 했으면
-`--resume`으로 이어 가며 새로 추가된 메시지만 stdin으로 보낸다. 시간 초과나 컨텍스트 한도
-오류는 호출자에게 전달된다. 한 클라이언트는 대기 중인 세션을 최대 32개 보관하며, 워커 식별자를
-확인하지 않고 시스템 프롬프트·도구·응답 형식과 메시지 이력의 동등성을 비교한다.
-CLI가 `<CLAUDE_CONFIG_DIR 또는 ~/.claude>/projects/` 아래에 쓰는 세션 기록(프롬프트 원문 포함,
-0600)은 세션을 버릴 때와 `close()`에서 삭제를 시도한다. 프로세스가 강제 종료되거나 저장 경로가
-이동·교체되어 안전하게 열 수 없으면 원문이 남을 수 있다.
-Claude Code 2.1.339·`sonnet` 3턴 수동 호출에서 2·3번째 턴의 캐시 읽기는 5,669/6,070,
-6,066/6,394 토큰이었다. 전체 실험 실행의 캐시 적중률은 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)의 모델 조합별 실측 표에 있다(예: Opus 5.5 CLI 단독 79.2%).
+프롬프트 캐시를 위해 성공한 호출마다 CLI 세션(`--session-id`)을 남깁니다. 다음 호출의 시스템 프롬프트·도구·`tool_choice`가 같고, 메시지가 직전 호출의 메시지와 그 응답 뒤에 덧붙기만 했으면 `--resume`으로 이어 가며 새로 추가된 메시지만 stdin으로 보냅니다. 시간 초과나 컨텍스트 한도 오류는 호출자에게 전달됩니다. 한 클라이언트는 대기 중인 세션을 최대 32개 보관하며, 워커 식별자를 확인하지 않고 시스템 프롬프트·도구·응답 형식과 메시지 이력의 동등성을 비교합니다.
+
+CLI가 `<CLAUDE_CONFIG_DIR 또는 ~/.claude>/projects/` 아래에 쓰는 세션 기록(프롬프트 원문 포함, 0600)은 세션을 버릴 때와 `close()`에서 삭제를 시도합니다. 프로세스가 강제 종료되거나 저장 경로가 이동·교체되어 안전하게 열 수 없으면 원문이 남을 수 있습니다. Claude Code 2.1.339·`sonnet` 3턴 수동 호출에서 2·3번째 턴의 캐시 읽기는 5,669/6,070, 6,066/6,394 토큰이었습니다. 전체 실험 실행의 캐시 적중률은 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)의 모델 조합별 실측 표에 있습니다(예: Opus 5.5 CLI 단독 79.2%).
 
 **선택 우선순위** (폴백·디렉터리 스캔 없음):
 
 1. 명시 인자: `HarnessConfig.from_env(provider_file=...)` 또는 CLI `--provider-file PATH`
 2. 환경 변수 `LLM_PROVIDER_FILE`
-3. 둘 다 없으면 오류로 종료한다. 암묵적 기본 provider는 없다.
+3. 둘 다 없으면 오류로 종료합니다. 암묵적 기본 프로바이더는 없습니다.
 
-**플래너/워커 모델 분리**: 역할 R(`planner`/`worker`)마다 선택한다. 우선순위(레이어 먼저, 레이어 안에서 역할 우선):
-CLI `--R-provider-file` > CLI `--provider-file` > 실험 JSON `R_provider_file` > JSON `provider_file` > 환경 `LLM_R_PROVIDER_FILE` > 환경 `LLM_PROVIDER_FILE`.
-한 역할만 지정하면 다른 역할은 아래 레이어로 내려간다.
+**플래너/워커 모델 분리**: 역할 R(`planner`/`worker`)마다 프로바이더를 따로 고릅니다. 우선순위는 레이어를 먼저 보고, 레이어 안에서는 역할을 먼저 봅니다: CLI `--R-provider-file` > CLI `--provider-file` > 실험 JSON `R_provider_file` > JSON `provider_file` > 환경 `LLM_R_PROVIDER_FILE` > 환경 `LLM_PROVIDER_FILE`. 한 역할만 지정하면 다른 역할은 아래 레이어로 내려갑니다.
 
-- `run-plan check/run`: `--provider-file`(공통), `--planner-provider-file`, `--worker-provider-file`. CLI `--provider-file`은 JSON의 역할별 필드를 덮어쓴다(`run`은 stderr 한 줄 알림).
-- `run-worker`: `--provider-file`만 받으며 없으면 `LLM_WORKER_PROVIDER_FILE` > `LLM_PROVIDER_FILE`.
-- `run-db capture-graph-review`: `--provider-file`이 없으면 플래너 역할(`LLM_PLANNER_PROVIDER_FILE` > `LLM_PROVIDER_FILE`).
-- UI 작업: `provider_id` 외에 선택적 `planner_provider_id`/`worker_provider_id`.
-- 워커 프로필별 모델: 실험 JSON의 선택 필드 `worker_profile_provider_files`(`{profile_id: provider-1 경로}`)로 프로필마다 다른 provider를 지정할 수 있다. CLI 워커 override가 있으면 전부 무효. 문서 요약/비교 프로필은 비공개 첨부 문서를 다루므로 provider 변경 시 문서 내용이 전송된다. 자세한 규칙은 [experiments/README.md](experiments/README.md#프로필별-워커-모델-worker_profile_provider_files).
-- API 키는 각 provider JSON의 `api_key_env`에서만 읽으므로 플래너와 워커가 서로 다른 키 환경 변수를 쓸 수 있다.
-- `Harness`에 모델을 주입하면 `config.planner_model`은 무시된다. 플래너 엔드포인트가 `https://api.openai.com/v1`이면 플래너 클라이언트에 JSON `response_format` 힌트를 보낸다(플래너 설정 기준).
-- `timeouts.request_s`는 두 역할 공통 상한이고 역할별 차이는 provider `timeout_s`로 둔다.
-- `profiles/workers/*.json`에는 모델 설정이 없다(능력 계약). 런타임 `WorkerProfile.model`은 워커 모델이다.
+- `run-plan check/run`: `--provider-file`(공통), `--planner-provider-file`, `--worker-provider-file`을 받습니다. CLI `--provider-file`은 JSON의 역할별 필드를 덮어씁니다(`run`은 stderr에 한 줄 알림을 냅니다).
+- `run-worker`: `--provider-file`만 받으며, 없으면 `LLM_WORKER_PROVIDER_FILE` > `LLM_PROVIDER_FILE` 순서로 씁니다.
+- `run-db capture-graph-review`: `--provider-file`이 없으면 플래너 역할(`LLM_PLANNER_PROVIDER_FILE` > `LLM_PROVIDER_FILE`)을 씁니다.
+- UI 작업: `provider_id` 외에 선택적 `planner_provider_id`/`worker_provider_id`를 씁니다.
+- 워커 프로필별 모델: 실험 JSON의 선택 필드 `worker_profile_provider_files`(`{profile_id: provider-1 경로}`)로 프로필마다 다른 프로바이더를 지정할 수 있습니다. CLI 워커 쪽 덮어쓰기(override)가 있으면 전부 무효가 됩니다. 문서 요약/비교 프로필은 비공개 첨부 문서를 다루므로 프로바이더를 바꾸면 문서 내용이 전송됩니다. 자세한 규칙은 [experiments/README.md](experiments/README.md#프로필별-워커-모델-worker_profile_provider_files)에 있습니다.
+- API 키는 각 프로바이더 JSON의 `api_key_env`에서만 읽으므로 플래너와 워커가 서로 다른 키 환경 변수를 쓸 수 있습니다.
+- `Harness`에 모델을 주입하면 `config.planner_model`은 무시됩니다. 플래너 엔드포인트가 `https://api.openai.com/v1`이면 플래너 클라이언트에 JSON `response_format` 힌트를 보냅니다(플래너 설정 기준).
+- `timeouts.request_s`는 두 역할 공통 상한이고, 역할별 차이는 프로바이더 `timeout_s`로 둡니다.
+- `profiles/workers/*.json`에는 모델 설정이 없습니다(능력 계약). 런타임 `WorkerProfile.model`은 워커 모델입니다.
 
-**상대 경로**는 `.env` 위치가 아니라 프로세스의 현재 작업 디렉터리(CWD) 기준으로 해석한다.
+**상대 경로**는 `.env` 위치가 아니라 프로세스의 현재 작업 디렉터리(CWD) 기준으로 해석합니다.
 
-**비밀값 해석**: API 키는 `env[api_key_env]`에서만 읽으며 비었거나 없으면 실행하지
-않는다. `ModelConfig` 표현에서도 키는 제외된다. 기본 `from_env()`는 `.env`를
-python-dotenv `find_dotenv`로 찾는데(`base_harness/config.py` 디렉터리에서 위로 탐색하며
-CWD 기준이 아님), `dotenv_path=`로 파일을 직접 지정할 수 있다. 이미 설정된 프로세스
-환경이 `.env`보다 우선한다. `from_env(env_mapping)`처럼 명시 매핑을 넘기면 그
-매핑만 읽고 `.env`와 `os.environ`은 읽지 않는다(격리).
+**비밀값 해석**: API 키는 `env[api_key_env]`에서만 읽으며, 값이 비었거나 없으면 실행하지 않습니다. `ModelConfig` 표현에서도 키는 제외됩니다. 기본 `from_env()`는 python-dotenv `find_dotenv`로 `.env`를 찾습니다(`base_harness/config.py` 디렉터리에서 위로 탐색하며 CWD 기준이 아님). `dotenv_path=`로 파일을 직접 지정할 수도 있습니다. 이미 설정된 프로세스 환경이 `.env`보다 우선합니다. `from_env(env_mapping)`처럼 명시 매핑을 넘기면 그 매핑만 읽고 `.env`와 `os.environ`은 읽지 않습니다(격리).
 
-UI 작업 서버에서는 `시스템 → LLM → 해당 제공자 → API 키 입력`으로 키를 적용할 수도 있다.
-이 키는 제공자 ID별로 작업 서버 메모리에만 보관하며 서버 재시작 시 사라진다. 해당
-제공자의 UI 점검 실행과 모델 목록 조회에는 화면에서 적용한 키가 환경변수 키보다
-우선한다. 제공자 주소나 키 환경변수 이름을 바꾸거나 제공자를 삭제하면 메모리 키도
-해제한다. `providers/*.json`, 실행 기록, 제공자 조회 응답에는 키 값이 기록되지 않는다.
-CLI 실행은 기존대로 환경변수 또는 `.env`의 키를 사용한다.
+UI 작업 서버에서는 `시스템 → LLM → 해당 제공자 → API 키 입력`으로 키를 적용할 수도 있습니다. 이 키는 제공자 ID별로 작업 서버 메모리에만 보관하며 서버를 다시 시작하면 사라집니다. 해당 제공자의 UI 점검 실행과 모델 목록 조회에서는 화면에서 적용한 키가 환경변수 키보다 우선합니다. 제공자 주소나 키 환경변수 이름을 바꾸거나 제공자를 삭제하면 메모리 키도 해제합니다. `providers/*.json`, 실행 기록, 제공자 조회 응답에는 키 값이 기록되지 않습니다. CLI 실행은 기존대로 환경변수 또는 `.env`의 키를 사용합니다.
 
 ```dotenv
 LLM_PROVIDER_FILE=providers/basalt.json
@@ -263,52 +204,36 @@ uv run run-worker --provider-preflight
 uv run run-worker --provider-preflight --provider-file providers/basalt.json
 ```
 
-`--provider-preflight`는 네트워크 없는 설정 점검이다. 출력의 `provider.source`는 항상
-`"provider_json"`이고 `provider.provider_file`, `provider.selected_by`(`"argument"`, `"LLM_WORKER_PROVIDER_FILE"`,
-`"LLM_PROVIDER_FILE"` 중 하나)를 포함하며 키는 출력하지 않는다. 설정 오류는 stderr의
-`error: ...`와 종료 코드 2다. 또한 Tool Calling 요청/응답 wire, JSON object 도구
-인자와 하네스 JSON 보고서, Responses reasoning summary/content의
-`ModelResponse.reasoning` 정규화, `reasoning` 요청 필드의 포함/생략 여부를
-표시한다. 로컬 계약 점검이며 provider 구현의 실제 호환성을 인증하지 않으므로
-`provider_verified`는 `false`이고, 하네스는 native `response_format`을 요청하지 않는다.
+`--provider-preflight`는 네트워크 없는 설정 점검입니다. 출력의 `provider.source`는 항상 `"provider_json"`이고, `provider.provider_file`, `provider.selected_by`(`"argument"`, `"LLM_WORKER_PROVIDER_FILE"`, `"LLM_PROVIDER_FILE"` 중 하나)를 포함하며 키는 출력하지 않습니다. 설정 오류는 stderr의 `error: ...`와 종료 코드 2로 알립니다. 또한 Tool Calling 요청/응답 wire, JSON object 도구 인자와 하네스 JSON 보고서, Responses reasoning summary/content의 `ModelResponse.reasoning` 정규화, `reasoning` 요청 필드의 포함/생략 여부를 표시합니다. 이 점검은 로컬 계약 점검이며 프로바이더 구현의 실제 호환성을 인증하지 않으므로 `provider_verified`는 `false`이고, 하네스는 native `response_format`을 요청하지 않습니다.
 
-**`providers/` 디렉터리**는 프로젝트의 실제 provider 설정 유지 위치다.
-`--provider-file providers/<name>.json` (CWD 기준 상대 경로) 또는 절대 경로로
-명시 선택한다. 예:
-`--provider-file /Users/ctype/workspace/LLMStudy/base-harness/providers/basalt.json`.
-디렉터리 스캔이나 자동 선택은 없으며, 파일은 `--provider-file`/`provider_file`/
-`LLM_PROVIDER_FILE`(및 역할별 `LLM_PLANNER_PROVIDER_FILE`/`LLM_WORKER_PROVIDER_FILE`)로 지정했을 때만 쓰인다.
+**`providers/` 디렉터리**는 프로젝트의 실제 프로바이더 설정을 두는 곳입니다. `--provider-file providers/<name>.json`(CWD 기준 상대 경로) 또는 절대 경로로 명시 선택합니다. 예: `--provider-file /Users/ctype/workspace/LLMStudy/base-harness/providers/basalt.json`. 디렉터리 스캔이나 자동 선택은 없으며, 파일은 `--provider-file`/`provider_file`/`LLM_PROVIDER_FILE`(및 역할별 `LLM_PLANNER_PROVIDER_FILE`/`LLM_WORKER_PROVIDER_FILE`)로 지정했을 때만 씁니다.
 
-**프로젝트 provider 파일** (`providers/`):
+**프로젝트 프로바이더 파일** (`providers/`):
 
 - `basalt*.json`: Basalt 외부 엔드포인트 `https://basalt.ctype.cloud/v1`
   (Cloudflare Tunnel 내부에서만 `http://127.0.0.1:8080`으로 전달). 키: `BASALT_API_KEY`.
 - `anthropic-claude-*.json`: Anthropic Messages API(`api_format: "anthropic"`), `prompt_cache_ttl` 5m/1h 변형 포함.
 - `claude-cli-*.json`: 공식 Claude Code CLI(`api_format: "claude_cli"`).
-  `claude-cli-opus-5-5-api-fallback.json`은 Anthropic API 폴백 체인 예시다.
-- `openai-gpt-6*.json`: OpenAI Responses API. `-oauth` 파일은 `auth_mode: "openai_oauth"`를 쓴다.
-  `openai-gpt-6-luna.json`은 `reasoning: {"effort": "medium"}`을 설정한다.
+  `claude-cli-opus-5-5-api-fallback.json`은 Anthropic API 폴백 체인 예시입니다.
+- `openai-gpt-6*.json`: OpenAI Responses API. `-oauth` 파일은 `auth_mode: "openai_oauth"`를 씁니다.
+  `openai-gpt-6-luna.json`은 `reasoning: {"effort": "medium"}`을 설정합니다.
 - `spark-*.json`: Spark VLLM/추론 제공자 설정.
 
-**예시 스크립트·실험**: 모델을 쓰는 `examples/03_planner/planner_rounds.py`와
-`experiment run`은 `--provider-file PATH`를 받는다(플래그 > 설정 JSON `provider_file`(실험만) >
-`LLM_PROVIDER_FILE` > 오류; 실험은 위 역할별 우선순위). 프로그램에서 `HarnessConfig()`/`ModelConfig(...)`를 직접 생성하는 방식(테스트,
-ScriptedClient)도 그대로 지원한다.
+**예시 스크립트·실험**: 모델을 쓰는 `examples/03_planner/planner_rounds.py`와 `experiment run`은 `--provider-file PATH`를 받습니다(우선순위: 플래그 > 설정 JSON `provider_file`(실험만) > `LLM_PROVIDER_FILE` > 오류, 실험은 위 역할별 우선순위). 프로그램에서 `HarnessConfig()`/`ModelConfig(...)`를 직접 생성하는 방식(테스트, ScriptedClient)도 그대로 지원합니다.
 
 #### 기존 `LLM_*` `.env` 마이그레이션
 
-`LLM_BASE_URL`, `LLM_MODEL`, `LLM_TIMEOUT`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`,
-`LLM_REASONING_EFFORT`, `LLM_MAX_RETRIES` 중 하나라도 비어 있지 않으면 더 이상
-폴백하지 않고 해당 변수 이름을 나열하며 시작 오류(종료 코드 2)가 난다. 해결:
+`LLM_BASE_URL`, `LLM_MODEL`, `LLM_TIMEOUT`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_REASONING_EFFORT`, `LLM_MAX_RETRIES` 중 하나라도 비어 있지 않으면 더 이상 폴백하지 않습니다. 대신 해당 변수 이름을 나열하며 시작 오류(종료 코드 2)가 납니다. 해결 방법은 다음과 같습니다.
 
-1. 값들을 `providers/`의 `provider-1` JSON으로 옮긴다.
-2. `.env`에 `LLM_PROVIDER_FILE=<JSON 경로>`를 설정하거나 `--provider-file`을 쓴다.
-3. `.env`/환경에서 위 `LLM_*` 줄을 삭제한다(빈 값은 무시된다).
-4. 키는 JSON의 `api_key_env`가 가리키는 변수에 둔다. 기존 `LLM_API_KEY`는 비밀값이므로
-   JSON에 `"api_key_env": "LLM_API_KEY"`를 지정하면 그대로 둘 수 있다.
-5. `uv run run-worker --provider-preflight`로 확인한다.
+1. 값들을 `providers/`의 `provider-1` JSON으로 옮깁니다.
+2. `.env`에 `LLM_PROVIDER_FILE=<JSON 경로>`를 설정하거나 `--provider-file`을 씁니다.
+3. `.env`/환경에서 위 `LLM_*` 줄을 삭제합니다(빈 값은 무시됩니다).
+4. 키는 JSON의 `api_key_env`가 가리키는 변수에 둡니다. 기존 `LLM_API_KEY`는 비밀값이므로 JSON에 `"api_key_env": "LLM_API_KEY"`를 지정하면 그대로 둘 수 있습니다.
+5. `uv run run-worker --provider-preflight`로 확인합니다.
 
 ## 구조
+
+아래는 `src/base_harness/`의 모듈 구성을 요약한 것입니다.
 
 ```text
 src/base_harness/
@@ -337,20 +262,16 @@ tests/            모듈별 test_<module>.py
 
 ## 의존 규칙
 
-1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools`, `traffic_schema`, `publication_fields`, `revision_json` 등 공유 모듈은 다른 구현 모듈에 의존하지 않는다 (`tests/test_architecture.py`).
-2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`, `planner`, `engine`는 공유 모듈만 import한다. **서로를 import하지 않는다.**
-   예외는 하나다: `tools/executor.py`는 같은 패키지의 registry를 쓴다.
-3. 구현끼리 연결하는 곳은 `app.py` 하나다. 구현을 바꾸려면 `app.py`만 고친다.
-4. 환경 변수는 `config.py`만 읽는다. 다른 모듈은 설정 객체를 생성자로 받는다.
+1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools`, `traffic_schema`, `publication_fields`, `revision_json` 등 공유 모듈은 다른 구현 모듈에 의존하지 않습니다(`tests/test_architecture.py`).
+2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`, `planner`, `engine`는 공유 모듈만 import합니다. **서로를 import하지 않습니다.** 예외는 하나입니다. `tools/executor.py`는 같은 패키지의 registry를 씁니다.
+3. 구현끼리 연결하는 곳은 `app.py` 하나입니다. 구현을 바꾸려면 `app.py`만 고칩니다.
+4. 환경 변수는 `config.py`만 읽습니다. 다른 모듈은 설정 객체를 생성자로 받습니다.
 
-이 규칙 덕분에 각 모듈은 가짜 객체로 단독 테스트되고, 한 모듈의 변경이 다른 모듈로 번지지 않는다.
-규칙 1, 2, 4는 `tests/test_architecture.py`가 검사한다. 위반하면 테스트가 실패한다.
+이 규칙 덕분에 각 모듈은 가짜 객체로 단독 테스트되고, 한 모듈의 변경이 다른 모듈로 번지지 않습니다. 규칙 1, 2, 4는 `tests/test_architecture.py`가 검사하며, 위반하면 테스트가 실패합니다.
 
 ### Private supplied-text tools
 
-To add a **tool**, put a UTF-8 JSON manifest (at most 16 KiB) in the packaged
-`text_tools/` directory, then select its ID in the worker profile's ordered
-`private_tools` list. For example, to add a context-free diff:
+**도구를 추가하려면** UTF-8 JSON 매니페스트(최대 16 KiB)를 패키지 안 `text_tools/` 디렉터리에 두고, 워커 프로필의 순서 있는 `private_tools` 목록에서 그 ID를 고릅니다. 예를 들어 문맥 없는 diff를 추가하려면 다음과 같이 합니다.
 
 ```json
 {
@@ -364,37 +285,13 @@ To add a **tool**, put a UTF-8 JSON manifest (at most 16 KiB) in the packaged
 }
 ```
 
-Add `"text_compare_tight"` to `profiles/workers/document_comparison.json`'s
-`private_tools`. Both declarations are necessary. IDs match
-`^text_[a-z0-9_]{1,40}$`; the prefix is reserved even for injected public tools.
-Eligibility requires an explicit empty public allowlist and a selection card.
-Omitting `private_tools` retains the profile's previous behavior.
-The planner requests the profile and `tools: []`, assigning any tool-call
-budget explicitly. Only that worker gets the private schemas; zero budget
-exposes none. The existing guard and executor limits still apply.
+`profiles/workers/document_comparison.json`의 `private_tools`에 `"text_compare_tight"`를 넣습니다. 두 선언이 모두 필요합니다. ID는 `^text_[a-z0-9_]{1,40}$` 형식과 맞아야 하며, 이 접두사는 주입된 공개 도구에도 예약되어 있습니다. 자격을 얻으려면 명시적인 빈 공개 허용 목록과 선택 카드가 있어야 합니다. `private_tools`를 생략하면 프로필의 이전 동작을 유지합니다. 플래너는 프로필과 `tools: []`로 위임하고 도구 호출 예산을 명시적으로 배정합니다. 그 워커만 비공개 스키마를 받으며, 예산이 0이면 어느 스키마도 보이지 않습니다. 기존 가드와 실행기 한도는 그대로 적용됩니다.
 
-To add an **algorithm**, review and test a new pure Python primitive in
-`base_harness/text_tools.py`, including invalid configurations and input/output
-bounds. JSON cannot define code, commands, paths, remote resources, or chains.
-`line_diff` takes only the literal `before` and `after` strings; `context_lines`
-is an integer from 0 to 10. It accepts at most 8192 characters per string.
-By default the complete diff is passed as **input** to the next model request.
-The adapter has no authoritative remaining input budget or tokenizer; the provider
-enforces the context limit for the whole request. If it rejects the request,
-the worker reports the provider's model error. `max_output_tokens` limits the
-model's reply, not the diff. No character-to-token conversion is used.
+**알고리즘을 추가하려면** `base_harness/text_tools.py`에 새 순수 Python 기본 함수를 검토하고 테스트합니다. 잘못된 설정과 입력/출력 한도도 함께 테스트합니다. JSON으로는 코드, 명령, 경로, 원격 자원, 연쇄를 정의할 수 없습니다. `line_diff`는 리터럴 `before`와 `after` 문자열만 받으며, `context_lines`는 0에서 10까지의 정수입니다. 문자열당 최대 8192자를 받습니다. 기본적으로 전체 diff가 다음 모델 요청의 **입력**으로 전달됩니다. 어댑터는 남은 입력 예산이나 토크나이저를 정확히 알지 못하고, 프로바이더가 요청 전체의 컨텍스트 한도를 강제합니다. 프로바이더가 요청을 거부하면 워커는 프로바이더의 모델 오류를 보고합니다. `max_output_tokens`는 모델의 응답을 제한할 뿐 diff를 제한하지 않습니다. 문자-토큰 변환은 하지 않습니다.
 
-To limit diff size explicitly, set `HARNESS_MAX_TOOL_OUTPUT_CHARS` or pass
-`ToolLimits(max_output_chars=N)`. An exact fit is complete. An overflow carries
-an incomplete-output notice inside the limit, or returns an error without a diff
-if even the notice cannot fit. Public tools retain their default 20,000-character
-limit; explicitly setting 20,000 applies that limit to the private diff too.
+diff 크기를 명시적으로 제한하려면 `HARNESS_MAX_TOOL_OUTPUT_CHARS`를 설정하거나 `ToolLimits(max_output_chars=N)`을 넘깁니다. 정확히 맞으면 전체가 완전한 출력입니다. 넘치면 한도 안에 불완전한 출력 안내문을 담고, 안내문조차 들어가지 않으면 diff 없이 오류를 반환합니다. 공개 도구는 기본 20,000자 한도를 유지하며, 20,000을 명시적으로 설정하면 비공개 diff에 그 한도가 적용됩니다.
 
-Each run validates and freezes the profiles and manifests together. The
-SHA-256 capability digest appears in planner profile metadata and run-start
-events. Edits apply to subsequent runs. A plan generated before an edit must
-be regenerated; caller-built plans without a digest are checked against the
-current snapshot before the first task starts.
+각 실행은 프로필과 매니페스트를 함께 검증하고 고정합니다. SHA-256 능력 다이제스트는 플래너 프로필 메타데이터와 실행 시작 이벤트에 나타납니다. 수정은 그다음 실행부터 적용됩니다. 수정 전에 만든 계획은 다시 생성해야 하며, 다이제스트 없는 호출자 조립 계획은 첫 작업을 시작하기 전에 현재 스냅샷과 대조합니다.
 
 ## 한 번의 실행 흐름
 
@@ -413,8 +310,7 @@ loop (step <= max_steps):
 run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 ```
 
-도구 실행 실패는 예외가 아니라 `ToolResult.status`로 모델에 돌아간다. 예외로 루프가 끝나는
-경우는 모델 호출 실패뿐이며, 이때도 `RunResult(stop_reason=model_error)`가 만들어진다.
+도구 실행 실패는 예외가 아니라 `ToolResult.status`로 모델에 돌아갑니다. 루프가 예외로 끝나는 경우는 모델 호출 실패뿐이며, 이때도 `RunResult(stop_reason=model_error)`가 만들어집니다.
 
 ## 기본 도구
 
@@ -436,57 +332,27 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | `sqli_verify` | 저장된 9개 HTTP 증거 검증 및 Finding 기록 | 요청·인증 문맥, 반복·복원, 캐시·잘림·반례 검증 |
 | `sqli_review_captures` | 기존 정상 트랜잭션을 기준으로 입력 이름과 응답 변화를 검토 | 같은 워커의 저장 기록만 읽음. 네트워크 권한이나 승인 불필요 |
 
-요청을 보내는 도구는 응답 전체를 대화에 넣지 않는다. 원본은 저장소에 두고 요약만 주며,
-모델은 필요한 부분을 `http_extract`로 읽는다. 위 표는 초기 핵심 도구 요약이고, 이후 추가된
-BOLA·XSS·파일 다운로드·브라우저 E2E·패시브·호스트 오라클 도구는
-`src/base_harness/tools/builtin/`과 `profiles/workers/`, 이 문서의 관련 절을 참고한다.
+요청을 보내는 도구는 응답 전체를 대화에 넣지 않습니다. 원본은 저장소에 두고 요약만 주며, 모델은 필요한 부분을 `http_extract`로 읽습니다. 위 표는 초기 핵심 도구 요약입니다. 이후 추가된 BOLA(다른 사용자의 객체에 접근하는 권한 결함)·XSS·파일 다운로드·브라우저 E2E(실제 브라우저로 처음부터 끝까지 흐름을 실행하는 검증)·패시브·호스트 오라클 도구는 `src/base_harness/tools/builtin/`과 `profiles/workers/`, 이 문서의 관련 절을 참고합니다.
 
-API 검증 도구는 현재 워커가 수집한 HTTP 트랜잭션 ID를 입력받아 `PASS`·`FAIL`·`REVIEW`와 근거를 기록한다. 공개 여부, 업무 규칙, 속도 제한, 응답 필드, 폐기 상태는 운영자가 확인한 정책·명세를 `policy_reference`와 해당 인자로 제공해야 한다. 도구가 정책을 추론하거나 대량 요청을 직접 전송하지 않는다. `api_verify_lifecycle`의 사용 기록 부재와 OpenAPI의 `deprecated` 표시는 검토 대상으로만 분류하며, 배포 이력에서 `retired: true`인데 `active: true`인 경로는 불일치로 판정한다.
+API 검증 도구는 현재 워커가 수집한 HTTP 트랜잭션 ID를 입력받아 `PASS`·`FAIL`·`REVIEW`와 근거를 기록합니다. 운영자가 확인한 정책과 명세는 `policy_reference`와 해당 인자로 넘겨야 합니다(공개 여부, 업무 규칙, 속도 제한, 응답 필드, 폐기 상태). 도구가 정책을 추론하거나 대량 요청을 직접 보내지는 않습니다. `api_verify_lifecycle`에서 사용 기록 부재와 OpenAPI의 `deprecated` 표시는 검토 대상으로만 분류합니다. 반면 배포 이력에서 `retired: true`인데 `active: true`인 경로는 불일치로 판정합니다.
 
-`api_inventory`는 `{"origin":"https://example.test"}`만 받아 같은 플래너 실행에서
-이미 수집한 트랜잭션을 자동 집계한다. 결과의 `sources`는 실제 요청 관찰과
-HTML·JSON·OpenAPI·JavaScript 선언을 구분하고, `observed_statuses`에는 실제 응답
-상태만 기록한다. `next_fetches`에는 HTML이 참조했지만 아직 수집하지 않은 같은 출처
-JavaScript가 표시된다. 이를 확인하려면 별도의 `http_request` GET 승인과 호출이 필요하다.
-`completeness: not_guaranteed`는 서버에만 있는 경로, 방문하지 않은 인증 화면,
-제공되지 않은 API 명세를 이 도구만으로 알 수 없다는 뜻이다. 완전성에 가까운
-인벤토리는 서버 라우트 목록·API 게이트웨이·명세와 실제 트래픽을 대조해야 한다.
-모델과 감사 로그가 받는 공개 결과는 위 문서를 그대로 옮긴 것이 아니라 아래
-"Iter43 공개 출력과 발견 기록"의 버전 2 요약이다. 워커 집계는 위 문서를 그대로 읽는다.
+`api_inventory`는 `{"origin":"https://example.test"}`만 받아 같은 플래너 실행에서 이미 수집한 트랜잭션을 자동 집계합니다. 결과의 `sources`는 실제 요청 관찰과 HTML·JSON·OpenAPI·JavaScript 선언을 구분하고, `observed_statuses`에는 실제 응답 상태만 기록합니다. `next_fetches`에는 HTML이 참조했지만 아직 수집하지 않은 같은 출처 JavaScript가 표시됩니다. 이를 확인하려면 별도의 `http_request` GET 승인과 호출이 필요합니다.
 
-`http_request`와 `http_send`에 선택적 `session_id`를 지정하면 같은 플래너 실행의
-요청들이 메모리 쿠키 저장소를 공유한다. 로그인 요청과 후속 요청에 같은 ID를 쓰고,
-다른 계정은 다른 ID를 쓴다. ID를 생략하면 이 저장소의 쿠키를 사용하지 않는다. 등록된 인증 문맥을 쓰는 요청은
-`session_id`와 `auth_context_id` 중 하나만 지정한다. 쿠키의 도메인·경로·
-만료·Secure 규칙은 HTTP 클라이언트가 적용한다. 실행이 끝나면 쿠키를 폐기하며,
-트래픽 DB와 도구 출력에는 쿠키 원문을 남기지 않는다. 로그인용 `http_send`는 기존
-메서드·URL 승인 기록이 필요하다.
+`completeness: not_guaranteed`는 서버에만 있는 경로, 방문하지 않은 인증 화면, 제공되지 않은 API 명세를 이 도구만으로 알 수 없다는 뜻입니다. 완전성에 가까운 인벤토리는 서버 라우트 목록·API 게이트웨이·명세와 실제 트래픽을 대조해야 합니다. 모델과 감사 로그가 받는 공개 결과는 위 문서를 그대로 옮긴 것이 아니라 아래 "Iter43 공개 출력과 발견 기록"의 버전 2 요약입니다. 워커 집계는 위 문서를 그대로 읽습니다.
 
-운영자가 미리 제공하는 로그인 계정은 `.env`에 `HARNESS_CREDENTIAL_<ID>`(8자 이상 비밀번호),
-`HARNESS_CREDENTIAL_<ID>_USER`(필수 사용자 ID), 선택적 `HARNESS_CREDENTIAL_<ID>_ORIGIN`(`https://host[:port]`)으로
-설정한다. 설정이 유효하면 `browser_login`과 `bola_observe_normal_request`의 `credential_id` 열거형에
-소문자 참조 ID가 실행 시작 시 고정되며, 모델 입력·도구 인자·이벤트·실행 DB·보고서에는 비밀번호 대신 참조 ID만
-전달·기록된다(`user_id` 생략 시 묶인 사용자로 채우며 다른 값은 거부). 참조 경로에서는 `input[type=password]`
-요소에만 입력하고 승인된 로그인 POST 1건 외 요청에 값·인코딩 변형이 실리면 차단하며, 대상 응답이 값을 되비춰도
-원문 일치 가리개로 가린다. 실행 중 새로 만들거나 관찰한 값을 위해 평문 `password` 인자도 유지한다(둘 중 정확히 하나).
-12자 미만의 영문 소문자·숫자만 쓰거나 흔한 단어인 비밀번호는 도구 결과·HTML 속성의 같은 문자열까지 가려 로그인 진단을 망가뜨릴 수 있으며, `prepare_e2e_body` 의 `value_env` 로 읽은 값 중 8자 미만 값은 과다 가림을 막기 위해 원문 일치 가리개에 등록하지 않는다.
-남는 위험: 평문 `password` 경로는 여전히 모델로 가며, `http_send`로 직접 보내는 로그인은 범위 밖이고,
-`auto_in_scope` 승인 모드에서는 모델이 고른 범위 내 POST로 값이 한 번 전송될 수 있다(`_ORIGIN`과 `type=password`
-제약으로 줄였을 뿐 완전히 없애지 못함).
+`http_request`와 `http_send`에 선택적 `session_id`를 지정하면 같은 플래너 실행의 요청들이 메모리 쿠키 저장소를 공유합니다. 로그인 요청과 후속 요청에 같은 ID를 쓰고, 다른 계정은 다른 ID를 씁니다. ID를 생략하면 이 저장소의 쿠키를 사용하지 않습니다. 등록된 인증 문맥을 쓰는 요청은 `session_id`와 `auth_context_id` 중 하나만 지정합니다. 쿠키의 도메인·경로·만료·Secure 규칙은 HTTP 클라이언트가 적용합니다. 실행이 끝나면 쿠키를 폐기하며, 트래픽 DB와 도구 출력에는 쿠키 원문을 남기지 않습니다. 로그인용 `http_send`는 기존 메서드·URL 승인 기록이 필요합니다.
 
-Labbit 전용 암호화 도우미 `e2e_encrypt_login_password`는 자동 등록하지 않으며,
-`HARNESS_ENABLE_LABBIT_E2E_LOGIN=1`과 `HARNESS_CREDENTIAL_*`가 모두 설정된 경우에만 Worker 도구 목록에 등록한다.
-같은 Worker에서 `GET /security/e2e-keys`를 `http_request`로 수집한 뒤 해당 호출 ID, 참조 ID,
-`https://<허용 호스트>/auth/login/password`를 암호화 도구에 주고, 결과의 암호화된
-`password` 객체를 별도 승인된 `http_send` 로그인 요청에 넣는다. 이 도구는
-프런트엔드 `encryptLoginPassword`의 RSA-OAEP-SHA256/AES-256-GCM 봉투만 생성하며
-로그인 요청이나 인증 문맥 등록은 수행하지 않는다. 암호화된 봉투는 Worker 로그에
-남을 수 있으므로 실행 산출물도 비밀 자료처럼 관리한다.
+운영자가 미리 제공하는 로그인 계정은 `.env`에 `HARNESS_CREDENTIAL_<ID>`(8자 이상 비밀번호), `HARNESS_CREDENTIAL_<ID>_USER`(필수 사용자 ID), 선택적 `HARNESS_CREDENTIAL_<ID>_ORIGIN`(`https://host[:port]`)으로 설정합니다. 설정이 유효하면 `browser_login`과 `bola_observe_normal_request`의 `credential_id` 열거형에 소문자 참조 ID가 실행 시작 시 고정됩니다. 모델 입력·도구 인자·이벤트·실행 DB·보고서에는 비밀번호 대신 참조 ID만 전달·기록됩니다(`user_id`를 생략하면 묶인 사용자로 채우고, 다른 값은 거부합니다).
+
+참조 경로는 `input[type=password]` 요소에만 입력하고, 승인된 로그인 POST 1건 외의 요청에 값이나 인코딩 변형이 실리면 차단합니다. 대상 응답이 값을 되비춰도 원문 일치 가리개로 가립니다. 실행 중 새로 만들거나 관찰한 값을 위해 평문 `password` 인자도 유지합니다(둘 중 정확히 하나). 12자 미만의 영문 소문자·숫자만 쓰거나 흔한 단어인 비밀번호는 도구 결과·HTML 속성의 같은 문자열까지 가려 로그인 진단을 망가뜨릴 수 있습니다. `prepare_e2e_body`의 `value_env`로 읽은 값 중 8자 미만 값은 과다 가림을 막기 위해 원문 일치 가리개에 등록하지 않습니다.
+
+남는 위험: 평문 `password` 경로는 여전히 모델로 갑니다. `http_send`로 직접 보내는 로그인은 범위 밖이고, `auto_in_scope` 승인 모드에서는 모델이 고른 범위 내 POST로 값이 한 번 전송될 수 있습니다(`_ORIGIN`과 `type=password` 제약으로 줄였을 뿐 완전히 없애지 못했습니다).
+
+Labbit 전용 암호화 도우미 `e2e_encrypt_login_password`는 자동 등록하지 않습니다. `HARNESS_ENABLE_LABBIT_E2E_LOGIN=1`과 `HARNESS_CREDENTIAL_*`가 모두 설정된 경우에만 워커 도구 목록에 등록합니다. 같은 워커에서 `GET /security/e2e-keys`를 `http_request`로 수집한 뒤, 해당 호출 ID, 참조 ID, `https://<허용 호스트>/auth/login/password`를 암호화 도구에 주고, 결과의 암호화된 `password` 객체를 별도 승인된 `http_send` 로그인 요청에 넣습니다. 이 도구는 프런트엔드 `encryptLoginPassword`의 RSA-OAEP-SHA256/AES-256-GCM 봉투만 만들며, 로그인 요청이나 인증 문맥 등록은 하지 않습니다. 암호화된 봉투는 워커 로그에 남을 수 있으므로 실행 산출물도 비밀 자료처럼 관리합니다.
 
 ## 실행 통제
 
-한도와 범위는 모두 프로그램이 강제한다. 모델의 판단에 맡기는 통제는 없다.
-실행 시간·호출 예산·무진전·동시성·종료 코드·취소의 정본은 [docs/runtime/execution-limits.md](docs/runtime/execution-limits.md)다.
+한도와 범위는 모두 프로그램이 강제합니다. 모델의 판단에 맡기는 통제는 없습니다. 실행 시간·호출 예산·무진전·동시성·종료 코드·취소의 정본은 [docs/runtime/execution-limits.md](docs/runtime/execution-limits.md)입니다.
 
 | 통제 | 위치 | 설정 |
 |---|---|---|
@@ -500,61 +366,37 @@ Labbit 전용 암호화 도우미 `e2e_encrypt_login_password`는 자동 등록�
 
 ### 상태 변경 요청의 승인
 
-`run-plan run`의 자동 탐색에서는 승인 파일 없이 시작할 수 있다. 플래너가 HTTP
-도구(`http_request`/`http_send`), 메서드, URL 패턴, 최대 호출 횟수를 제안하면
-대화형 터미널에 요청이 표시된다. 사람이 `y`를 입력한 요청만 같은 실행의 후속 워커에
-적용된다. `allowed_hosts` 밖 호스트는 승인을 묻기 전에 거부하며, 승인하지 않은
-HTTP 요청은 실행 직전에 차단된다. 대화형 터미널이 없거나 `y` 이외의 입력이면
-요청은 거부된다. 경로에 `*`를 써서 같은 호스트 안의 탐색 범위를 승인할 수 있다.
-`--auto-approve-in-scope`를 지정하면 이 검증을 통과한 요청은 터미널 입력 없이
-자동 승인한다. `allowed_hosts` 밖 호스트와 유효하지 않은 요청은 그대로 거부한다.
-`auto_criteria: true`이고 `criteria`가 없는 설정은 고정된 보고 기준을 자동 채택하며,
-채택된 기준과 출처를 실행의 유효 설정 및 공개 보고서에 기록한다.
+`run-plan run`의 자동 탐색에서는 승인 파일 없이 시작할 수 있습니다. 플래너가 HTTP 도구(`http_request`/`http_send`), 메서드, URL 패턴, 최대 호출 횟수를 제안하면 대화형 터미널에 요청이 표시됩니다. 사람이 `y`를 입력한 요청만 같은 실행의 후속 워커에 적용됩니다. `allowed_hosts` 밖 호스트는 승인을 묻기 전에 거부하며, 승인하지 않은 HTTP 요청은 실행 직전에 차단됩니다. 대화형 터미널이 없거나 `y` 이외의 입력이면 요청을 거부합니다. 경로에 `*`를 써서 같은 호스트 안의 탐색 범위를 승인할 수 있습니다.
 
-아래 파일 방식은 별도로 하네스를 구성해 실행하는 경우에도 사용할 수 있다.
+`--auto-approve-in-scope`를 지정하면 이 검증을 통과한 요청은 터미널 입력 없이 자동 승인합니다. `allowed_hosts` 밖 호스트와 유효하지 않은 요청은 그대로 거부합니다. `auto_criteria: true`이고 `criteria`가 없는 설정은 고정된 보고 기준을 자동 채택하며, 채택된 기준과 출처를 실행의 유효 설정 및 공개 보고서에 기록합니다.
 
-`mutating` 도구는 기본 차단이다. 승인 기록 파일(JSON 배열, 형식은
-`approvals/approvals.example.json`)에 도구·메서드·URL이 일치하는 기록이 있을 때만
-실행한다. URL의 호스트와 경로에는 `*` 와일드카드를 쓸 수 있다. 예를 들어
-`http://localhost/api/*`는 `/api/` 아래 경로를, `https://*.example.com/jobs/*`는
-하위 도메인의 해당 경로를 허용한다. `*`는 빈 문자열과 `/`도 포함해 일치한다.
-스킴과 포트는 정확히 일치하며, 쿼리와 프래그먼트는 승인 비교에서 제외한다.
-승인 패턴도 `allowed_hosts`와 `allowed_url_paths` 범위를 넓히지 못한다. 기록마다
-호출 횟수 예산(`max_calls`)과 만료 시각(`expires_at`)이 있다. 허용된 호출은
-`approval_used` 이벤트로 남는다.
-타임아웃으로 처리 여부를 모르는 요청도 예산을 소비하며 자동 재시도하지 않는다.
+아래 파일 방식은 별도로 하네스를 구성해 실행하는 경우에도 사용할 수 있습니다.
+
+`mutating` 도구는 기본 차단입니다. 승인 기록 파일(JSON 배열, 형식은 `approvals/approvals.example.json`)에 도구·메서드·URL이 일치하는 기록이 있을 때만 실행합니다. URL의 호스트와 경로에는 `*` 와일드카드를 쓸 수 있습니다. 예를 들어 `http://localhost/api/*`는 `/api/` 아래 경로를, `https://*.example.com/jobs/*`는 하위 도메인의 해당 경로를 허용합니다. `*`는 빈 문자열과 `/`도 포함해 일치합니다. 스킴과 포트는 정확히 일치하며, 쿼리와 프래그먼트는 승인 비교에서 제외합니다.
+
+승인 패턴도 `allowed_hosts`와 `allowed_url_paths` 범위를 넓히지 못합니다. 기록마다 호출 횟수 예산(`max_calls`)과 만료 시각(`expires_at`)이 있습니다. 허용된 호출은 `approval_used` 이벤트로 남습니다. 타임아웃으로 처리 여부를 모르는 요청도 예산을 소비하며 자동 재시도하지 않습니다.
 
 ### 프롬프트 인젝션 방어
 
-대상이 응답에 심은 지시문을 모델이 따르지 않게 하되, 따르더라도 피해가 없게 한다.
+대상이 응답에 심은 지시문을 모델이 따르지 않게 하되, 따르더라도 피해가 없게 합니다. 방어는 세 단계입니다.
 
-1. **구분**: 대상에서 온 도구 출력은 실행마다 새로 만드는 경계 표식
-   (`<<<UNTRUSTED_TOOL_OUTPUT …>>>`)으로 감싼다. 시스템 프롬프트가 이 안의 내용은 분석할
-   데이터이지 지시가 아니라고 규정한다. 하네스가 쓴 줄(`[call_id=…]`, `[warning: …]`)은
-   표식 밖에 둔다.
-2. **탐지**: `safety/injection.py`가 지시 무시, 역할 사칭, 도구 호출 지시, 판정 지시, 비밀
-   요청 패턴을 찾아 `guard` 이벤트로 기록하고 모델에 경고 줄을 붙인다. 패턴을 피한
-   인젝션은 걸리지 않으므로 보조 수단이다.
-3. **강제**: 모델이 지시를 따르더라도 범위 밖 요청은 Policy Guard가, 상태 변경은 승인
-   기록이, 근거 없는 판정은 `report_finding`의 증거·인용 검증이 막는다. 실제 방어선은
-   이 단계다.
+1. **구분**: 대상에서 온 도구 출력은 실행마다 새로 만드는 경계 표식(`<<<UNTRUSTED_TOOL_OUTPUT …>>>`)으로 감쌉니다. 시스템 프롬프트는 이 안의 내용이 분석할 데이터이지 지시가 아니라고 규정합니다. 하네스가 쓴 줄(`[call_id=…]`, `[warning: …]`)은 표식 밖에 둡니다.
+2. **탐지**: `safety/injection.py`가 지시 무시, 역할 사칭, 도구 호출 지시, 판정 지시, 비밀 요청 패턴을 찾아 `guard` 이벤트로 기록하고 모델에 경고 줄을 붙입니다. 패턴을 피한 인젝션은 걸리지 않으므로 이 단계는 보조 수단입니다.
+3. **강제**: 모델이 지시를 따르더라도 범위 밖 요청은 정책 가드가, 상태 변경은 승인 기록이, 근거 없는 판정은 `report_finding`의 증거·인용 검증이 막습니다. 실제 방어선은 이 단계입니다.
 
 ## 판정과 증거
 
-- 판정은 `report_finding` 또는 `sqli_verify` 도구 호출로 기록된다. 자유 텍스트 응답은 판정으로 취급하지 않는다.
-- `Finding.evidence`의 `call_id`는 이번 실행에서 성공한 도구 호출 id여야 한다. 근거 없는
-  FAIL·PASS는 도구가 거부한다(추정 판정 방지).
-- 증거에 `quote`를 넣으면 그 호출이 남긴 트랜잭션의 `field`(JSON Pointer, 기본
-  `/response/body/text`) 값과 대조한다. 원문에 없는 인용은 거부한다.
-- 도구 결과는 `[call_id=<id> status=<상태>]` 줄로 시작한다. 채팅 템플릿이 tool_call id를
-  보여주지 않는 모델도 이 줄에서 증거 id를 읽어 인용한다.
-- `report_finding` 호출 자체는 증거로 인용할 수 없다.
-- `call_id`는 이벤트 로그(`<run_id>.events.jsonl`)의 `tool_call` / `tool_result`와 HTTP 원본
-  (`<run_id>.transactions.jsonl`)의 `transaction_id`와 같은 값이다. 판정에서 HTTP 원본까지
-  하나의 id로 추적한다.
-- 내보낸 HTTP 원본은 Authorization, Cookie, Set-Cookie 값 등 자격 증명을 가린다.
+- 판정은 `report_finding` 또는 `sqli_verify` 도구 호출로 기록됩니다. 자유 텍스트 응답은 판정으로 취급하지 않습니다.
+- `Finding.evidence`의 `call_id`는 이번 실행에서 성공한 도구 호출 id여야 합니다. 도구는 근거 없는 FAIL·PASS를 거부합니다(추정 판정 방지).
+- 증거에 `quote`를 넣으면 그 호출이 남긴 트랜잭션의 `field`(JSON Pointer, 기본 `/response/body/text`) 값과 대조합니다. 원문에 없는 인용은 거부합니다.
+- 도구 결과는 `[call_id=<id> status=<상태>]` 줄로 시작합니다. 채팅 템플릿이 tool_call id를 보여주지 않는 모델도 이 줄에서 증거 id를 읽어 인용합니다.
+- `report_finding` 호출 자체는 증거로 인용할 수 없습니다.
+- `call_id`는 이벤트 로그(`<run_id>.events.jsonl`)의 `tool_call` / `tool_result`와 HTTP 원본(`<run_id>.transactions.jsonl`)의 `transaction_id`와 같은 값입니다. 판정에서 HTTP 원본까지 하나의 id로 추적합니다.
+- 내보낸 HTTP 원본은 Authorization, Cookie, Set-Cookie 값 등 자격 증명을 가립니다.
 
 ### day2 자료와의 대응
+
+아래 표는 day2 자료의 항목이 이 저장소 어디에 대응하는지 보여 줍니다.
 
 | day2 자료 | 여기서 쓰인 곳 |
 |---|---|
@@ -565,31 +407,18 @@ HTTP 요청은 실행 직전에 차단된다. 대화형 터미널이 없거나 `
 | 응답 비교 관찰값 (보고서 7.2) | `http_compare` |
 | SQLi 픽스처 (`fixture_app.py`) | `tests/support/sqli_fixture.py` (원본 복사, 테스트 전용) |
 
-3번(점검 기능 연결)에는 day2의 오류 재현·입력 검증 기준을 좁힌 SQLite JSON API
-프로필을 구현했다. 전체 day2 판정 기법을 자동화한 것은 아니다.
+3번(점검 기능 연결)에는 day2의 오류 재현·입력 검증 기준을 좁힌 SQLite JSON API 프로필을 구현했습니다. 전체 day2 판정 기법을 자동화한 것은 아닙니다.
 
 ### 3단계 SQLi 실행
 
-소스 검토 중 이미 수집된 정상 응답이 있다면
-`sqli_review_captures(baseline_transaction_id)`로 해당 워커가 같은 메서드, 오리진, 경로에
-보낸 트랜잭션을 수집 순서대로 확인할 수 있다. 기준 요청의 쿼리, 폼, 최상위 JSON 객체,
-헤더, 쿠키에서 민감 항목을 제외한 이름만 표시한다. 각 시도의 요청 일치 여부, 헤더 및 인증
-문맥의 일치 여부, 응답 상태와 본문 일치 여부, 변경된 입력 이름과 개수를 요약하고 실패하거나 불완전한 시도도
-트랜잭션 ID와 함께 표시한다. 이 요약과 소스 또는 DB 호출 근거를 함께 검토한다.
-도구는 HTTP 요청을 보내거나 판정을 기록하지 않는다. 애플리케이션 DB 연결 기능은 없으며,
-하네스의 SQLite 저장소는 HTTP 기록용이다.
-라이브 점검은 별도 작업 지시와 대상 정책 허용이 있을 때만 수행한다. 기존 검증기는
-GET 쿼리의 SQLite JSON 오류 프로필과 GET 쿼리·POST 폼·JSON 본문의 Boolean 응답 차이만
-판정한다. 실패한 HTTP 시도도 검증기에 전달하며 REVIEW로 처리한다. 응답 차이만으로
-DB에서 조건식이 실행됐다고 단정할 수 없으므로 소스 또는 DB 실행 추적과 대조한다.
-시간 기반 및 대역외 프로브는 기본 계획에 포함되지 않는다. 별도 노출 평가는 승인된 기존
-증거를 사용한다. 테이블 맥락에는 승인된 메타데이터의 칼럼 수를 기록한다. 필요한 경우
-운영자가 비민감 자료로 승인한 기존 표본 중 대표 테이블 하나에서 최대 10행을 검토한다.
-전체 행 수는 필수 항목이 아니며 하네스는 대상 DB를 직접 조회하지 않는다. 앱 응답에서
-관찰된 영향은 테이블 맥락 및 SQL 구성 결함과 구분한다.
+이 절은 SQLi(SQL 삽입, 입력값이 SQL 질의 일부로 해석되어 원래 의도하지 않은 DB 조회·변경이 가능한 결함)를 오류 기반으로 점검하는 흐름을 설명합니다.
+
+소스 검토 중 이미 수집된 정상 응답이 있다면 `sqli_review_captures(baseline_transaction_id)`로 해당 워커가 같은 메서드, 오리진, 경로에 보낸 트랜잭션을 수집 순서대로 확인할 수 있습니다. 기준 요청의 쿼리, 폼, 최상위 JSON 객체, 헤더, 쿠키에서 민감 항목을 제외한 이름만 표시합니다. 각 시도의 요청 일치 여부, 헤더 및 인증 문맥의 일치 여부, 응답 상태와 본문 일치 여부, 변경된 입력 이름과 개수를 요약하고, 실패하거나 불완전한 시도도 트랜잭션 ID와 함께 표시합니다. 이 요약과 소스 또는 DB 호출 근거를 함께 검토합니다. 도구는 HTTP 요청을 보내거나 판정을 기록하지 않습니다. 애플리케이션 DB 연결 기능은 없으며, 하네스의 SQLite 저장소는 HTTP 기록용입니다.
+
+라이브 점검은 별도 작업 지시와 대상 정책 허용이 있을 때만 수행합니다. 기존 검증기는 GET 쿼리의 SQLite JSON 오류 프로필과 GET 쿼리·POST 폼·JSON 본문의 불리언(참·거짓) 응답 차이만 판정합니다. 실패한 HTTP 시도도 검증기에 전달해 REVIEW로 처리합니다. 응답 차이만으로 DB에서 조건식이 실행됐다고 단정할 수 없으므로 소스 또는 DB 실행 추적과 대조합니다. 시간 기반 및 대역외 프로브는 기본 계획에 포함되지 않습니다. 별도 노출 평가는 승인된 기존 증거를 사용합니다. 테이블 맥락에는 승인된 메타데이터의 칼럼 수를 기록합니다. 필요한 경우 운영자가 비민감 자료로 승인한 기존 표본 중 대표 테이블 하나에서 최대 10행을 검토합니다. 전체 행 수는 필수 항목이 아니며 하네스는 대상 DB를 직접 조회하지 않습니다. 앱 응답에서 관찰된 영향은 테이블 맥락 및 SQL 구성 결함과 구분합니다.
 
 > 오프라인 흐름은 `uv run pytest tests/test_sqli_example.py`(실제 로컬 HTTP + ScriptedClient)로
-> 재현한다. 과거 단독 SQLi 점검 스크립트는 예제 정리에서 제거되었다(historical).
+> 재현합니다. 과거 단독 SQLi 점검 스크립트는 예제 정리에서 제거했습니다(historical).
 
 ```sh
 # 기존 CLI로 승인된 로컬 대상을 점검할 때 반복 수집 한도를 설정한다.
@@ -597,39 +426,21 @@ HARNESS_REPEAT_CALL_LIMIT=7 HARNESS_MAX_STEPS=16 \
 uv run run-worker "http://127.0.0.1:18081/f?id=alpha 에 sqli_plan과 sqli_verify로 id 점검"
 ```
 
-테스트는 임시 SQLite DB와 loopback HTTP 서버를 시작하고 끝나면 정리한다.
-각 요청은 기존 `http_request`와 Policy Guard를
-거치므로 요청별 호출 예산·타임아웃·응답 크기 제한과 HTTP 원본 로그가 유지된다.
-기본 반복 제한 3은 반복 실험을 막으므로 테스트는 7로 설정한다(정상·복원 합계 6회).
+테스트는 임시 SQLite DB와 loopback HTTP 서버를 시작하고 끝나면 정리합니다. 각 요청은 기존 `http_request`와 정책 가드를 거치므로 요청별 호출 예산·타임아웃·응답 크기 제한과 HTTP 원본 로그가 유지됩니다. 기본 반복 제한 3은 반복 실험을 막으므로 테스트는 7로 설정합니다(정상·복원 합계 6회).
 
-1. `sqli_plan(url, parameter)`은 정상 URL의 단일 쿼리 값에 따옴표를 붙이는 변조를 만든다.
-2. LLM은 정상→변조→복원 순으로 3세트, 총 9개 요청을 실행한다.
-3. `sqli_verify(parameter, transaction_ids)`는 같은 실행에서 수집한 모든 해당 endpoint
-   요청을 수집 순서대로 검사한다. 중간 반례를 제외하거나 다른 실행의 증거를 넣으면 거부한다.
-4. 정상·복원에서 동일한 비어 있지 않은 `rows`가 관찰되고 변조만 동일 SQLite 파서 오류를
-   3회 보이면 `FAIL/SQLI_REPRODUCED_ERROR_CONTROL`이다. 일관된 앱 입력 검증 400 또는
-   오류 없는 rows 응답은 시험 범위 내 `PASS`다. 일반 500, WAF, 캐시 통제 누락, 응답 잘림,
-   기준·복원 불일치, 미지원 형식 등은 `REVIEW`다.
-5. 검증기가 `Finding`을 직접 반환해 공통 이벤트 로그·JSON·Markdown 보고서에 기록한다.
-   HTTP call ID, 본문 인용, 판정 근거, 사유 코드, 개선방안, 한계와 후속 확인을 포함한다.
+1. `sqli_plan(url, parameter)`은 정상 URL의 단일 쿼리 값에 따옴표를 붙이는 변조를 만듭니다.
+2. LLM은 정상→변조→복원 순으로 3세트, 총 9개 요청을 실행합니다.
+3. `sqli_verify(parameter, transaction_ids)`는 같은 실행에서 수집한 모든 해당 endpoint 요청을 수집 순서대로 검사합니다. 중간 반례를 제외하거나 다른 실행의 증거를 넣으면 거부합니다.
+4. 정상·복원에서 동일한 비어 있지 않은 `rows`가 관찰되고 변조만 동일 SQLite 파서 오류를 3회 보이면 `FAIL/SQLI_REPRODUCED_ERROR_CONTROL`입니다. 일관된 앱 입력 검증 400 또는 오류 없는 rows 응답은 시험 범위 내 `PASS`입니다. 일반 500, WAF(웹 방화벽), 캐시 통제 누락, 응답 잘림, 기준·복원 불일치, 미지원 형식 등은 `REVIEW`입니다.
+5. 검증기가 `Finding`을 직접 반환해 공통 이벤트 로그·JSON·Markdown 보고서에 기록합니다. HTTP 호출 ID, 본문 인용, 판정 근거, 사유 코드, 개선방안, 한계와 후속 확인을 포함합니다.
 
-**지원 범위:** GET query, SQLite JSON `rows`/`engine`/`error` 및 앱 검증 응답 계약이다.
-서버 응답의 진실성을 독립 DB trace로 입증하는 범용 검증기는 아니다. 단일 파서 오류나
-문자열 반사만으로 확정하지 않으며, PASS는 단일 따옴표 오류/입력 검증 계획 범위에 한정된다.
-불리언·시간 기반·인증 우회·POST/body·다른 DBMS는 추가 검증기 구현이 필요하다.
-사용자 권한 비교가 필요한 인증 우회는 이 프로필에 포함하지 않는다.
-기존 day2 저장 데이터 평가의 별도 `report_finding_tool()` 구성은 유지한다.
+**지원 범위:** GET query, SQLite JSON `rows`/`engine`/`error` 및 앱 검증 응답 계약입니다. 서버 응답의 진실성을 독립 DB trace로 입증하는 범용 검증기는 아닙니다. 단일 파서 오류나 문자열 반사만으로 확정하지 않으며, PASS는 단일 따옴표 오류/입력 검증 계획 범위에 한정됩니다. 불리언·시간 기반·인증 우회·POST/body·다른 DBMS는 추가 검증기 구현이 필요합니다. 사용자 권한 비교가 필요한 인증 우회는 이 프로필에 포함하지 않습니다. 기존 day2 저장 데이터 평가의 별도 `report_finding_tool()` 구성은 유지합니다.
 
-검증(2026-11-13): pytest 250개 통과. 실제 HTTP + ScriptedClient와
-Basalt `qwen3.8-flash-next` 각각 3개 사례에서 PASS/FAIL/REVIEW가 기대값과 일치했다.
-실제 LLM 결과는 `runs/sqli-step3-live/{a,f,j}/`의 보고서·이벤트·HTTP 원본에 남는다.
-이는 로컬 프로필 통합 검증이며 범용 탐지 정확도 평가는 아니다.
+검증(2026-11-13): pytest 250개 통과. 실제 HTTP + ScriptedClient와 Basalt `qwen3.8-flash-next` 각각 3개 사례에서 PASS/FAIL/REVIEW가 기대값과 일치했습니다. 실제 LLM 결과는 `runs/sqli-step3-live/{a,f,j}/`의 보고서·이벤트·HTTP 원본에 남습니다. 이는 로컬 프로필 통합 검증이며 범용 탐지 정확도 평가는 아닙니다.
 
 ## 로컬 대상으로 실행해 보기
 
-이 저장소는 대상 서버를 제공하지 않는다. 직접 띄운 **점검 권한이 있는 로컬 대상**이 있을 때
-다음처럼 CLI를 쓴다(포트는 예시). 모델 없이 도구·프록시·보고서를 단계별로 보려면
-[예제 매뉴얼](examples/README.md)을 따른다.
+이 저장소는 대상 서버를 제공하지 않습니다. 직접 띄운 **점검 권한이 있는 로컬 대상**이 있을 때 아래처럼 CLI를 씁니다(포트는 예시). 모델 없이 도구·프록시·보고서를 단계별로 보려면 [예제 매뉴얼](examples/README.md)을 따릅니다.
 
 ```sh
 uv run run-worker "http://127.0.0.1:18081/d 의 id 파라미터에 SQL Injection(오류 기반)을 점검해줘. 정상 기준은 id=alpha 이다."
@@ -638,6 +449,8 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 ```
 
 ## 확장 방법
+
+아래 표는 하려는 일별로 고칠 파일을 정리한 것입니다.
 
 | 하려는 일 | 고칠 곳 |
 |---|---|
@@ -651,96 +464,51 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 
 ## 계약 변경 절차
 
-`types.py`와 `protocols.py`는 모든 모듈이 공유한다.
+`types.py`와 `protocols.py`는 모든 모듈이 공유합니다.
 
-- 필드 추가: 기본값을 주고 추가한다. 기존 코드는 영향받지 않는다.
-- 필드 삭제·이름 변경, Protocol 시그니처 변경: 사용처 전부를 같은 변경에서 고치고
-  `uv run pytest`가 통과해야 한다.
-- `EventType`, `ToolStatus`, `StopReason`, `EngineStopReason`, `Verdict`의 값은 로그와 보고서에 그대로 쓰인다.
-  기존 값의 문자열은 바꾸지 않는다.
+- 필드 추가: 기본값을 주고 추가합니다. 기존 코드는 영향받지 않습니다.
+- 필드 삭제·이름 변경, Protocol 시그니처 변경: 사용처 전부를 같은 변경에서 고치고 `uv run pytest`가 통과해야 합니다.
+- `EventType`, `ToolStatus`, `StopReason`, `EngineStopReason`, `Verdict`의 값은 로그와 보고서에 그대로 쓰입니다. 기존 값의 문자열은 바꾸지 않습니다.
 
 ### Iter43 공개 출력과 발견 기록
 
-[RFC 6판](docs/engineering/iter43-rfc.md)의 첫 단계에서 다음 계약을 추가한다.
+[RFC 6판](docs/engineering/iter43-rfc.md)의 첫 단계에서 다음 계약을 더했습니다.
 
-- `ToolSpec.public_bound`와 `ToolOutput.public_bound`는 호스트 전용이며 직렬화하지 않는다.
-  실행기는 실제 결과의 개별 설정을 우선하고, 없으면 성공한 호출에만 도구 설정을 적용한다.
-  마스킹한 공개 사본을 변환한 뒤 재마스킹 안정성, 형식, UTF-8 바이트 수를 확인한다.
-  실패하면 검증해 둔 512바이트 이하의 고정 문구를 쓴다. 설정 한도가 512 미만이면
-  이 문구도 기존 문자 단위 절단 대상이다.
-- 루프는 결과가 잘리면 `GUARD`에 `kind=tool_output_cut`, `step`, `call_id`, `name`을 한 번 남긴다.
-  `record_discovery`의 성공 응답은 기록 확인이므로 `TOOL_RESULT`에서 `synthetic=true`로 표시해
-  다음 호출과 워커 요약의 증거에서 제외한다. 이 도구와 `run_api_inventory`의 스키마 오류는
-  입력값을 인용하지 않는다.
-- `ExplorationState.discovery_release`는 비공개다. 보류한 ID와 중지 여부로 조회를 제한하며
-  기본 상태에서는 이 필드와 0인 `discovery_withheld_count`를 생략한다.
-  `TransactionStore.run_secret_coverage`는 색인 누락, 영구 저장소 조회 오류, 건수 불일치를
-  각각 `index_gap`, `count_failed`, `count_mismatch`로 구분한다. 검증 성공 시 사유는 빈 문자열이다.
-  빈 실행에서는 검증 성공과 색인 존재 여부를 따로 확인한다.
+- `ToolSpec.public_bound`와 `ToolOutput.public_bound`는 호스트 전용이며 직렬화하지 않습니다. 실행기는 실제 결과의 개별 설정을 우선하고, 없으면 성공한 호출에만 도구 설정을 적용합니다. 마스킹한 공개 사본을 변환한 뒤 재마스킹 안정성, 형식, UTF-8 바이트 수를 확인합니다. 확인에 실패하면 미리 검증해 둔 512바이트 이하의 고정 문구를 씁니다. 설정 한도가 512 미만이면 이 문구도 기존 문자 단위 절단 대상입니다.
+- 루프는 결과가 잘리면 `GUARD`에 `kind=tool_output_cut`, `step`, `call_id`, `name`을 한 번 남깁니다. `record_discovery`의 성공 응답은 기록 확인이므로 `TOOL_RESULT`에서 `synthetic=true`로 표시해 다음 호출과 워커 요약의 증거에서 제외합니다. 이 도구와 `run_api_inventory`의 스키마 오류는 입력값을 인용하지 않습니다.
+- `ExplorationState.discovery_release`는 비공개입니다. 보류한 ID와 중지 여부로 조회를 제한하며, 기본 상태에서는 이 필드와 0인 `discovery_withheld_count`를 생략합니다. `TransactionStore.run_secret_coverage`는 색인 누락, 영구 저장소 조회 오류, 건수 불일치를 각각 `index_gap`, `count_failed`, `count_mismatch`로 구분합니다. 검증에 성공하면 사유는 빈 문자열입니다. 빈 실행에서는 검증 성공과 색인 존재 여부를 따로 확인합니다.
 
-[A 단계](docs/engineering/iter43-rfc.md#22-run_api_inventory-output-version-2)에서 두 목록 도구의
-공개 출력은 버전 2(`"v":2`)다. 키 이름과 고정 문서는 호환성 계약이다.
+[A 단계](docs/engineering/iter43-rfc.md#22-run_api_inventory-output-version-2)에서 두 목록 도구의 공개 출력은 버전 2(`"v":2`)입니다. 키 이름과 고정 문서는 호환성 계약입니다.
 
-- `run_api_inventory`는 압축 JSON 한 페이지(UTF-8 16,000바이트 이하)를 낸다. 키 순서는
-  `v, origin, analysis_status, issues, summary, page, scan_truncated, cached_scripts,
-  unfetched_scripts, endpoints, note`이고 스크립트 배열은 첫 페이지에만 있다.
-  `page`는 `generation, next, complete, superseded`이며 `next`(`g`+16진수 12자리`:`순번)를
-  새 선택 인자 `after`로 넘기면 같은 스냅샷의 다음 행부터 읽는다. 커서는 호스트 식별자의
-  해시와 정수만 담는다. 알 수 없거나 밀려난 세대, 다른 실행의 세대, 다른 워커의 로컬 수집으로
-  만든 세대의 커서는 모두 같은 만료 문서(`page.expired=true`)를 받는다. 비밀 범위가 검증되지
-  않으면 기존 보류 문서를 압축·버전 표기하고 `page`(`next:null`)를 더해 반환한다.
-  실행기는 마스킹한 페이지를 닫힌 키 목록(`is_inventory_page_v2`)으로 검사하고, 마스킹 후
-  바뀌거나 형식이 깨지거나 한도를 넘으면 196바이트 고정 문서(`page.overflow=true`)를 낸다.
-  스냅샷 캐시는 8개(각 행 5,000개·2,000,000바이트), JavaScript 분석 캐시는 32개(각 후보
-  2,000개·600,000바이트)까지 보관하며 덜어 낸 빌드는 `issues`에 고정 문장을 넣고 `partial`이 된다.
-- `api_inventory`의 공개 결과는 마스킹한 핸들러 문서를 투영한 버전 2다. 키 순서는
-  `v, origin, analysis_status, truncated, issues, transactions_examined, source_counts,
-  completeness, limitation_codes, next_fetches, next_fetches_omitted, endpoints,
-  endpoints_omitted, examined_transaction_id_count, skipped_out_of_origin_transaction_id_count`이다.
-  여섯 제한 문장은 `limitation_codes`의 코드로 바뀐다. 마스킹으로 핸들러 키가 바뀌거나 빠지면,
-  또는 맞출 수 없으면 149바이트 고정 문서(`overflow:true`)를 낸다. 워커 집계용
-  `internal_content`는 투영 전에 복사하며 기존과 같다.
-- 두 도구의 비밀 범위 판정은 `TransactionStore.run_secret_coverage`에 워커별 조건(이 워커의
-  영구 비참조 수집 수가 로컬 수집 수를 넘지 않음)을 더한 `secret_coverage_unverified` 하나를 쓴다.
+- `run_api_inventory`는 압축 JSON 한 페이지(UTF-8 16,000바이트 이하)를 냅니다. 키 순서는 `v, origin, analysis_status, issues, summary, page, scan_truncated, cached_scripts, unfetched_scripts, endpoints, note`이고, 스크립트 배열은 첫 페이지에만 있습니다. `page`는 `generation, next, complete, superseded`입니다. `next`(`g`+16진수 12자리`:`순번)를 새 선택 인자 `after`로 넘기면 같은 스냅샷의 다음 행부터 읽습니다. 커서는 호스트 식별자의 해시와 정수만 담습니다. 알 수 없거나 밀려난 세대, 다른 실행의 세대, 다른 워커의 로컬 수집으로 만든 세대의 커서는 모두 같은 만료 문서(`page.expired=true`)를 받습니다. 비밀 범위가 검증되지 않으면 기존 보류 문서를 압축·버전 표기하고 `page`(`next:null`)를 더해 반환합니다. 실행기는 마스킹한 페이지를 닫힌 키 목록(`is_inventory_page_v2`)으로 검사합니다. 마스킹 후 값이 바뀌거나 형식이 깨지거나 한도를 넘으면 196바이트 고정 문서(`page.overflow=true`)를 냅니다. 스냅샷 캐시는 8개(각 행 5,000개·2,000,000바이트), JavaScript 분석 캐시는 32개(각 후보 2,000개·600,000바이트)까지 보관합니다. 덜어 낸 빌드는 `issues`에 고정 문장을 넣고 `partial`이 됩니다.
+- `api_inventory`의 공개 결과는 마스킹한 핸들러 문서를 투영한 버전 2입니다. 키 순서는 `v, origin, analysis_status, truncated, issues, transactions_examined, source_counts, completeness, limitation_codes, next_fetches, next_fetches_omitted, endpoints, endpoints_omitted, examined_transaction_id_count, skipped_out_of_origin_transaction_id_count`입니다. 여섯 제한 문장은 `limitation_codes`의 코드로 바뀝니다. 마스킹으로 핸들러 키가 바뀌거나 빠지거나 맞출 수 없으면 149바이트 고정 문서(`overflow:true`)를 냅니다. 워커 집계용 `internal_content`는 투영 전에 복사하며 기존과 같습니다.
+- 두 도구의 비밀 범위 판정은 `TransactionStore.run_secret_coverage`에 워커별 조건(이 워커의 영구 비참조 수집 수가 로컬 수집 수를 넘지 않음)을 더한 `secret_coverage_unverified` 하나를 씁니다.
 
-후속 단계에 예약한 계약은 다음과 같다.
+후속 단계에 예약한 계약은 다음과 같습니다.
 
-- `http_extract`의 고정 문구 두 개는 [§5](docs/engineering/iter43-rfc.md#5-bounds)에 명시한다.
-- C 단계에서 엔진은 `discovery_release_changed`에 `sanitizer_alters`, `secret_match`,
-  `context_reference`, `identifier_excluded`, `coverage_unverified`별 건수만 남긴다.
-  공개 상태에는 양수인 `discovery_withheld_count`만 추가한다. 잘못된 종류는 `<invalid>`로,
-  공개할 수 없는 결정문과 `planner_decision`의 해당 문구, 결과의 `error`는 `[withheld]`로 표시한다.
-  제한된 플래너 추적 화면도 같은 문구와 `intent_count`를 쓰며 스키마 이름은 `node-trace-1`이다.
+- `http_extract`의 고정 문구 두 개는 [§5](docs/engineering/iter43-rfc.md#5-bounds)에 명시합니다.
+- C 단계에서 엔진은 `discovery_release_changed`에 `sanitizer_alters`, `secret_match`, `context_reference`, `identifier_excluded`, `coverage_unverified`별 건수만 남깁니다. 공개 상태에는 양수인 `discovery_withheld_count`만 추가합니다. 잘못된 종류는 `<invalid>`로, 공개할 수 없는 결정문과 `planner_decision`의 해당 문구, 결과의 `error`는 `[withheld]`로 표시합니다. 제한된 플래너 추적 화면도 같은 문구와 `intent_count`를 쓰며 스키마 이름은 `node-trace-1`입니다.
 
-C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약을 구현하고 다음을 더했다.
+C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약을 구현하고 다음을 더했습니다.
 
-- `discovery_release_changed`의 데이터는 `counts` 하나다. 값은 위 다섯 사유 코드별 건수이며
-  값·메모·ID는 담지 않는다.
-- 공개 워커 이벤트의 `record_discovery` 미리보기는 `discovery recorded`, 고정 거부 문장, 또는
-  `discovery not recorded` 중 하나다. 거부 문장은 `discovery_release.REFUSAL_TEXTS`가 정본이다.
-- 플래너 입력의 `discoveries` 항목은 값이 300자를 넘을 때만 `value_chars`를, 후속 의도가
-  8개를 넘을 때만 `followed_by_count`를 갖는다. 라우팅된 항목은 필요할 때만 `note_omitted`와
-  `value_chars`를 갖는다.
-- 추적 화면은 공개 상태가 결정을 하나도 나열하지 않을 때도(관리자 예외 경로의 수령증)
-  플래너 차례를 닫힌 투영으로 보여 준다.
+- `discovery_release_changed`의 데이터는 `counts` 하나입니다. 값은 위 다섯 사유 코드별 건수이며 값·메모·ID는 담지 않습니다.
+- 공개 워커 이벤트의 `record_discovery` 미리보기는 `discovery recorded`, 고정 거부 문장, 또는 `discovery not recorded` 중 하나입니다. 거부 문장은 `discovery_release.REFUSAL_TEXTS`가 정본입니다.
+- 플래너 입력의 `discoveries` 항목은 값이 300자를 넘을 때만 `value_chars`를, 후속 의도가 8개를 넘을 때만 `followed_by_count`를 갖습니다. 라우팅된 항목은 필요할 때만 `note_omitted`와 `value_chars`를 갖습니다.
+- 추적 화면은 공개 상태가 결정을 하나도 나열하지 않을 때도(관리자 예외 경로의 영수증) 플래너 차례를 닫힌 투영으로 보여 줍니다.
 
 ### ENH-06 라운드 체크포인트와 충돌 복구
 
-[RFC 5판](docs/engineering/enh06-sqlite-checkpoint-rfc.md)의 구현에서 다음 계약을 추가한다.
-구현 범위와 미검증 항목은 [구현 기록](docs/engineering/enh06-implementation-notes.md)에 있다.
+[RFC 5판](docs/engineering/enh06-sqlite-checkpoint-rfc.md)의 구현에서 다음 계약을 추가합니다. 구현 범위와 미검증 항목은 [구현 기록](docs/engineering/enh06-implementation-notes.md)에 있습니다.
 
-- `EngineEventType`에 `run_recovered`와 `checkpoint_closed`를 덧붙인다. `checkpoint_closed`의
-  데이터는 `reason`(`run_checkpoint.CloseReason` 값) 하나뿐이다. `run_recovered`는 라운드 번호,
-  꼬리 범위, 이미 공개된 인텐트 ID, `impact`(`possible`/`none_observed`)만 담는다.
-- `IncompleteWork.reason`에 `interrupted`, `result_lost`를 추가한다. 둘 다 깨끗한 완료로 세지 않는다.
-- `CoverageGap`에 `resumed`를 덧붙인다. 복구된 실행의 비밀 색인은 첫 계획 전에 불완전으로 표시된다.
-- 취소 사유 `checkpoint_close_unrecorded`, `checkpoint_superseded`와 5.4의 거부 코드는 로그 계약이다.
-- `RunManager.start_run(recovery_binding=...)`이 없는 실행은 저장소를 만들지 않는다(`unbound_source`).
-  `.run.lock`은 이제 매니저가 `run.sqlite3`보다 먼저 만들고 마지막 아카이브 쓰기 뒤에 놓는다.
+- `EngineEventType`에 `run_recovered`와 `checkpoint_closed`를 더합니다. `checkpoint_closed`의 데이터는 `reason`(`run_checkpoint.CloseReason` 값) 하나뿐입니다. `run_recovered`는 라운드 번호, 꼬리 범위, 이미 공개된 인텐트 ID, `impact`(`possible`/`none_observed`)만 담습니다.
+- `IncompleteWork.reason`에 `interrupted`, `result_lost`를 추가합니다. 둘 다 깨끗한 완료로 세지 않습니다.
+- `CoverageGap`에 `resumed`를 더합니다. 복구된 실행의 비밀 색인은 첫 계획 전에 불완전으로 표시됩니다.
+- 취소 사유 `checkpoint_close_unrecorded`, `checkpoint_superseded`와 5.4의 거부 코드는 로그 계약입니다.
+- `RunManager.start_run(recovery_binding=...)`이 없는 실행은 저장소를 만들지 않습니다(`unbound_source`). `.run.lock`은 이제 매니저가 `run.sqlite3`보다 먼저 만들고 마지막 아카이브 쓰기 뒤에 놓습니다.
 
 ### 정산 게시·오프라인 평가 계약
 
-아래 표는 정산 통합과 오프라인 평가의 저장·조회 경계다. 구현 기록과 검증 범위는 [정산 통합 리뷰](docs/reviews/settlement-refactoring.md)와 각 상세 문서를 참고한다.
+아래 표는 정산 통합과 오프라인 평가의 저장·조회 경계를 정리한 것입니다. 구현 기록과 검증 범위는 [정산 통합 리뷰](docs/reviews/settlement-refactoring.md)와 각 상세 문서를 봅니다.
 
 | 계약 | 저장·조회 경계 | 상세 명세 |
 | --- | --- | --- |
@@ -752,11 +520,11 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 | 평가 v1 수신증의 유일성과 마감 | `receipts`에 평가 v1 한정 `UNIQUE(run, attempt)`와 `artifact='reviewed_terminal_facts' AND disposition='accepted'`인 종료 행의 부분 `UNIQUE(run)`을 둔다. 마감 내 `rejected`는 공개 수신증 저장 상태이며 정산의 유효성 검사에 반영한다. 일반 제출 4095건 뒤 종료 슬롯을 예약하며 초과 제출은 비공개 `receipt_limit_exceeded` 감사에 기록한다. | [평가 수신증과 정산 입력](docs/engineering/settlement-assessment-design.md#수신증과-정산-입력) |
 | 평가 종료 뒤 들어온 새 모델 결과 | 취소·실패 확정 뒤 최초 마감 전에 도착한 결과는 비공개 감사에 `receipt_after_evaluation_end`로 기록한다. 이 코드는 비공개 감사 전용이다. 새 결과 때문에 공개 수신증·`cutoff`·`validations`나 공개 판정이 바뀌지 않는다. | [평가 수신증 경계](docs/engineering/settlement-assessment-design.md#수신증과-정산-입력) · [조회 인수 설계](docs/engineering/settlement-lookup-design.md#실제-sqlite-분리-복원-인수-설계) |
 
-오프라인 평가 초기화는 `runs.version=reviewed-evidence-v1`, 고정 원본 종료 사실과 초기 평가 상태, 공개 증거 사본 및 `reviewed_evidence_manifest`의 첫 수락을 한 SQLite 커밋으로 기록한다. 가져온 공개 거래의 고정 `traffic_entries.source` 값은 `assessment`다. 거래 행의 `run_id`는 평가에 귀속하며 마스킹된 거래 JSON의 `run_id`와 인용의 워커·거래 키는 원본 귀속을 보존한다. [평가 초기화 저장 계약](docs/engineering/settlement-assessment-design.md#초기화-예약과-공개-경계)
+오프라인 평가 초기화는 `runs.version=reviewed-evidence-v1`, 고정 원본 종료 사실과 초기 평가 상태, 공개 증거 사본 및 `reviewed_evidence_manifest`의 첫 수락을 한 SQLite 커밋으로 기록합니다. 가져온 공개 거래의 고정 `traffic_entries.source` 값은 `assessment`입니다. 거래 행의 `run_id`는 평가에 귀속하며, 마스킹된 거래 JSON의 `run_id`와 인용의 워커·거래 키는 원본 귀속을 보존합니다. [평가 초기화 저장 계약](docs/engineering/settlement-assessment-design.md#초기화-예약과-공개-경계)
 
 ### 호스트 오라클 검증 계약 (`pentest_oracle`)
 
-운영자가 실험 JSON에 `private_tools.pentest_oracle`을 적은 실행에서만 쓰인다. 워커(모델)는 기록된 요청의 호출 ID, 파라미터 이름·위치, 오라클 종류만 주고, 호스트(`tools/builtin/oracle/`)가 요청을 다시 만들어 보내고 판정한다. 아래 문자열은 공개 `run.sqlite3`와 보고서, 실행 폴더의 비공개 산출물에 그대로 남는다. 설계와 검증 기록은 [상세 설계](docs/engineering/pentest-ai-detailed-design.md)에 있다. 설치된 `ptai`와 실제 모델로 검증한 적은 아직 없다.
+운영자가 실험 JSON에 `private_tools.pentest_oracle`을 적은 실행에서만 쓰입니다. 워커(모델)는 기록된 요청의 호출 ID, 파라미터 이름·위치, 오라클 종류만 주고, 호스트(`tools/builtin/oracle/`)가 요청을 다시 만들어 보내 판정합니다. 아래 문자열은 공개 `run.sqlite3`와 보고서, 실행 폴더의 비공개 산출물에 그대로 남습니다. 설계와 검증 기록은 [상세 설계](docs/engineering/pentest-ai-detailed-design.md)에 있습니다. 설치된 `ptai`와 실제 모델로 검증한 적은 아직 없습니다.
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 |---|---|---|
@@ -774,7 +542,7 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 
 ### 커버리지 확장 계약 (`write_policy`·`passive_http_verify`·`auth_token_tamper_verify`)
 
-[커버리지 확장 RFC 2판](docs/engineering/coverage-unlock-rfc.md)의 세 기능이 로그·보고서에 남기는 문자열이다. 세 기능 모두 실험 JSON에 키가 없으면 꺼져 있고 동작이 바뀌지 않는다. 사유 코드 문자열은 호환성 계약이다(위 계약 변경 절차).
+[커버리지 확장 RFC 2판](docs/engineering/coverage-unlock-rfc.md)의 세 기능이 로그·보고서에 남기는 문자열입니다. 세 기능 모두 실험 JSON에 키가 없으면 꺼져 있고 동작이 바뀌지 않습니다. 사유 코드 문자열은 호환성 계약입니다(위 계약 변경 절차).
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 |---|---|---|
@@ -789,6 +557,8 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 
 ### Iter58a 실행 비밀 범위: 전송 전 거부와 첫 공백 이벤트
 
+아래 표는 전송 전 거부의 수집 출처와 `secret_coverage_first_gap` 엔진 이벤트 계약입니다.
+
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 |---|---|---|
 | 전송 전 거부의 수집 출처 | 자격 증명 요청이라도 인증 문맥의 사전 검증이나 클라이언트 설정 단계에서 거부되어 비공개 헤더·쿠키·파생값 준비가 시작되지 않았고, 클라이언트에 진입하지 않았고, `prepared_request_sha256`과 응답이 없으면 `raw`다. 그 밖의 미증명 실패(자격 증명 준비 중 오류, 주입 후 예산 거부, 전송 시도 후 오류)는 그대로 `unattested`(`capture_unattested`)다 | `http.send_recorded`가 `_WireProgress`로 판정해 `TransactionStore.add`에 넘긴다. 실행 비밀 색인과 `run_notes`·`run_api_inventory`·발견 공개가 읽는다 |
@@ -796,7 +566,7 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 
 ### Iter51 실행 선택 항목 (`ledger_projection`, `ledger_fold_threshold_bytes`, `core_compat`)
 
-실험 JSON 최상위의 세 키는 모두 선택이며 파일에만 둔다(UI 편집 대상이 아니고, 관련 없는 저장에도 그대로 남는다). 키가 없거나 기본값이면 `ObjectiveSpec`·플래너 입력·결정 스키마·체크포인트 바이트·`spec_shape_digest`가 바뀌지 않는다.
+실험 JSON 최상위의 세 키는 모두 선택이며 파일에만 둡니다. UI 편집 대상이 아니고, 관련 없는 저장에도 그대로 남습니다. 키가 없거나 기본값이면 `ObjectiveSpec`·플래너 입력·결정 스키마·체크포인트 바이트·`spec_shape_digest`가 바뀌지 않습니다.
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 |---|---|---|
@@ -806,7 +576,7 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 
 ### Iter52 실행 선택 항목 (`planner_prompt_mode`)
 
-실험 JSON 최상위의 선택 키이며 파일에만 둔다(관련 없는 UI 저장에도 남는다). 키가 없거나 `default`이면 플래너 system 프롬프트·결정 스키마·사용자 입력·스펙 JSON·`spec_shape_digest`가 `d3cc6b6`과 바이트가 같다(`tests/fixtures/iter52/default_parity_d3cc6b6.json`).
+실험 JSON 최상위의 선택 키이며 파일에만 둡니다(관련 없는 UI 저장에도 남습니다). 키가 없거나 `default`이면 플래너 시스템 프롬프트·결정 스키마·사용자 입력·스펙 JSON·`spec_shape_digest`가 `d3cc6b6`과 바이트가 같습니다(`tests/fixtures/iter52/default_parity_d3cc6b6.json`).
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 |---|---|---|
@@ -814,7 +584,7 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 
 ### Iter53 실행 선택 항목 (`context_mode: "pi_compaction"`)
 
-Pi 코딩 에이전트(`badlogic/pi-mono`)의 시간순 전문 누적과 LLM 압축을 플래너에 옮긴 A/B 기준선이다. `budgets.context_mode`(또는 `--context-mode`)가 `pi_compaction`일 때만 켜지고, `legacy`·`intent_lineage` 실행의 바이트는 그대로다. 결정 스키마·프롬프트·도구·프로필·검증기·`write_policy`·판정은 `legacy`와 같다.
+Pi 코딩 에이전트(`badlogic/pi-mono`)의 시간순 전사(대화 기록) 누적과 LLM 압축을 플래너에 옮긴 A/B 기준선입니다. `budgets.context_mode`(또는 `--context-mode`)가 `pi_compaction`일 때만 켜지고, `legacy`·`intent_lineage` 실행의 바이트는 그대로입니다. 결정 스키마·프롬프트·도구·프로필·검증기·`write_policy`·판정은 `legacy`와 같습니다.
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 |---|---|---|
@@ -826,7 +596,7 @@ Pi 코딩 에이전트(`badlogic/pi-mono`)의 시간순 전문 누적과 LLM 압
 
 ### 커버리지 정산 계약 (1a단계)
 
-정산(`src/base_harness/settlement.py`)이 읽고 공개 `run.sqlite3`·보고서에 그대로 남는 문자열이다. 1a단계는 계약만 넣었고, 장부를 계산하는 엔진 코드와 선언 필드는 아래 1b단계 표가 더했다(BOLA 읽기만). 장부를 계산하는 코드가 없는 점검(`xss`·`sqli`·`file_download`)은 범위 문법이 받지 않는다. [결함 원장](docs/reviews/defect-register.md)의 12월 3일 `required_work` 항목에 범위와 검증 기록이 있다.
+정산(`src/base_harness/settlement.py`)이 읽고 공개 `run.sqlite3`·보고서에 그대로 남는 문자열입니다. 1a단계는 계약만 넣었고, 장부를 계산하는 엔진 코드와 선언 필드는 아래 1b단계 표가 더했습니다(BOLA 읽기만). 장부를 계산하는 코드가 없는 점검(`xss`·`sqli`·`file_download`)은 범위 문법이 받지 않습니다. [결함 원장](docs/reviews/defect-register.md)의 12월 3일 `required_work` 항목에 범위와 검증 기록이 있습니다.
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 | --- | --- | --- |
@@ -845,7 +615,7 @@ Pi 코딩 에이전트(`badlogic/pi-mono`)의 시간순 전문 누적과 LLM 압
 
 ### 커버리지 정산: BOLA 읽기 장부와 선언 (1b단계)
 
-운영자가 실험 설정에 `coverage_checks` 를 적으면, 엔진(`src/base_harness/coverage.py` 의 `bola_units`)이 실행 기록에서 BOLA 읽기 장부를 계산해 위 1a 계약의 영수증으로 낸다. 단위는 GET 객체 경로 하나이고, 닫히는 근거는 "두 계정 문맥이 세 요청을 보냈고 검증기가 교차 응답까지 평가했다"는 검증기 기록 하나다. 선언하지 않은 실행은 이 표의 어떤 값도 쓰지 않으며(아래 "모든 실행" 표시가 있는 기록 필드 제외) 정산 결과가 그대로다.
+운영자가 실험 설정에 `coverage_checks`를 적으면, 엔진(`src/base_harness/coverage.py`의 `bola_units`)이 실행 기록에서 BOLA 읽기 장부를 계산해 위 1a 계약의 영수증으로 냅니다. 단위는 GET 객체 경로 하나이고, 단위를 닫는 근거는 "두 계정 문맥이 세 요청을 보냈고 검증기가 교차 응답까지 평가했다"는 검증기 기록 하나입니다. 선언하지 않은 실행은 이 표의 어떤 값도 쓰지 않으며(아래 "모든 실행" 표시가 있는 기록 필드 제외), 정산 결과가 그대로입니다.
 
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 | --- | --- | --- |
@@ -864,7 +634,9 @@ Pi 코딩 에이전트(`badlogic/pi-mono`)의 시간순 전문 누적과 LLM 압
 
 ### 커버리지 정산: SQLi 쿼리 장부 (2a단계)
 
-`coverage_checks.sqli` 를 적은 실행은 운영자가 적은 (경로, 쿼리 파라미터) 쌍마다 장부 행 하나로 정산한다. 단위를 닫는 근거는 하나다: 조립 루트가 그 실행의 정본 거래 저장소로 만든 **바로 그 `sqli_verify` spec 객체**가 실제로 호출되어 낸 PASS 또는 FAIL 을 루프가 증명했고(`RunResult.verified_sqli_executions`), 엔진이 보관된 거래에서 9건 사슬의 양성 사실(F1~F10)을 모두 다시 확인한 경우. REVIEW 는 사유가 무엇이든 닫지 않는다(`COVERAGE_REVIEW_REASONS["coverage_sqli"]` 는 빈 집합). 성공의 뜻: "선언한 경로의 선언한 쿼리 파라미터마다 `sqli_verify` 의 9건 요청 사슬이 전송됐고 오류 기반 단일 따옴표 기법으로 PASS 또는 FAIL 판정을 받았다." **"SQLi 없음"으로 읽지 않는다.** 다른 기법·선언하지 않은 입력·다른 위치는 말하지 않으며, 다른 계열(`blind_sqli_verify`, sqlmap)의 의심 신호는 `path_review_unattributed` 건수와 finding·취약점 기록에서 따로 본다.
+`coverage_checks.sqli`를 적은 실행은 운영자가 적은 (경로, 쿼리 파라미터) 쌍마다 장부 행 하나로 정산합니다. 단위를 닫는 근거는 하나입니다. 조립 루트가 그 실행의 정본 거래 저장소로 만든 **바로 그 `sqli_verify` spec(명세) 객체**가 실제로 호출되어 낸 PASS 또는 FAIL을 루프가 증명했고(`RunResult.verified_sqli_executions`), 엔진이 보관된 거래에서 9건 사슬의 양성 사실(F1~F10)을 모두 다시 확인한 경우입니다. REVIEW는 사유가 무엇이든 닫지 않습니다(`COVERAGE_REVIEW_REASONS["coverage_sqli"]`는 빈 집합).
+
+성공의 뜻은 이렇습니다. "선언한 경로의 선언한 쿼리 파라미터마다 `sqli_verify`의 9건 요청 사슬이 전송됐고 오류 기반 단일 따옴표 기법으로 PASS 또는 FAIL 판정을 받았다." 이 성공은 **"SQLi 없음"으로 읽지 않습니다.** 다른 기법·선언하지 않은 입력·다른 위치는 말하지 않으며, 다른 계열(`blind_sqli_verify`, sqlmap)의 의심 신호는 `path_review_unattributed` 건수와 finding·취약점 기록에서 따로 봅니다.
 
 | 항목 | 값 | 뜻 |
 |---|---|---|
@@ -883,77 +655,35 @@ Pi 코딩 에이전트(`badlogic/pi-mono`)의 시간순 전문 누적과 LLM 압
 
 ### 오프라인 회고 보고서의 인증 오류 기록
 
-[실행 후 보고서 조회 안내](docs/api/retrospective-cli.md): 게시 원문은 `export`, 리비전별 증거 대조는 `retrospective`를 사용한다.
+[실행 후 보고서 조회 안내](docs/api/retrospective-cli.md): 게시 원문은 `export`, 리비전별 증거 대조는 `retrospective`를 사용합니다.
 
-`retrospective_accounting_view.v4_erratum`의
-`authentication_accounting.by_worker_run_id`에 워커별 `unclassified_non_ok_calls`를 추가한다.
-워커 요약 작성기는 호출별 상태와 미리보기를 게시 보고서에 기록한다. 회고 보고서 조회기는
-게시된 리비전 0의 워커 요약에서 기존 `unclassified_non_ok_count`에 해당하는
-`browser_login` 호출을 기록 순서대로 한 건씩 표시한다. 각 항목은 게시된 호출 ID의
-SHA-256(UTF-8, Python `surrogatepass`), 원래의 `ToolStatus`, 원인 분류가 불가능했다는
-설명을 담는다. 같은 워커의 공개 요약에서 호출 ID를 해시해 해당 행을 대조할 수 있다.
+`retrospective_accounting_view.v4_erratum`의 `authentication_accounting.by_worker_run_id`에 워커별 `unclassified_non_ok_calls`를 추가합니다. 워커 요약 작성기는 호출별 상태와 미리보기를 게시 보고서에 기록합니다. 회고 보고서 조회기는 게시된 리비전 0의 워커 요약에서 기존 `unclassified_non_ok_count`에 해당하는 `browser_login` 호출을 기록 순서대로 한 건씩 표시합니다. 각 항목은 게시된 호출 ID의 SHA-256(UTF-8, Python `surrogatepass`), 원래의 `ToolStatus`, 원인 분류가 불가능했다는 설명을 담습니다. 같은 워커의 공개 요약에서 호출 ID를 해시해 해당 행을 대조할 수 있습니다.
 
-`public_error_detail`은 같은 호출의 공개 미리보기에서 확인한 고정 문구만 `observed`로
-표시한다. 공개 이벤트와 보고서의 마스킹은 알려진 값과 정해진 패턴을 가리므로 임의의
-예외 문자열에 포함된 비밀까지 식별할 수는 없다. 따라서 미리보기의 자유 텍스트는
-제외한다. 미리보기가 없거나 텍스트로 기록되지 않았으면 `not_recorded`, 안전하게
-표시할 문구를 확인할 수 없으면 `not_derivable`이며 두 경우 모두 값은 `null`이다.
+`public_error_detail`은 같은 호출의 공개 미리보기에서 확인한 고정 문구만 `observed`로 표시합니다. 공개 이벤트와 보고서의 마스킹은 알려진 값과 정해진 패턴을 가리므로, 임의의 예외 문자열에 들어 있는 비밀까지 식별할 수는 없습니다. 따라서 미리보기의 자유 텍스트는 제외합니다. 미리보기가 없거나 텍스트로 기록되지 않았으면 `not_recorded`, 안전하게 표시할 문구를 확인할 수 없으면 `not_derivable`이며 두 경우 모두 값은 `null`입니다.
 
-해당 호출이 없는 워커의 목록은 `observed` 상태의 빈 배열이다. 워커 활동을 확인할 수
-없는 아카이브에서는 기존대로 `by_worker_run_id`가 `null`이다. 이 필드는 조회 결과에
-추가되며 기존 스키마 버전, 상태, 집계, 완전성 판정 및 게시 리비전은 그대로 유지한다.
+해당 호출이 없는 워커의 목록은 `observed` 상태의 빈 배열입니다. 워커 활동을 확인할 수 없는 아카이브에서는 기존대로 `by_worker_run_id`가 `null`입니다. 이 필드는 조회 결과에 추가되며, 기존 스키마 버전, 상태, 집계, 완전성 판정 및 게시 리비전은 그대로 유지합니다.
 
 ### 비공개 모델 API 호출 기록
 
-기본값은 켜짐이다. 실행 전에 `HARNESS_CAPTURE_MODEL_EXCHANGES=0`을 지정하면 기존 기록을
-보존하고 새 모델 요청과 응답을 기록하지 않는다. Python에서는
-`HarnessConfig(capture_model_exchanges=False)`로 설정한다. 키 마스킹은 캡처가 켜져 있는 동안에만 플래너·워커 두 역할의 API 키를 모두 가린다. 캡처에 실패한 실행은
-`model_exchange_capture_failed`로 종료한다.
-캡처가 켜져 있으면 `Harness(model=...)`에 주입한 클라이언트의 전송을 관측할 수 있어야
-한다. 관측할 수 없는 클라이언트는 첫 전송 전에 거부된다. HTTP를 보내지 않는 내장
-`ScriptedClient`에는 캡처할 교환이 없다. 다른 프로세스 내 테스트 더블은 해당 실행의
-`HarnessConfig`에서 캡처를 명시적으로 끌 수 있다.
+기본값은 켜짐입니다. 실행 전에 `HARNESS_CAPTURE_MODEL_EXCHANGES=0`을 지정하면 기존 기록을 보존하고 새 모델 요청과 응답을 기록하지 않습니다. Python에서는 `HarnessConfig(capture_model_exchanges=False)`로 설정합니다. 키 마스킹은 캡처가 켜져 있는 동안에만 플래너·워커 두 역할의 API 키를 모두 가립니다. 캡처에 실패한 실행은 `model_exchange_capture_failed`로 종료합니다. 캡처가 켜져 있으면 `Harness(model=...)`에 주입한 클라이언트의 전송을 관측할 수 있어야 합니다. 관측할 수 없는 클라이언트는 첫 전송 전에 거부됩니다. HTTP를 보내지 않는 내장 `ScriptedClient`에는 캡처할 교환이 없습니다. 다른 프로세스 내 테스트 더블은 해당 실행의 `HarnessConfig`에서 캡처를 명시적으로 끌 수 있습니다.
 
-`python -m base_harness.run_db_cli model-exchanges <run-dir>`는 커밋된 요청과 응답을
-읽는다. JSON 출력에서 각 본문 필드는 Base64이며 마스킹 위치의 오프셋과 길이는 치환 전
-본문의 바이트 기준이다. 응답 본문은 HTTP 클라이언트가 SDK에 넘긴 바이트이며 인코딩에
-대한 관찰은 송수신 상태 및 실제 결정 처리 결과와 함께 조회할 수 있다.
-단일 워커 호출은 출력 디렉터리 아래 해당 실행 ID의 디렉터리에
-기록한다. `capture-graph-review`에서 캡처를 켠 경우 `--run-dir`로 원래 실행 디렉터리를
-지정한다. 비공개 기록은 제공자 키를 마스킹한 뒤에도 민감한 본문을 포함할 수 있다.
+`python -m base_harness.run_db_cli model-exchanges <run-dir>`는 커밋된 요청과 응답을 읽습니다. JSON 출력에서 각 본문 필드는 Base64이며, 마스킹 위치의 오프셋과 길이는 치환 전 본문의 바이트 기준입니다. 응답 본문은 HTTP 클라이언트가 SDK에 넘긴 바이트이며, 인코딩에 대한 관찰은 송수신 상태 및 실제 결정 처리 결과와 함께 조회할 수 있습니다. 단일 워커 호출은 출력 디렉터리 아래 해당 실행 ID의 디렉터리에 기록합니다. `capture-graph-review`에서 캡처를 켠 경우 `--run-dir`로 원래 실행 디렉터리를 지정합니다. 비공개 기록은 제공자 키를 마스킹한 뒤에도 민감한 본문을 포함할 수 있습니다.
 
 ## 알려진 제한
 
-- 실제 모델 실행: 초기 확인(2026-11-13)은 `qwen3.8-flash-next`(로컬 Basalt 서버)와 당시의 로컬 픽스처
-  스크립트(historical, 제거됨)로 시나리오 5건을 한 번씩 돌린 것이다(보안 헤더, SQLi 오류 기반 FAIL,
-  인젝션 페이지, 승인 없는 POST 차단, 승인 1회 허용 후 예산 소진). 이후 모델 조합별 실측 기록은
-  [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)에 있다. 판정 정확도와 반복 일관성은 별도로
-  검증하지 않았다.
-- 인젝션 탐지는 패턴 기반이다. 우회 가능하며, 방어는 범위·승인·증거 검증에 의존한다.
-- 허용 호스트 검사는 URL의 호스트 이름 기준이다. 허용된 이름이 다른 IP로 해석되는 경우(DNS)는 막지 않는다.
-- 상태 변경 승인은 실행 경로에 따라 다르다. `run-plan` 실행에서는 플래너가 제안한 HTTP 권한을
-  터미널에서 `y`로 승인하거나 `--auto-approve-in-scope`로 자동 승인할 수 있고, 파일 방식 사전 승인
-  (`approvals/`)도 쓸 수 있다. 단독 `run-worker` 실행은 파일 기반 사전 승인을 쓴다.
-- 테스트 계정 자격 증명은 `.env`의 `HARNESS_CREDENTIAL_*`과 인증 문맥으로 참조 ID만 노출·주입할 수
-  있지만, 평문 `password` 인자, `http_send`로 직접 보내는 로그인, `--auto-approve-in-scope`에서의
-  범위 내 POST 1회 전송 같은 잔여 위험은 남아 있다(위 "기본 도구" 절의 세션·자격 증명 설명 참고).
-- `http_extract`의 정규식은 모델이 준 패턴을 그대로 실행한다. 폭주하는 패턴은 도구
-  타임아웃으로 끊긴다.
-- 도구 타임아웃은 데몬 스레드 기반이라, 시간이 초과된 핸들러는 결과만 버려지고 백그라운드에서
-  끝날 때까지 돈다. 핸들러는 자체 I/O 타임아웃(`ToolContext.timeout_s`)을 지켜야 한다.
-  (버려진 스레드의 동작은 [docs/runtime/execution-limits.md](docs/runtime/execution-limits.md) §7)
-- 한 워커 안의 도구 호출은 순차 실행한다. 라운드 안의 워커들은 `max_concurrency`로 병렬 실행한다.
-- 컨텍스트는 `context_mode`(`legacy`·`intent_lineage`·`pi_compaction`)와 출력·단계 제한으로 통제한다.
-  압축 모드의 동작과 한계는 위 `Iter53` 절과 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)의
-  A/B 비교를 참고한다.
+- 실제 모델 실행: 초기 확인(2026-11-13)은 `qwen3.8-flash-next`(로컬 Basalt 서버)와 당시의 로컬 픽스처 스크립트(historical, 제거됨)로 시나리오 5건을 한 번씩 돌린 것입니다(보안 헤더, SQLi 오류 기반 FAIL, 인젝션 페이지, 승인 없는 POST 차단, 승인 1회 허용 후 예산 소진). 이후 모델 조합별 실측 기록은 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)에 있습니다. 판정 정확도와 반복 일관성은 별도로 검증하지 않았습니다.
+- 인젝션 탐지는 패턴 기반입니다. 우회할 수 있으며, 방어는 범위·승인·증거 검증에 의존합니다.
+- 허용 호스트 검사는 URL의 호스트 이름 기준입니다. 허용된 이름이 다른 IP로 해석되는 경우(DNS)는 막지 않습니다.
+- 상태 변경 승인은 실행 경로에 따라 다릅니다. `run-plan` 실행에서는 플래너가 제안한 HTTP 권한을 터미널에서 `y`로 승인하거나 `--auto-approve-in-scope`로 자동 승인할 수 있고, 파일 방식 사전 승인(`approvals/`)도 쓸 수 있습니다. 단독 `run-worker` 실행은 파일 기반 사전 승인을 씁니다.
+- 테스트 계정 자격 증명은 `.env`의 `HARNESS_CREDENTIAL_*`과 인증 문맥으로 참조 ID만 노출·주입할 수 있습니다. 그러나 평문 `password` 인자, `http_send`로 직접 보내는 로그인, `--auto-approve-in-scope`에서의 범위 내 POST 1회 전송 같은 잔여 위험은 남아 있습니다(위 "기본 도구" 절의 세션·자격 증명 설명 참고).
+- `http_extract`의 정규식은 모델이 준 패턴을 그대로 실행합니다. 폭주하는 패턴은 도구 타임아웃으로 끊깁니다.
+- 도구 타임아웃은 데몬 스레드 기반이라, 시간이 초과된 핸들러는 결과만 버려지고 백그라운드에서 끝날 때까지 돕니다. 핸들러는 자체 I/O 타임아웃(`ToolContext.timeout_s`)을 지켜야 합니다. (버려진 스레드의 동작은 [docs/runtime/execution-limits.md](docs/runtime/execution-limits.md) §7)
+- 한 워커 안의 도구 호출은 순차 실행합니다. 라운드 안의 워커들은 `max_concurrency`로 병렬 실행합니다.
+- 컨텍스트는 `context_mode`(`legacy`·`intent_lineage`·`pi_compaction`)와 출력·단계 제한으로 통제합니다. 압축 모드의 동작과 한계는 위 `Iter53` 절과 [개발 보고서](docs/deliverables/DEVELOPMENT_REPORT.md)의 A/B 비교를 참고합니다.
 
 ## 4단계: 점검 결과 자동화
 
-`Harness.run_scan([ScanRequest(...)])` 또는 `--plan`으로 여러 점검 요청을 실행한다.
-각 항목은 독립 run_id와 증거 저장소를 사용하고, 기존 Agent Loop가 HTTP 수집 → Tool 결과
-재전달 → AI 판단/검증 Tool → Finding → 개별 보고서 생성을 수행한다. 마지막에 전체 실행을
-하나의 JSON·Markdown 보고서로 묶는다. 항목별 전용 도구는 같은 ToolSpec/Finding 계약을
-사용한다. 통합 기능 자체가 XSS/BOLA/SSRF 전용 검증기를 제공하는 것은 아니다.
+`Harness.run_scan([ScanRequest(...)])` 또는 `--plan`으로 여러 점검 요청을 실행합니다. 각 항목은 독립 run_id와 증거 저장소를 사용합니다. 기존 실행 루프(Agent Loop)가 HTTP 수집 → 도구 결과 재전달 → AI 판단/검증 도구 → 판정 결과(Finding) → 개별 보고서 생성을 수행하고, 마지막에 전체 실행을 하나의 JSON·Markdown 보고서로 묶습니다. 항목별 전용 도구는 같은 ToolSpec/Finding 계약을 사용합니다. 통합 기능 자체가 XSS/BOLA/SSRF(서버가 공격자가 지정한 주소로 요청하게 하는 결함) 전용 검증기를 제공하는 것은 아닙니다.
 
 ```sh
 # 승인된 로컬 대상이 18081에서 실행 중일 때 계획 파일 사용
@@ -962,14 +692,11 @@ HARNESS_REPEAT_CALL_LIMIT=7 HARNESS_MAX_STEPS=16 \
 uv run run-worker --plan examples/scan-plan.json --out-dir runs/scan
 ```
 
-계획 형식은 `{"requests": [{"id": "...", "check": "...", "target": "...", "task": "..."}]}`다.
-`id`는 계획 안에서 유일해야 하며 모든 필드는 비어 있지 않은 문자열이다. `check`와 `target`은
-Finding과 정확하게 비교한다. URL 표기/쿼리 순서도 일치시켜야 한다. 계획은 Policy Guard의
-허용 범위를 확장하지 않는다. SQLi 반복 수집 한도 등 기존 실행 설정은 그대로 적용한다.
+계획 형식은 `{"requests": [{"id": "...", "check": "...", "target": "...", "task": "..."}]}`입니다. `id`는 계획 안에서 유일해야 하며 모든 필드는 비어 있지 않은 문자열입니다. `check`와 `target`은 판정 결과(Finding)와 정확하게 비교합니다. URL 표기와 쿼리 순서도 일치시켜야 합니다. 계획은 정책 가드의 허용 범위를 넓히지 않습니다. SQLi 반복 수집 한도 등 기존 실행 설정은 그대로 적용합니다.
 
 ### 공통 JSON 계약
 
-현재 등록된 JSON 스키마는 JSON Schema Draft 2020-12를 사용한다.
+현재 등록된 JSON 스키마는 JSON Schema Draft 2020-12를 사용합니다.
 
 | 스키마 | 내용 |
 | --- | --- |
@@ -977,7 +704,7 @@ Finding과 정확하게 비교한다. URL 표기/쿼리 순서도 일치시켜�
 | `schemas/report-v2.schema.json` | 기존 단일 실행 보고서: run/summary/findings/final_text |
 | `schemas/scan-v1.schema.json` | 통합 보고서: scan_id/summary/coverage/findings/runs |
 
-승인·평가와 리비전 조회는 공통 JSON 스키마 외에 아래 표식·계약을 쓴다. 상태가 **제안(미구현)**인 형식은 배포 스키마와 별도로 관리한다.
+승인·평가와 리비전 조회는 공통 JSON 스키마 외에 아래 표식·계약을 씁니다. 상태가 **제안(미구현)**인 형식은 배포 스키마와 별도로 관리합니다.
 
 | 표식·계약 | 상태 | 상세 명세 |
 | --- | --- | --- |
@@ -985,64 +712,29 @@ Finding과 정확하게 비교한다. URL 표기/쿼리 순서도 일치시켜�
 | `base-harness-reviewed-evidence-rev-1` | 제안(미구현) | [오프라인 평가 명세](docs/reviews/reviewed-evidence-settlement.md#게시-본문-스키마와-조회-호환) · [평가 상세](docs/engineering/settlement-assessment-design.md) |
 | 이력 스키마 2, `retrospective_accounting_view.v5`, `base-harness-revision-trace-2` | 구현(`report/revision_export.py`, `report/retrospective_accounting.py`) | [공개 JSON과 이력](docs/engineering/settlement-lookup-design.md#공개-json과-이력의-저장-위치) · [상세·항목·추적·회고](docs/engineering/settlement-lookup-design.md#상세항목추적회고) · [저장·변경 계약](#정산-게시오프라인-평가-계약) |
 
-공통 수집·보고 계층과 취약점별 planner/verifier의 경계, 실제 구현 범위와 안정성 테스트 매핑은
-[`docs/engineering/day4-integration-contract.md`](docs/engineering/day4-integration-contract.md)에 정리했다.
+공통 수집·보고 계층과 취약점별 planner/verifier의 경계, 실제 구현 범위와 안정성 테스트 매핑은 [`docs/engineering/day4-integration-contract.md`](docs/engineering/day4-integration-contract.md)에 정리했습니다.
 
-기존 schema_version 2 보고서 형식을 유지하며 통합 보고서는 별도의 `schema_version: "scan-1"`을
-사용한다. `findings`는 항목 종류와 무관하게 check, verdict, title, target, rationale, evidence,
-remediation, reason_code, missing_evidence, limitations, next_checks를 공유한다.
-통합 findings에는 request_id와 run_id를 추가하고 원래 판정·근거를 보존한다.
+기존 schema_version 2 보고서 형식을 유지하며, 통합 보고서는 별도의 `schema_version: "scan-1"`을 사용합니다. `findings`는 항목 종류와 무관하게 check, verdict, title, target, rationale, evidence, remediation, reason_code, missing_evidence, limitations, next_checks를 공유합니다. 통합 findings에는 request_id와 run_id를 추가하고 원래 판정·근거를 보존합니다.
 
-- `coverage`: 계획 항목별 수행 결과, 판정, complete, issues. 모델이 결과 없이 종료하거나
-  다른 check/target을 판정하면 미완료로 표시한다. 모델 호출 오류 이후에도 다음 항목을 실행한다.
-- `runs`: 개별 실행 보고서, HTTP 원본 파일 경로, evidence_links를 보관한다.
-- `evidence_links`: `(run_id, call_id)`로 증거를 연결한다. finding_index는 해당 실행 findings의
-  0-based 위치이며 tool_call_line/tool_result_line/transaction_line은 JSONL의 1-based 줄 번호다.
-  http_extract/http_compare 증거는 로그의 요청 인자로 원본 transaction을 찾아 연결하고,
-  source_call_id와 source_tool_call_line/source_tool_result_line에 원본 호출 위치를 남긴다.
-  비교 도구는 두 원본을 각각 연결한다. 다른 실행의 동일 call_id는 별개다. HTTP 원본과 성공 Tool 호출/결과가 각각 하나씩 있어야
-  linked다. 파일 누락·잘못된 run_id·중복·실패 호출은 unresolved 또는 issues로 남긴다.
-  파일 기반 근거도 기록할 수 있으나 HTTP 연결이 없으면 이 웹·API 통합 보고서에서는 미완료다.
-- `summary`: findings 개수와 판정별 개수, 계획 요청 수와 미완료 수를 제공한다.
-  전체 판정은 기록된 FAIL이 있으면 FAIL, 그 외 미완료/REVIEW이면 REVIEW,
-  모든 요청의 판정과 증거 연결이 완료되고 PASS인 경우에만 PASS다.
-  FAIL과 미완료는 동시에 존재할 수 있다. 증거 연결 검사는 취약점의 의미를 재판정하지 않는다.
+- `coverage`: 계획 항목별 수행 결과, 판정, complete, issues. 모델이 결과 없이 종료하거나 다른 check/target을 판정하면 미완료로 표시합니다. 모델 호출 오류가 나도 다음 항목을 실행합니다.
+- `runs`: 개별 실행 보고서, HTTP 원본 파일 경로, evidence_links를 보관합니다.
+- `evidence_links`: `(run_id, call_id)`로 증거를 연결합니다. finding_index는 해당 실행 findings의 0부터 세는 위치이고, tool_call_line/tool_result_line/transaction_line은 JSONL(한 줄에 JSON 객체 하나씩 적는 로그 형식)의 1부터 세는 줄 번호입니다. http_extract/http_compare 증거는 로그의 요청 인자로 원본 transaction을 찾아 연결하고, source_call_id와 source_tool_call_line/source_tool_result_line에 원본 호출 위치를 남깁니다. 비교 도구는 두 원본을 각각 연결합니다. 다른 실행의 같은 call_id는 별개입니다. HTTP 원본과 성공한 Tool 호출/결과가 각각 하나씩 있어야 linked입니다. 파일 누락·잘못된 run_id·중복·실패 호출은 unresolved 또는 issues로 남습니다. 파일 기반 근거도 기록할 수 있으나, HTTP 연결이 없으면 이 웹·API 통합 보고서에서는 미완료입니다.
+- `summary`: findings 개수와 판정별 개수, 계획 요청 수와 미완료 수를 제공합니다. 전체 판정은 기록된 FAIL이 있으면 FAIL, 그 외 미완료/REVIEW이면 REVIEW, 모든 요청의 판정과 증거 연결이 완료되고 PASS인 경우에만 PASS입니다. FAIL과 미완료는 동시에 존재할 수 있습니다. 증거 연결 검사는 취약점의 의미를 다시 판정하지 않습니다.
 
-산출물은 `<out>/<scan_id>/`에 개별 실행의 이벤트·HTTP JSONL·JSON/Markdown과
-`<scan_id>.scan.json`, `<scan_id>.scan.md`로 저장한다. 경로와 줄 번호로 HTTP 원본과 이벤트를
-찾을 수 있다. HTTP 내보내기는 기존 자격 증명 마스킹을 유지한다. 전체 폴더를 이동하면
-절대 경로는 기존 위치를 가리키므로 함께 관리해야 한다.
+산출물은 `<out>/<scan_id>/`에 개별 실행의 이벤트·HTTP JSONL·JSON/Markdown과 `<scan_id>.scan.json`, `<scan_id>.scan.md`로 저장합니다. 경로와 줄 번호로 HTTP 원본과 이벤트를 찾을 수 있습니다. HTTP 내보내기는 기존 자격 증명 마스킹을 유지합니다. 전체 폴더를 옮기면 절대 경로가 기존 위치를 가리키므로 함께 관리해야 합니다.
 
-CLI 종료 코드: 전체 실행·연결 완료 0(취약점 FAIL도 포함), 미완료 항목 존재 1,
-계획·설정·파일 오류 2. 취약점 유무는 summary.verdict로 판단한다.
-파일시스템 오류는 명시적으로 실패하며 기존에 생성한 개별 산출물은 남는다.
+CLI 종료 코드: 전체 실행·연결 완료 0(취약점 FAIL도 포함), 미완료 항목 존재 1, 계획·설정·파일 오류 2. 취약점 유무는 summary.verdict로 판단합니다. 파일시스템 오류는 명시적으로 실패하며 기존에 생성한 개별 산출물은 남습니다.
 
-동일 항목의 판정이 여러 번 기록되면 원본을 임의로 삭제하거나 합치지 않는다. summary의
-판정별 개수는 요청 수가 아니라 Finding 수다. 실행 지시에는 검증 Tool의 판정을 중복 기록하지
-않고, 헤더 부재처럼 인용할 원문이 없는 관찰은 note에 설명하도록 명시한다.
+같은 항목의 판정이 여러 번 기록되면 원본을 임의로 삭제하거나 합치지 않습니다. summary의 판정별 개수는 요청 수가 아니라 판정 결과(Finding) 수입니다. 실행 지시에는 검증 도구의 판정을 중복 기록하지 않고, 헤더 부재처럼 인용할 원문이 없는 관찰은 메모(note)에 설명하도록 명시합니다.
 
-초기 검증 시점에는 pytest 263개와 린트가 통과했다. 실제 HTTP + ScriptedClient로 SQLi·보안 헤더의 통합 보고서,
-스키마 검증, 서로 다른 실행의 동일 call_id 격리, 파일/증거 누락, 모델 오류 후 다음 항목 실행,
-계획 불일치, 미등록 판정과 CLI 실행을 확인했다. 실제 Basalt 모델 검증에서는 인용 오류를
-반복하다 max_steps에 도달한 실행도 미완료로 보고되는 것을 확인했다. 모델의 자유로운 Tool
-선택은 매 실행마다 같은 경로를 보장하지 않으며 보고서에서 coverage/issues를 함께 확인한다.
+초기 검증 시점에는 pytest 263개와 린트가 통과했습니다. 실제 HTTP + ScriptedClient로 SQLi·보안 헤더의 통합 보고서, 스키마 검증, 서로 다른 실행의 동일 call_id 격리, 파일/증거 누락, 모델 오류 후 다음 항목 실행, 계획 불일치, 미등록 판정과 CLI 실행을 확인했습니다. 실제 Basalt 모델 검증에서는 인용 오류를 반복하다 max_steps에 도달한 실행도 미완료로 보고되는 것을 확인했습니다. 모델의 자유로운 도구 선택은 실행마다 같은 경로를 보장하지 않으므로 보고서에서 coverage/issues를 함께 확인합니다.
 
-실제 Basalt 최종 수집본 `8a1676ac4e154154aa82cf72429a31ba`는 SQLi/보안 헤더 각 FAIL 1건이다.
-파생 증거 연결 개선 후 같은 원본 로그와 HTTP 파일로 보고서를 재생성해 미완료 0,
-모든 증거 연결 및 scan-1 스키마 검증을 확인했다. 재생성본은
-`runs/scan-step4-live/8a1676ac4e154154aa82cf72429a31ba/relinked/`에 있다.
-이는 새 AI 실행이 아니라 실제 수집 산출물의 재보고이며 원래 실행 보고서는 보존했다.
+실제 Basalt 최종 수집본 `8a1676ac4e154154aa82cf72429a31ba`는 SQLi/보안 헤더 각 FAIL 1건입니다. 파생 증거 연결 개선 후 같은 원본 로그와 HTTP 파일로 보고서를 다시 생성해 미완료 0, 모든 증거 연결 및 scan-1 스키마 검증을 확인했습니다. 다시 생성한 보고서는 `runs/scan-step4-live/8a1676ac4e154154aa82cf72429a31ba/relinked/`에 있습니다. 이는 새 AI 실행이 아니라 실제 수집 산출물의 재보고이며, 원래 실행 보고서는 보존했습니다.
 
 ## Model-driven planner and iterative engine
 
-- **One-shot planner:** `Harness.run_planned(objective)` (and `Harness.plan` / `Harness.run_plan`)
-  creates validated independent tasks with specialist prompts, restricted tools, and bounded loops.
-- **Iterative engine & UI-ready manager:** `Harness.run_iterative(spec)` and
-  `Harness.create_manager()` run iterative `Planner -> Intent Workers -> State Feedback -> Planner`
-  rounds with finite budgets (`RunConstraints`), bounded concurrency (`max_concurrency`),
-  cooperative cancellation (`CancellationToken`), no-progress protection (`max_no_progress_rounds`),
-  policy-guarded planner/worker tool execution, separated `ExplorationState` / `VulnerabilityRecord` /
-  `EvidenceSnapshot`, and cursor-paginated `EngineEvent` streams (`RunManager.get_events`).
+- **한 번에 계획하는 플래너:** `Harness.run_planned(objective)`(그리고 `Harness.plan` / `Harness.run_plan`)는 역할별 전문 프롬프트, 제한된 도구, 한도 있는 루프로 검증된 독립 작업을 만듭니다.
+- **반복 엔진과 UI용 관리자:** `Harness.run_iterative(spec)`과 `Harness.create_manager()`는 유한 예산(`RunConstraints`), 한도 있는 동시성(`max_concurrency`), 협력적 취소(`CancellationToken`), 무진전 보호(`max_no_progress_rounds`)로 `Planner -> Intent Workers -> State Feedback -> Planner` 라운드를 실행합니다. 플래너와 워커의 도구 실행은 정책 가드를 거치며, `ExplorationState` / `VulnerabilityRecord` / `EvidenceSnapshot`은 분리됩니다. `EngineEvent` 스트림은 커서 페이지로 조회합니다(`RunManager.get_events`).
 
 ```mermaid
 flowchart LR
@@ -1054,25 +746,11 @@ flowchart LR
     ST --> PD
 ```
 
-See [docs/runtime/planner.md](docs/runtime/planner.md) for the full target vs actual Mermaid diagrams,
-public contracts, defaults, extension protocols (`VulnerabilityRevalidator`, `RunExporter`),
-and limitations (including daemon-thread tool timeouts and cooperative cancellation).
-The execution-limit semantics (budgets, time clipping, outcomes, exit codes) are defined in
-[docs/runtime/execution-limits.md](docs/runtime/execution-limits.md).
-Real-model planner rounds against your own authorized target:
-`uv run python examples/03_planner/planner_rounds.py --target URL --provider-file providers/<name>.json`
-(see [examples/README.md](examples/README.md)); the `RunManager` HTTP/SSE flow is covered by
-[docs/api/server.md](docs/api/server.md) and the maintainer acceptance CLI.
+전체 목표(대상)와 실제 구현을 그린 Mermaid(텍스트로 흐름도를 그리는 문법) 다이어그램, 공개 계약, 기본값, 확장 프로토콜(`VulnerabilityRevalidator`, `RunExporter`), 한계(데몬 스레드 도구 타임아웃과 협력적 취소 포함)는 [docs/runtime/planner.md](docs/runtime/planner.md)를 봅니다. 실행 한도 의미(예산, 시간 자르기, 결과, 종료 코드)는 [docs/runtime/execution-limits.md](docs/runtime/execution-limits.md)에 정의합니다. 점검 권한이 있는 본인 대상을 실제 모델로 점검하는 플래너 라운드는 `uv run python examples/03_planner/planner_rounds.py --target URL --provider-file providers/<name>.json`으로 실행합니다([examples/README.md](examples/README.md) 참고). `RunManager` HTTP/SSE(서버가 응답 하나로 이벤트를 계속 보내는 방식) 흐름은 [docs/api/server.md](docs/api/server.md)와 유지보수자 수용 검증 CLI에서 다룹니다.
 
-HTTPS 프록시는 CONNECT 연결의 TLS를 종료하여 HTTP와 동일한 요청별 정책 검사,
-민감정보 마스킹 및 트래픽 기록을 적용합니다. 공용 HTTP 도구는 실행 중인
-프록시 인스턴스의 임시 CA를 자동으로 신뢰합니다. 외부 클라이언트는
-`proxy.ca_file`을 신뢰 저장소에 추가하거나 Python에서
-`httpx.Client(proxy=proxy.proxy_url, verify=proxy.client_ssl_context())`를 사용합니다.
-CA는 프록시 인스턴스마다 생성되고 종료 시 삭제됩니다. 원격 HTTPS 서버의 인증서는
-계속 검증하며, 사설 CA 서버는 `ProxyConfig(upstream_ca_file="ca.pem")`으로 지정합니다.
+HTTPS 프록시는 CONNECT(프록시 터널 연결)의 TLS(HTTPS 암호화 연결)를 종료해 HTTP와 같은 요청별 정책 검사, 민감정보 마스킹, 트래픽 기록을 적용합니다. 공용 HTTP 도구는 실행 중인 프록시 인스턴스의 임시 CA(인증서 발급 기관)를 자동으로 신뢰합니다. 외부 클라이언트는 `proxy.ca_file`을 신뢰 저장소에 추가하거나 Python에서 `httpx.Client(proxy=proxy.proxy_url, verify=proxy.client_ssl_context())`를 사용합니다. CA는 프록시 인스턴스마다 생성되고 종료 시 삭제됩니다. 원격 HTTPS 서버의 인증서는 계속 검증하며, 사설 CA 서버는 `ProxyConfig(upstream_ca_file="ca.pem")`으로 지정합니다.
 
 ## 라이선스
 
-- **하네스 본체** (`src/base_harness/`, `tests/`, `docs/`, `experiments/`, `examples/`, `prompts/` 등): **All Rights Reserved (열람 전용)** — 코드 검토 및 포트폴리오 열람 목적에 한해 공개되며, 사전 서면 허가 없는 사용·복제·수정·재배포·상업적 이용 및 특허 실시권은 부여되지 않습니다. ([LICENSE](LICENSE))
+- **하네스 본체** (`src/base_harness/`, `tests/`, `docs/`, `experiments/`, `examples/`, `prompts/` 등): **All Rights Reserved (열람 전용)** — 코드 검토 및 포트폴리오 열람 목적에 한해서만 공개됩니다. 사전 서면 허가 없는 사용·복제·수정·재배포·상업적 이용 및 특허 실시권은 부여되지 않습니다. ([LICENSE](LICENSE))
 - **서드파티 파생 UI** (`artex-web/`): Artex KO Plus / ARTEX 파생물로 기존 상류 라이선스(**AGPL-3.0** 및 내장 MIT 고지)가 그대로 적용됩니다. ([artex-web/NOTICE.md](artex-web/NOTICE.md), [artex-web/LICENSE-ARTEX](artex-web/LICENSE-ARTEX))
